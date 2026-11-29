@@ -38,7 +38,7 @@ REMOTE_ROOT = "production_data/all_nse_minute_predictions"
 FNO_DAILY_REMOTE = "production_data/nse_official/fno/fno_daily_features_2026.parquet"
 FNO_CONTEXT_MAX_AGE_DAYS = 7
 FNO_CONTEXT_RETRY_SECONDS = 900
-HISTORY_LOOKBACK_BARS = 240
+HISTORY_LOOKBACK_BARS = 300
 HISTORY_BAR_INTERVAL_MINUTES = 5
 HISTORY_BATCH_SIZE = 5
 HISTORY_REQUEST_PAUSE_SECONDS = 0.22
@@ -878,8 +878,12 @@ class AllNSEMinutePredictor:
                 if column not in frame.columns:
                     frame[column] = np.nan
                 frame[column] = pd.to_numeric(frame[column], errors="coerce")
+            # Keep completed regular-session candles across the fetched multi-day
+            # window up through cutoff so cross-session warmup bars exist at open.
+            tod_minutes = frame.index.hour * 60 + frame.index.minute
             frame = frame.loc[
-                (pd.Index(frame.index.date) == cutoff.date())
+                (tod_minutes >= 9 * 60 + 20)
+                & (tod_minutes <= 15 * 60 + 30)
                 & (frame.index <= cutoff)
                 & frame["Close"].notna()
                 & frame["Close"].gt(0)
@@ -1014,14 +1018,17 @@ class AllNSEMinutePredictor:
         return empty
 
     @staticmethod
-    def _previous_trading_date(value: date) -> date:
+    def _previous_trading_date(value: date, sessions_back: int = 1) -> date:
         from market_session_guard import is_nse_trading_day
 
-        d = value - timedelta(days=1)
-        for _ in range(15):
-            if is_nse_trading_day(d):
-                return d
+        d = value
+        remaining = max(1, int(sessions_back))
+        for _ in range(30 * remaining):
             d -= timedelta(days=1)
+            if is_nse_trading_day(d):
+                remaining -= 1
+                if remaining == 0:
+                    return d
         return value - timedelta(days=1)
 
     @staticmethod
@@ -1079,9 +1086,12 @@ class AllNSEMinutePredictor:
         The fallback only accepts real, completed five-minute candles at or before
         the decision time; it never fabricates index OHLC or uses future bars.
         """
+        decision_minute = _as_ist_timestamp(minute).floor("5min")
         before = self._market_history_before(market_history, minute)
-        if not before.empty or not allow_refresh:
-            if before.empty and not allow_refresh:
+        if not before.empty and pd.Timestamp(before.index.max()) >= decision_minute:
+            return before
+        if not allow_refresh:
+            if before.empty:
                 self._log(
                     "all_nse_nifty_context_fast_refresh",
                     status="SKIPPED_DRIVE_ONLY",
@@ -1296,7 +1306,9 @@ class AllNSEMinutePredictor:
                     self._seed_universe_source = universe_source
 
                 now = pd.Timestamp.now(tz=IST)
-                previous_day = self._previous_trading_date(now.date())
+                # Fetch three prior trading sessions so prev_day_ret (t-1 vs t-2)
+                # and gap_pct (t vs t-1) remain populated throughout the day.
+                previous_day = self._previous_trading_date(now.date(), sessions_back=3)
                 start = pd.Timestamp(datetime.combine(previous_day, wall_time(9, 15), tzinfo=IST))
                 end = now
                 start_ms = int(start.timestamp() * 1000)

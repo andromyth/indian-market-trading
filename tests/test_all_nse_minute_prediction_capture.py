@@ -465,6 +465,50 @@ def test_fresh_market_context_refetches_when_cached_nifty_history_is_stale(tmp_p
     assert predictor._market_history.index.max() == minute
 
 
+def test_fresh_market_context_refreshes_when_cached_bar_is_behind_decision_minute(tmp_path, monkeypatch):
+    predictor = capture.AllNSEMinutePredictor(tmp_path)
+    minute = pd.Timestamp("2026-10-27 14:05:00", tz=IST)
+    lagged_idx = pd.date_range(
+        end=minute - pd.Timedelta(minutes=5),
+        periods=12,
+        freq="5min",
+        tz=IST,
+        name="Datetime",
+    )
+    fresh_idx = pd.date_range(
+        end=minute,
+        periods=13,
+        freq="5min",
+        tz=IST,
+        name="Datetime",
+    )
+
+    def bars(index):
+        close = np.linspace(25000.0, 25050.0, len(index))
+        return pd.DataFrame({
+            "Open": close - 1.0,
+            "High": close + 2.0,
+            "Low": close - 2.0,
+            "Close": close,
+            "Volume": np.zeros(len(index)),
+        }, index=index)
+
+    predictor._market_history = bars(lagged_idx)
+    fresh = bars(fresh_idx)
+    calls = []
+    monkeypatch.setattr(
+        predictor,
+        "_fetch_yahoo_nifty_history",
+        lambda cutoff: calls.append(cutoff) or fresh,
+    )
+
+    before = predictor._fresh_market_history_before(predictor._market_history.copy(), minute)
+
+    assert calls == [minute]
+    assert before.index.max() == minute
+    assert predictor._market_history.index.max() == minute
+
+
 def test_yahoo_nifty_history_fallback_uses_only_real_predecision_candles(monkeypatch):
     import data_fetcher
 

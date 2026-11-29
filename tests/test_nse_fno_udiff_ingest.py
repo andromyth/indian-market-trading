@@ -113,3 +113,52 @@ def test_rebuild_derived_range_walks_weekdays_and_persists(tmp_path, monkeypatch
     out = pd.read_parquet(derived)
     assert len(out) == 2
     assert out["date"].dt.strftime("%Y-%m-%d").tolist() == ["2026-01-02", "2026-01-05"]
+
+
+def test_merge_and_persist_downloads_existing_drive_history_before_merging(tmp_path, monkeypatch):
+    derived = tmp_path / "fno_daily_features_2026.parquet"
+    meta = tmp_path / "fno_daily_features_2026.meta.json"
+    range_derived = tmp_path / "fno_daily_features_2024_2026.parquet"
+    range_meta = tmp_path / "fno_daily_features_2024_2026.meta.json"
+
+    monkeypatch.setattr(fno, "BASE", tmp_path)
+    monkeypatch.setattr(fno, "DERIVED", derived)
+    monkeypatch.setattr(fno, "DERIVED_META", meta)
+    monkeypatch.setattr(fno, "RANGE_DERIVED", range_derived)
+    monkeypatch.setattr(fno, "RANGE_DERIVED_META", range_meta)
+
+    prior_2026 = pd.DataFrame(
+        {"symbol": ["SBIN"], "date": [pd.Timestamp("2026-11-23")], "fno_fut_close": [800.0], "fno_atm_iv": [0.20]}
+    )
+    prior_range = pd.DataFrame(
+        {
+            "symbol": ["SBIN", "SBIN"],
+            "date": [pd.Timestamp("2024-11-01"), pd.Timestamp("2026-11-23")],
+            "fno_fut_close": [700.0, 800.0],
+            "fno_atm_iv": [0.18, 0.20],
+        }
+    )
+
+    def fake_drive_download(remote_path, local_path):
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        if remote_path.endswith("fno_daily_features_2026.parquet"):
+            prior_2026.to_parquet(local_path, index=False)
+            return True
+        if remote_path.endswith("fno_daily_features_2024_2026.parquet"):
+            prior_range.to_parquet(local_path, index=False)
+            return True
+        return False
+
+    monkeypatch.setattr(fno, "_drive_download", fake_drive_download)
+
+    new_day = pd.DataFrame(
+        {"symbol": ["SBIN"], "date": [pd.Timestamp("2026-11-25")], "fno_fut_close": [808.0], "fno_atm_iv": [0.21]}
+    )
+    fno._merge_and_persist(new_day, upload=False)
+
+    out_2026 = pd.read_parquet(derived)
+    assert out_2026["date"].dt.strftime("%Y-%m-%d").tolist() == ["2026-11-23", "2026-11-25"]
+    assert out_2026["fno_fut_return"].iloc[1] == pytest.approx(0.01)
+
+    out_range = pd.read_parquet(range_derived)
+    assert out_range["date"].dt.strftime("%Y-%m-%d").tolist() == ["2024-11-01", "2026-11-23", "2026-11-25"]
