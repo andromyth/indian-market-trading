@@ -103,6 +103,12 @@ ALL_NSE_BACKLOG_MAX_SLOTS = max(0, int(os.getenv("ALL_NSE_BACKLOG_MAX_SLOTS") or
 ALL_NSE_BACKLOG_DEADLINE_SECONDS = max(
     5.0, float(os.getenv("ALL_NSE_BACKLOG_DEADLINE_SECONDS") or 90)
 )
+# Hard total wall-clock budget for each /tick invocation so post-capture inference
+# and backlog drain never overrun into the next 5-minute Cloud Scheduler boundary
+# (Cloud Run runs with --max 1 --concurrency 1).
+ALL_NSE_TICK_BUDGET_SECONDS = max(
+    120.0, float(os.getenv("ALL_NSE_TICK_BUDGET_SECONDS") or 240)
+)
 # Optional per-slot lease (module worker_tick_lease.py). It only prevents two
 # instances from double-ticking the same Drive slot. It does NOT make a second
 # instance safe: the INDstocks API permits one active token/session per account,
@@ -499,7 +505,10 @@ def _run_five_minute_backfill() -> None:
         BACKFILL_OPTIONS = {}
 
 
-def _run_all_nse_prediction_in_worker(capture: dict[str, Any]) -> dict[str, Any]:
+def _run_all_nse_prediction_in_worker(
+    capture: dict[str, Any],
+    deadline_seconds: float | None = None,
+) -> dict[str, Any]:
     """Predict the just-persisted ALL-NSE slot in this process.
 
     Falls back to the GitHub Actions compiler when the in-process run is
@@ -515,6 +524,17 @@ def _run_all_nse_prediction_in_worker(capture: dict[str, Any]) -> dict[str, Any]
     if not ALL_NSE_IN_WORKER_PREDICTION:
         fallback["status"] = "DELEGATED_TO_GITHUB_ACTIONS"
         fallback["reason"] = "ALL_NSE_IN_WORKER_PREDICTION is disabled."
+        return fallback
+    budget = (
+        ALL_NSE_IN_WORKER_DEADLINE_SECONDS
+        if deadline_seconds is None
+        else max(0.0, float(deadline_seconds))
+    )
+    if budget < 15.0:
+        fallback["reason"] = (
+            f"Remaining tick budget ({budget:.1f}s) is too small to run prediction "
+            "before the next 5-minute capture; queued for backlog drain."
+        )
         return fallback
     started = datetime.now(timezone.utc)
     outcome: dict[str, Any] = {}
@@ -535,20 +555,20 @@ def _run_all_nse_prediction_in_worker(capture: dict[str, Any]) -> dict[str, Any]
         daemon=True,
     )
     thread.start()
-    thread.join(timeout=ALL_NSE_IN_WORKER_DEADLINE_SECONDS)
+    thread.join(timeout=budget)
     elapsed = round((datetime.now(timezone.utc) - started).total_seconds(), 3)
     if thread.is_alive():
         _log(
             "all_nse_in_worker_prediction_timeout",
             cycle_minute_ist=slot,
-            deadline_seconds=ALL_NSE_IN_WORKER_DEADLINE_SECONDS,
+            deadline_seconds=budget,
             elapsed_seconds=elapsed,
         )
         fallback.update({
             "prediction_latency_seconds": elapsed,
             "reason": (
                 "In-worker prediction exceeded the "
-                f"{ALL_NSE_IN_WORKER_DEADLINE_SECONDS:.0f}s deadline; "
+                f"{budget:.0f}s deadline; "
                 "queued for the backlog drain (GitHub remains the post-close backstop)."
             ),
         })
@@ -1627,6 +1647,9 @@ class WorkerHandler(BaseHTTPRequestHandler):
             # persisted Drive artifacts as before.
             capture_result = result.get("all_universe_capture") or {}
             prediction_started = time.monotonic()
+            remaining_for_prediction = max(
+                0.0, ALL_NSE_TICK_BUDGET_SECONDS - (time.monotonic() - tick_started)
+            )
             if not capture_result or capture_result.get("status") == "NOT_SCHEDULED":
                 result["all_nse_minute_predictions"] = {
                     "status": "NOT_SCHEDULED",
@@ -1634,12 +1657,31 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 }
             else:
                 result["all_nse_minute_predictions"] = _run_all_nse_prediction_in_worker(
-                    capture_result
+                    capture_result,
+                    deadline_seconds=min(
+                        ALL_NSE_IN_WORKER_DEADLINE_SECONDS, remaining_for_prediction
+                    ),
                 )
             prediction_seconds = round(time.monotonic() - prediction_started, 3)
-            # Drain older missed slots (time-boxed) so a timeout, error, or a
-            # scheduler collision can never permanently lose a slot.
-            drain = _drain_missing_prediction_slots()
+            # Drain older missed slots (time-boxed within the remaining tick
+            # budget) so backlog catch-up can never overrun the next 5m slot.
+            remaining_for_drain = max(
+                0.0, ALL_NSE_TICK_BUDGET_SECONDS - (time.monotonic() - tick_started)
+            )
+            if remaining_for_drain < 15.0:
+                drain = {
+                    "status": "DEFERRED_TICK_BUDGET",
+                    "drained": 0,
+                    "attempted": 0,
+                    "remaining_tick_budget_seconds": round(remaining_for_drain, 1),
+                    "results": [],
+                }
+            else:
+                drain = _drain_missing_prediction_slots(
+                    deadline_seconds=min(
+                        ALL_NSE_BACKLOG_DEADLINE_SECONDS, remaining_for_drain
+                    )
+                )
             result["backlog_drain"] = drain
             post_close_backfill = _maybe_start_post_close_backfill(datetime.now(IST))
             result["post_close_backfill"] = post_close_backfill

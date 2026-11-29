@@ -55,7 +55,12 @@ jobs:
               "name": name,
               "schedule": schedule,
               "timeZone": "Asia/Kolkata",
-              "attemptDeadline": "540s",
+              "attemptDeadline": "270s",
+              "retryConfig": {
+                  "retryCount": 1,
+                  "minBackoffDuration": "10s",
+                  "maxRetryDuration": "45s",
+              },
           }))
           PY
           )"
@@ -65,7 +70,7 @@ jobs:
               --header "Authorization: Bearer $ACCESS_TOKEN" \
               --header "Content-Type: application/json" \
               --data "$payload" \
-              "https://cloudscheduler.googleapis.com/v1/$name?updateMask=schedule,timeZone,attemptDeadline")" || {
+              "https://cloudscheduler.googleapis.com/v1/$name?updateMask=schedule,timeZone,attemptDeadline,retryConfig")" || {
                 cat "$response"
                 rm -f "$response"
                 return 1
