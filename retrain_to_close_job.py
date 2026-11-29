@@ -264,9 +264,10 @@ def _download_inputs(root: Path, args: argparse.Namespace) -> tuple[Path, Path, 
             flush=True,
         )
         if consolidation_report.get("symbols_without_archive"):
-            raise RuntimeError(
-                "consolidation found symbols without an archive: "
-                f"{consolidation_report['symbols_without_archive']}"
+            print(
+                "RETRAIN_WARNING_SYMBOLS_WITHOUT_ARCHIVE="
+                + json.dumps(consolidation_report["symbols_without_archive"]),
+                flush=True,
             )
         session_coverage = consolidation_report.get("latest_session_coverage") or {}
         if not session_coverage.get("complete") and not args.allow_stale_archive:
@@ -590,6 +591,7 @@ def main(argv: list[str] | None = None) -> int:
             status["insufficient_history"] = False
 
         bars_dir = work / "bars_5m"
+        min_symbol_sessions = 200 if sessions >= 200 else 0
         assemble_cmd = [
             sys.executable,
             "assemble_native_5m_bars.py",
@@ -599,10 +601,14 @@ def main(argv: list[str] | None = None) -> int:
             str(bars_dir),
             "--sessions",
             str(args.sessions),
+            "--min-sessions",
+            str(min_symbol_sessions),
             "--clean",
             "--symbols",
             ",".join(chosen),
         ]
+        if getattr(args, "target_session_date", None) and str(args.target_session_date).strip():
+            assemble_cmd.extend(["--end", str(args.target_session_date).strip()])
         if _run(assemble_cmd, log_dir / "assemble.log") != 0:
             write_status(status="ASSEMBLE_FAILED")
             return finish(1)

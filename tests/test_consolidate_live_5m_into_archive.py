@@ -184,3 +184,17 @@ def test_consolidate_dry_run_reports_new_rows_without_upload(monkeypatch, tmp_pa
     assert report["symbols_updated"] == 1
     assert report["rows_added"] == 60
     assert store.uploads == []
+
+
+def test_session_coverage_tolerates_sparse_smallcaps_above_threshold():
+    index = pd.date_range("2026-11-27 09:20", periods=75, freq="5min", tz=mod.IST)
+    full = pd.DataFrame({"Close": [100.0] * len(index)}, index=index)
+    # 80% of the universe has all 75 slots; 20% had no trades or partial candles.
+    frames = {f"S{i:03d}": full for i in range(8)}
+    symbols = [f"S{i:03d}" for i in range(10)]
+
+    report = mod.session_coverage_report(frames, symbols)
+
+    assert report["complete"] is True
+    assert report["missing_slots"] == []
+    assert report["min_slot_coverage_ratio"] == 0.8

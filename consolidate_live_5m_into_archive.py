@@ -40,7 +40,10 @@ MAX_SESSIONS = 500
 MIN_BARS_PER_SESSION = 50
 PARQUET_MIME = "application/vnd.apache.parquet"
 FOLDER_MIME = "application/vnd.google-apps.folder"
-MIN_SLOT_COVERAGE = 0.90
+# Individual illiquid stocks can miss a 5-minute candle on a quiet day without
+# indicating a session-wide capture failure; 0.70 catches real outages while
+# tolerating ~20-30% natural small-cap sparsity across the 500-symbol roster.
+MIN_SLOT_COVERAGE = 0.70
 
 
 def expected_session_slots(first: time | None = None, last: time | None = None) -> list[time]:
