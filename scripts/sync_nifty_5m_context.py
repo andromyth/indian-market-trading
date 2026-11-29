@@ -38,10 +38,60 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _finalize_nsei_5m_bars(frame: pd.DataFrame, *, cutoff: pd.Timestamp | None = None) -> pd.DataFrame:
+    """Validate regular NSE 5m bar-start candles and convert to close-stamped naive-IST OHLCV."""
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=COLS)
+    work = frame.copy()
+    idx = pd.DatetimeIndex(pd.to_datetime(work.index, errors="coerce"))
+    work.index = idx.tz_localize(IST) if idx.tz is None else idx.tz_convert(IST)
+    work = work.loc[~work.index.isna() & work["Close"].notna() & (work["Close"] > 0)].sort_index()
+    work = work.loc[~work.index.duplicated(keep="last")]
+
+    # Regular NSE 5m bar starts are 09:15..15:25 inclusive; bar-close stamp is start + 5 min.
+    tod = work.index.hour * 60 + work.index.minute
+    regular = (tod >= 9 * 60 + 15) & (tod <= 15 * 60 + 25) & (work.index.minute % 5 == 0)
+    work = work.loc[regular].copy()
+    work.index = work.index + pd.Timedelta(minutes=5)
+    if cutoff is not None:
+        bound = pd.Timestamp(cutoff)
+        bound = bound.tz_localize(IST) if bound.tzinfo is None else bound.tz_convert(IST)
+        work = work.loc[work.index <= bound]
+
+    out = work.reset_index().rename(columns={work.index.name or "index": "Timestamp"})
+    if "Timestamp" not in out.columns:
+        out = out.rename(columns={out.columns[0]: "Timestamp"})
+    out["Timestamp"] = pd.to_datetime(out["Timestamp"]).dt.tz_localize(None).astype("datetime64[us]")
+    for col in ("Open", "High", "Low", "Close", "Volume"):
+        out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
+    return out[COLS].dropna(subset=["Timestamp", "Close"]).sort_values("Timestamp").reset_index(drop=True)
+
+
+def fetch_yfinance_nsei_5m(range_str: str = "60d") -> pd.DataFrame:
+    """Fetch ^NSEI 5m OHLCV via yfinance (uses Yahoo cookie/crumb session)."""
+    import yfinance as yf
+
+    df = yf.Ticker("^NSEI").history(
+        period=range_str,
+        interval="5m",
+        auto_adjust=False,
+        actions=False,
+        timeout=20,
+    )
+    if df is None or df.empty:
+        return pd.DataFrame(columns=COLS[1:])
+    rename = {c: str(c).strip().title() for c in df.columns}
+    df = df.rename(columns=rename)
+    for col in COLS[1:]:
+        if col not in df.columns:
+            df[col] = np.nan
+    return df[COLS[1:]]
+
+
 def fetch_yahoo_nsei_5m(range_str: str = "60d") -> dict[str, Any]:
     """Fetch raw Yahoo Finance v8 chart JSON for ^NSEI with query2/query1 fallback."""
     headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/140 Safari/537.36",
+        "User-Agent": "Mozilla/5.0",
         "Accept": "application/json,text/plain,*/*",
     }
     last_exc: Exception | None = None
@@ -77,25 +127,7 @@ def normalize_yahoo_nsei_5m(payload: dict[str, Any], *, cutoff: pd.Timestamp | N
         },
         index=idx,
     )
-    frame = frame.loc[frame["Close"].notna() & (frame["Close"] > 0)].sort_index()
-    frame = frame.loc[~frame.index.duplicated(keep="last")]
-
-    # Regular NSE 5m bar starts are 09:15..15:25 inclusive; bar-close stamp is start + 5 min.
-    tod = frame.index.hour * 60 + frame.index.minute
-    regular = (tod >= 9 * 60 + 15) & (tod <= 15 * 60 + 25) & (frame.index.minute % 5 == 0)
-    frame = frame.loc[regular].copy()
-    frame.index = frame.index + pd.Timedelta(minutes=5)
-    if cutoff is not None:
-        bound = pd.Timestamp(cutoff)
-        bound = bound.tz_localize(IST) if bound.tzinfo is None else bound.tz_convert(IST)
-        frame = frame.loc[frame.index <= bound]
-
-    # Store naive IST Timestamp to match existing nifty50_5m_merged_close_only.parquet.
-    out = frame.reset_index().rename(columns={"index": "Timestamp"})
-    out["Timestamp"] = pd.to_datetime(out["Timestamp"]).dt.tz_localize(None).astype("datetime64[us]")
-    for col in ("Open", "High", "Low", "Close", "Volume"):
-        out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
-    return out[COLS].dropna(subset=["Timestamp", "Close"]).sort_values("Timestamp").reset_index(drop=True)
+    return _finalize_nsei_5m_bars(frame, cutoff=cutoff)
 
 
 def merge_nifty_context(existing: pd.DataFrame | None, fresh: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
@@ -186,8 +218,15 @@ def main(argv: list[str] | None = None) -> int:
     else:
         cutoff = now_ist
 
-    payload = fetch_yahoo_nsei_5m(args.range)
-    fresh_df = normalize_yahoo_nsei_5m(payload, cutoff=cutoff)
+    fresh_df = pd.DataFrame(columns=COLS)
+    try:
+        yf_raw = fetch_yfinance_nsei_5m(args.range)
+        fresh_df = _finalize_nsei_5m_bars(yf_raw, cutoff=cutoff)
+    except Exception as exc:
+        print(f"YFINANCE_WARN: {type(exc).__name__}: {exc}", flush=True)
+    if fresh_df.empty:
+        payload = fetch_yahoo_nsei_5m(args.range)
+        fresh_df = normalize_yahoo_nsei_5m(payload, cutoff=cutoff)
     if fresh_df.empty:
         raise RuntimeError("Yahoo Finance returned no usable ^NSEI 5m candles")
 
