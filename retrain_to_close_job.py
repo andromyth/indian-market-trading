@@ -114,12 +114,17 @@ def choose_universe(
     available: dict[str, Any],
     fno: pd.DataFrame,
     *,
-    universe: str = "fno",
-    max_symbols: int = 300,
+    universe: str = "pinned",
+    max_symbols: int = 500,
 ) -> list[str]:
-    """Pick trainable archive symbols, defaulting to the liquid F&O universe."""
+    """Pick trainable archive symbols, defaulting to the owner-pinned 500 roster."""
     names = set(available)
-    if universe == "fno":
+    if universe in ("pinned", "focused"):
+        from prediction_universe import authoritative_roster
+
+        roster = authoritative_roster()
+        chosen = [s for s in roster if s in names and s not in INDEX_SYMBOLS]
+    elif universe == "fno":
         if "symbol" not in fno.columns:
             raise RuntimeError("F&O parquet has no symbol column")
         counts = fno["symbol"].map(_norm_symbol)
@@ -129,7 +134,7 @@ def choose_universe(
     elif universe == "all":
         chosen = sorted(s for s in names if s not in INDEX_SYMBOLS)
     else:
-        raise ValueError("universe must be 'fno' or 'all'")
+        raise ValueError("universe must be 'pinned', 'fno', or 'all'")
     if max_symbols > 0:
         chosen = chosen[:max_symbols]
     return chosen
@@ -233,10 +238,14 @@ def _download_inputs(root: Path, args: argparse.Namespace) -> tuple[Path, Path, 
     if args.consolidate_live_days > 0:
         import consolidate_live_5m_into_archive as consolidation
 
-        # Consolidate only through the latest completed session. Using "now"
+        # Consolidate only through the target/latest completed session. Using "now"
         # folds a partial in-progress session into the archive and then fails
         # the slot-coverage gate against an incomplete day.
-        consolidate_end = latest_completed_nse_session(datetime.now(IST))
+        if getattr(args, "target_session_date", None) and str(args.target_session_date).strip():
+            from datetime import date
+            consolidate_end = date.fromisoformat(str(args.target_session_date).strip())
+        else:
+            consolidate_end = latest_completed_nse_session(datetime.now(IST))
         print(
             "RETRAIN_CONSOLIDATE_END_DATE=" + consolidate_end.isoformat(),
             flush=True,
@@ -377,9 +386,10 @@ def _upload_run(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--universe", choices=("fno", "all"), default="fno")
+    parser.add_argument("--universe", choices=("pinned", "focused", "fno", "all"), default="pinned")
     parser.add_argument("--sessions", type=int, default=500)
-    parser.add_argument("--max-symbols", type=int, default=300)
+    parser.add_argument("--max-symbols", type=int, default=500)
+    parser.add_argument("--target-session-date", type=str, default="", help="Explicit NSE session date YYYY-MM-DD for freshness comparison (default: latest completed session)")
     parser.add_argument("--cost", type=float, default=0.0011)
     parser.add_argument("--warmup-bars", type=int, default=3)
     parser.add_argument(
@@ -537,7 +547,11 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
         if not args.drive_root:
-            expected = latest_completed_nse_session(datetime.now(IST)).isoformat()
+            expected = (
+                str(args.target_session_date).strip()
+                if getattr(args, "target_session_date", None) and str(args.target_session_date).strip()
+                else latest_completed_nse_session(datetime.now(IST)).isoformat()
+            )
             equity_last = (report.get("equity") or {}).get("last_session")
             fresh, freshness_reason = archive_freshness(equity_last, expected)
             status.update(

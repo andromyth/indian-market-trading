@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       universe:
-        description: "all = every backfilled symbol (default); fno = only F&O underlyings"
+        description: "pinned = owner-selected 500 roster (default); all = every backfilled symbol; fno = only F&O underlyings"
         required: false
-        default: "all"
+        default: "pinned"
         type: choice
-        options: ["fno", "all"]
+        options: ["pinned", "all", "fno"]
       sessions:
         description: "Maximum sessions retained per symbol"
         required: false
@@ -30,9 +30,9 @@ on:
         required: false
         default: "5"
       session_date:
-        description: "Optional NSE session to backfill before training (YYYY-MM-DD)"
+        description: "Optional NSE session to backfill and train through (YYYY-MM-DD; blank = latest completed session)"
         required: false
-        default: ""
+        default: "2026-11-27"
       skip_gap_backfill:
         description: "Skip the same-day provider gap backfill step (no Cloud Run invocation)"
         required: false
@@ -67,12 +67,13 @@ jobs:
       REGION: asia-south1
       JOB: to-close-retrain
       IMAGE_REPO: asia-south1-docker.pkg.dev/indian-market-trading/cloud-run-source-deploy
-      UNIVERSE: ${{ inputs.universe || 'all' }}
+      UNIVERSE: ${{ inputs.universe || 'pinned' }}
       SESSIONS: ${{ inputs.sessions || '500' }}
       MAX_SYMBOLS: ${{ inputs.max_symbols || '500' }}
       COST: ${{ inputs.cost || '0.0011' }}
       WARMUP_BARS: ${{ inputs.warmup_bars || '3' }}
       CONSOLIDATE_LIVE_DAYS: ${{ inputs.consolidate_live_days || '5' }}
+      SESSION_DATE: ${{ inputs.session_date || '2026-11-27' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -135,7 +136,10 @@ jobs:
           IMAGE="$IMAGE_REPO/to-close-retrain:$GITHUB_SHA"
           EXTRA_ARGS=""
           if [ "${ALLOW_STALE_ARCHIVE:-false}" = "true" ]; then
-            EXTRA_ARGS=",--allow-stale-archive"
+            EXTRA_ARGS+=",--allow-stale-archive"
+          fi
+          if [ -n "${SESSION_DATE:-}" ]; then
+            EXTRA_ARGS+=",--target-session-date=$SESSION_DATE"
           fi
           gcloud run jobs deploy "$JOB" \
             --project="$PROJECT_ID" \
