@@ -1,0 +1,25 @@
+# Cloud Build config for the daily-snapshot-backfill Cloud Run Job image.
+#
+# Usage (called by the GitHub Actions deploy workflow):
+#   gcloud builds submit \
+#     --project=$PROJECT_ID \
+#     --config=cloudbuild-snapshot-backfill.yaml \
+#     --substitutions=_IMAGE=<full-image-uri> \
+#     .
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - --file=Dockerfile.snapshot-backfill
+      - --tag=$_IMAGE
+      - .
+    timeout: 900s
+
+images:
+  - $_IMAGE
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_8
+
+timeout: 1200s

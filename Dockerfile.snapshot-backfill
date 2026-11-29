@@ -1,0 +1,28 @@
+# Dedicated Docker image for the daily-snapshot-backfill Cloud Run Job.
+#
+# Kept separate from the main autonomous_intraday_worker_service Dockerfile so
+# the job image can be rebuilt and deployed independently without affecting the
+# live intraday-worker service.
+
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    INDIAN_MARKET_RESEARCH_ROOT=/tmp/Indian_Market_Research
+
+WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt /app/requirements.txt
+RUN python -m pip install --no-cache-dir --upgrade pip \
+    && python -m pip install --no-cache-dir -r /app/requirements.txt \
+    && python -m pip install --no-cache-dir "pyarrow<25" \
+    && python -m pip check
+
+COPY . /app
+
+# Cloud Run Jobs do not bind a port; CMD is the job entrypoint.
+CMD ["python", "-u", "snapshot_backfill_job.py"]

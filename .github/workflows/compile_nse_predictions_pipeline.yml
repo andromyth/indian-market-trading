@@ -1,0 +1,147 @@
+name: "[2/3] 6 PM IST — Compile ALL-NSE Drive predictions"
+
+# Stage 2 of the daily pipeline.
+# Fires at 18:00 IST (12:30 UTC) on weekdays.
+# 2-hour gap after the 16:00 IST backfill job gives the Cloud Run Job
+# plenty of time to close snapshot gaps and exit cleanly before compile reads Drive.
+#
+# Pipeline order:
+#   16:00 IST  →  daily_snapshot_backfill_pipeline.yml   (backfill Cloud Run Job)
+#   18:00 IST  →  this workflow                          (compile)
+#   22:00 IST  →  model_retraining_pipeline.yml          (prediction learning / model retraining)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "live (default) or recover"
+        required: false
+        default: live
+      recover_date:
+        description: "Recovery date YYYY-MM-DD (live mode: leave blank)"
+        required: false
+        default: ""
+  schedule:
+    # 18:00 IST = 12:30 UTC
+    - cron: "30 12 * * 1-5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-compile-nse-predictions
+  # Never cancel a running compile when a manual dispatch arrives; queue it.
+  cancel-in-progress: false
+
+jobs:
+  compile:
+    name: Compile ALL-NSE Drive predictions (18:00 IST)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest
+
+      - name: Set repository import path
+        run: echo "PYTHONPATH=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+
+      - name: Resolve India market date for history cache
+        id: market_date
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          value = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y%m%d")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write("value=" + value + "\n")
+          PY
+
+      - name: Restore Drive history cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/drive_all_nse/history_cache
+          key: nse-history-${{ steps.market_date.outputs.value }}
+          restore-keys: |
+            nse-history-
+
+      - name: Restore consolidated live OHLCV state
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/drive_all_nse/live_state
+          key: nse-live-${{ steps.market_date.outputs.value }}-${{ github.run_id }}
+          restore-keys: |
+            nse-live-${{ steps.market_date.outputs.value }}-
+            nse-live-
+
+      - name: Verify Drive credentials
+        run: |
+          python - <<'PY'
+          import os
+          from persistent_store import drive_status
+          if not os.getenv("GOOGLE_OAUTH_TOKEN_JSON") or not os.getenv("GOOGLE_DRIVE_ROOT_ID"):
+              raise SystemExit("Google Drive secrets are missing.")
+          status = drive_status(require_write=True)
+          print({k: status.get(k) for k in ("configured", "reachable", "write_ready", "auth_method")})
+          if status.get("reachable") is not True or status.get("write_ready") is not True:
+              raise SystemExit("Google Drive read/write preflight failed.")
+          PY
+
+      - name: Compile and test Drive-only prediction path
+        run: |
+          set -euo pipefail
+          python -m py_compile drive_all_nse_prediction_compiler.py all_nse_minute_prediction_capture.py
+          pytest -q \
+            tests/test_indstocks_client.py \
+            tests/test_all_nse_minute_prediction_capture.py \
+            tests/test_drive_all_nse_prediction_compiler.py \
+            tests/test_autonomous_intraday_worker.py \
+            tests/test_market_news_pit_collector.py
+
+      - name: Compile latest persisted Drive snapshot and upload predictions
+        env:
+          ALL_NSE_COMPILER_MODE: ${{ github.event.inputs.mode || 'live' }}
+          ALL_NSE_RECOVER_DATE: ${{ github.event.inputs.recover_date || '' }}
+        run: python -u drive_all_nse_prediction_compiler.py
+
+      - name: Publish daily tradable picks
+        continue-on-error: true
+        run: python -u daily_picks.py
+
+      - name: Save updated Drive history cache
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: /tmp/drive_all_nse/history_cache
+          key: nse-history-${{ steps.market_date.outputs.value }}
+
+      - name: Save consolidated live OHLCV state
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: /tmp/drive_all_nse/live_state
+          key: nse-live-${{ steps.market_date.outputs.value }}-${{ github.run_id }}
+
+      - name: Summarise compile outcome
+        if: always()
+        shell: bash
+        run: |
+          echo "## Compile outcome" >> "$GITHUB_STEP_SUMMARY"
+          echo "Status: **${{ job.status }}**" >> "$GITHUB_STEP_SUMMARY"
+          echo "Fired at: 18:00 IST (12:30 UTC)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Next stage: model retraining fires at **22:00 IST** (16:30 UTC)." >> "$GITHUB_STEP_SUMMARY"

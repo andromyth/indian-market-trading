@@ -1,0 +1,115 @@
+name: Deploy daily-snapshot-backfill Cloud Run Job
+
+# Builds a fresh image and redeploys the Cloud Run Job definition.
+# Run this once after merging, or whenever the job code / image spec changes.
+# It does NOT trigger an execution; that is done by the Cloud Scheduler job
+# (or by daily_snapshot_backfill_schedule.yml).
+
+on:
+  workflow_dispatch:
+    inputs:
+      end_date:
+        description: "Lookback anchor date YYYY-MM-DD (defaults to today IST)"
+        required: false
+        default: ""
+      smoke:
+        description: "Smoke-test run (true/false)"
+        required: false
+        default: "false"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-daily-snapshot-backfill-job
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      PROJECT_ID: indian-market-trading
+      REGION: asia-south1
+      JOB: daily-snapshot-backfill
+      IMAGE_REPO: asia-south1-docker.pkg.dev/indian-market-trading/cloud-run-source-deploy
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          project_id: indian-market-trading
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: indian-market-trading
+
+      - name: Resolve end date
+        id: dates
+        shell: bash
+        run: |
+          END_DATE="${{ github.event.inputs.end_date }}"
+          if [ -z "$END_DATE" ]; then
+            END_DATE="$(TZ=Asia/Kolkata date +%Y-%m-%d)"
+          fi
+          echo "end_date=$END_DATE" >> "$GITHUB_OUTPUT"
+          echo "RESOLVED_END_DATE=$END_DATE"
+
+      - name: Cancel any in-flight executions
+        shell: bash
+        run: |
+          set -uo pipefail
+          for ex in $(gcloud run jobs executions list --job="$JOB" \
+            --project="$PROJECT_ID" --region="$REGION" --format='value(name)' 2>/dev/null || true); do
+            gcloud run jobs executions cancel "$ex" \
+              --project="$PROJECT_ID" --region="$REGION" --quiet || true
+          done
+
+      - name: Build snapshot-backfill image
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="$IMAGE_REPO/daily-snapshot-backfill:$GITHUB_SHA"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          echo "BUILDING_IMAGE=$IMAGE"
+          if ! gcloud builds submit \
+            --project="$PROJECT_ID" \
+            --config=cloudbuild-snapshot-backfill.yaml \
+            --substitutions="_IMAGE=$IMAGE" \
+            . ; then
+            BUILD_ID="$(gcloud builds list --project="$PROJECT_ID" --limit=1 --format='value(id)')"
+            echo "CLOUD_BUILD_FAILED_ID=$BUILD_ID"
+            gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" 2>&1 | tail -n 80 || true
+            exit 1
+          fi
+
+      - name: Deploy Cloud Run Job
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcloud run jobs deploy "$JOB" \
+            --project="$PROJECT_ID" \
+            --region="$REGION" \
+            --image="$IMAGE" \
+            --service-account "indian-market-intraday-runtime@$PROJECT_ID.iam.gserviceaccount.com" \
+            --cpu 2 --memory 4Gi \
+            --task-timeout 7200 \
+            --max-retries 1 \
+            --command python --args="-u,snapshot_backfill_job.py" \
+            --set-env-vars "BACKFILL_LOOKBACK_DAYS=30,BACKFILL_MAX_PER_RUN=10,BACKFILL_STOP_HOUR=8,BACKFILL_STOP_MIN=30,BACKFILL_SMOKE=${{ github.event.inputs.smoke || 'false' }}" \
+            --set-secrets "GOOGLE_DRIVE_ROOT_ID=google-drive-root-id:latest,GDRIVE_ROOT_FOLDER_ID=google-drive-root-id:latest,GOOGLE_OAUTH_TOKEN_JSON=google-oauth-token-json:latest,GOOGLE_SERVICE_ACCOUNT_JSON=google-service-account-json:latest"
+          gcloud run jobs describe "$JOB" \
+            --project="$PROJECT_ID" --region="$REGION" \
+            --format='yaml(name,spec.template.spec.template.spec.containers[0].image,spec.template.spec.template.spec.timeoutSeconds,spec.template.spec.template.spec.maxRetries)'
+
+      - name: Verify job description
+        shell: bash
+        run: |
+          gcloud run jobs describe "$JOB" \
+            --project="$PROJECT_ID" --region="$REGION" \
+            --format='table(name,spec.template.spec.template.spec.containers[0].image)'
