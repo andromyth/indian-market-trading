@@ -1,16 +1,14 @@
-name: "[3/3] 9 PM IST — Prediction learning / model retraining"
+name: "[3/3] 10 PM IST — Prediction learning / model retraining"
 
 # Stage 3 of the daily pipeline.
-# Fires at 21:00 IST (15:30 UTC) on weekdays — well after compilation finishes
-# and after any delayed outcome matching for the NSE cash session has completed.
-#
-# This workflow mirrors autonomous_prediction_learning.yml but is pinned to the
-# 21:00 IST slot in the daily three-stage pipeline.
+# Fires at 22:00 IST (16:30 UTC) on weekdays.
+# 4-hour gap after the 18:00 IST compile (which caps at 25 min) guarantees
+# prediction outputs are fully persisted on Drive before learning reads them.
 #
 # Pipeline order:
-#   16:00 IST  →  daily_snapshot_backfill_pipeline.yml
-#   17:00 IST  →  compile_nse_predictions_pipeline.yml
-#   21:00 IST  →  this workflow  (prediction learning / model retraining)
+#   16:00 IST  →  daily_snapshot_backfill_pipeline.yml   (backfill Cloud Run Job)
+#   18:00 IST  →  compile_nse_predictions_pipeline.yml   (compile)
+#   22:00 IST  →  this workflow                          (prediction learning / model retraining)
 
 on:
   workflow_dispatch:
@@ -24,21 +22,21 @@ on:
         required: false
         default: ""
   schedule:
-    # 21:00 IST = 15:30 UTC
-    - cron: "30 15 * * 1-5"
+    # 22:00 IST = 16:30 UTC
+    - cron: "30 16 * * 1-5"
 
 permissions:
   contents: read
 
 concurrency:
   group: daily-model-retraining
-  # Never cancel mid-write: persists candidate registry, active profiles, and
-  # latest-report pointers. New runs queue behind the current run.
+  # Never cancel mid-write: persists candidate registry, active profiles,
+  # and latest-report pointers. New runs queue behind the current run.
   cancel-in-progress: false
 
 jobs:
   retrain:
-    name: Prediction learning and model retraining
+    name: Prediction learning and model retraining (22:00 IST)
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
@@ -63,7 +61,7 @@ jobs:
         id: target
         env:
           REQUESTED_START_DATE: ${{ github.event.inputs.start_date || '' }}
-          REQUESTED_END_DATE: ${{ github.event.inputs.end_date || '' }}
+          REQUESTED_END_DATE:   ${{ github.event.inputs.end_date   || '' }}
         run: |
           python - <<'PY'
           import os
@@ -79,7 +77,7 @@ jobs:
           start = date.fromisoformat(start_text) if start_text else end - timedelta(days=29)
           if end < start:
               raise SystemExit("learning end date is before start date")
-          # At 21:00 IST we are safely past the 15:30 IST cash close.
+          # At 22:00 IST we are safely past the 15:30 IST cash close.
           after_cash_close = now.time() >= time(15, 30)
           should_run = (
               end <= today
@@ -145,5 +143,6 @@ jobs:
         run: |
           echo "## Model retraining outcome" >> "$GITHUB_STEP_SUMMARY"
           echo "Status: **${{ job.status }}**" >> "$GITHUB_STEP_SUMMARY"
+          echo "Fired at: 22:00 IST (16:30 UTC)" >> "$GITHUB_STEP_SUMMARY"
           echo "learning_dates: ${{ steps.target.outputs.start_date }} – ${{ steps.target.outputs.end_date }}" >> "$GITHUB_STEP_SUMMARY"
           echo "should_run: ${{ steps.target.outputs.should_run }}" >> "$GITHUB_STEP_SUMMARY"

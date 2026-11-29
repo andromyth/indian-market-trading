@@ -1,16 +1,14 @@
-name: "[2/3] 5 PM IST — Compile ALL-NSE Drive predictions"
+name: "[2/3] 6 PM IST — Compile ALL-NSE Drive predictions"
 
 # Stage 2 of the daily pipeline.
-# Fires at 17:00 IST (11:30 UTC) on weekdays, 1 hour after the snapshot
-# backfill job starts, giving the backfill time to close any gaps.
-#
-# This workflow mirrors compile_all_nse_predictions_from_drive.yml but is
-# pinned to the 17:00 IST slot in the daily three-stage pipeline.
+# Fires at 18:00 IST (12:30 UTC) on weekdays.
+# 2-hour gap after the 16:00 IST backfill job gives the Cloud Run Job
+# plenty of time to close snapshot gaps and exit cleanly before compile reads Drive.
 #
 # Pipeline order:
-#   16:00 IST  →  daily_snapshot_backfill_pipeline.yml
-#   17:00 IST  →  this workflow  (compile)
-#   21:00 IST  →  model_retraining_pipeline.yml
+#   16:00 IST  →  daily_snapshot_backfill_pipeline.yml   (backfill Cloud Run Job)
+#   18:00 IST  →  this workflow                          (compile)
+#   22:00 IST  →  model_retraining_pipeline.yml          (prediction learning / model retraining)
 
 on:
   workflow_dispatch:
@@ -24,19 +22,20 @@ on:
         required: false
         default: ""
   schedule:
-    # 17:00 IST = 11:30 UTC
-    - cron: "30 11 * * 1-5"
+    # 18:00 IST = 12:30 UTC
+    - cron: "30 12 * * 1-5"
 
 permissions:
   contents: read
 
 concurrency:
   group: daily-compile-nse-predictions
+  # Never cancel a running compile when a manual dispatch arrives; queue it.
   cancel-in-progress: false
 
 jobs:
   compile:
-    name: Compile ALL-NSE Drive predictions
+    name: Compile ALL-NSE Drive predictions (18:00 IST)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -144,4 +143,5 @@ jobs:
         run: |
           echo "## Compile outcome" >> "$GITHUB_STEP_SUMMARY"
           echo "Status: **${{ job.status }}**" >> "$GITHUB_STEP_SUMMARY"
-          echo "Next stage: model retraining fires independently at 21:00 IST." >> "$GITHUB_STEP_SUMMARY"
+          echo "Fired at: 18:00 IST (12:30 UTC)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Next stage: model retraining fires at **22:00 IST** (16:30 UTC)." >> "$GITHUB_STEP_SUMMARY"
