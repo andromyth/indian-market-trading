@@ -1,0 +1,149 @@
+name: "[3/3] 9 PM IST — Prediction learning / model retraining"
+
+# Stage 3 of the daily pipeline.
+# Fires at 21:00 IST (15:30 UTC) on weekdays — well after compilation finishes
+# and after any delayed outcome matching for the NSE cash session has completed.
+#
+# This workflow mirrors autonomous_prediction_learning.yml but is pinned to the
+# 21:00 IST slot in the daily three-stage pipeline.
+#
+# Pipeline order:
+#   16:00 IST  →  daily_snapshot_backfill_pipeline.yml
+#   17:00 IST  →  compile_nse_predictions_pipeline.yml
+#   21:00 IST  →  this workflow  (prediction learning / model retraining)
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "First ledger date YYYY-MM-DD (blank = last 30 days)"
+        required: false
+        default: ""
+      end_date:
+        description: "Last ledger date YYYY-MM-DD (blank = today IST)"
+        required: false
+        default: ""
+  schedule:
+    # 21:00 IST = 15:30 UTC
+    - cron: "30 15 * * 1-5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-model-retraining
+  # Never cancel mid-write: persists candidate registry, active profiles, and
+  # latest-report pointers. New runs queue behind the current run.
+  cancel-in-progress: false
+
+jobs:
+  retrain:
+    name: Prediction learning and model retraining
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Resolve learning date range and NSE session
+        id: target
+        env:
+          REQUESTED_START_DATE: ${{ github.event.inputs.start_date || '' }}
+          REQUESTED_END_DATE: ${{ github.event.inputs.end_date || '' }}
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import date, datetime, time, timedelta
+          from zoneinfo import ZoneInfo
+          from market_session_guard import is_nse_trading_day
+
+          now = datetime.now(ZoneInfo("Asia/Kolkata"))
+          today = now.date()
+          start_text = os.environ.get("REQUESTED_START_DATE", "").strip()
+          end_text   = os.environ.get("REQUESTED_END_DATE",   "").strip()
+          end   = date.fromisoformat(end_text)   if end_text   else today
+          start = date.fromisoformat(start_text) if start_text else end - timedelta(days=29)
+          if end < start:
+              raise SystemExit("learning end date is before start date")
+          # At 21:00 IST we are safely past the 15:30 IST cash close.
+          after_cash_close = now.time() >= time(15, 30)
+          should_run = (
+              end <= today
+              and is_nse_trading_day(end)
+              and (end < today or after_cash_close)
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"start_date={start.isoformat()}\n")
+              out.write(f"end_date={end.isoformat()}\n")
+              out.write(f"should_run={'true' if should_run else 'false'}\n")
+          print(
+              f"learning_start={start} learning_end={end} "
+              f"trading_day={is_nse_trading_day(end)} "
+              f"after_cash_close={after_cash_close} learning_allowed={should_run}"
+          )
+          PY
+
+      - name: Verify Google Drive read/write access
+        id: drive
+        if: steps.target.outputs.should_run == 'true'
+        run: |
+          python - <<'PY'
+          from persistent_store import drive_status
+          status = drive_status(require_write=True)
+          print(status)
+          if not status.get("configured") or status.get("reachable") is False or status.get("write_ready") is False:
+              raise SystemExit(
+                  "Google Drive read/write preflight failed: "
+                  + str(status.get("reason", "not ready"))
+              )
+          PY
+
+      - name: Diagnose prediction errors and evaluate challenger corrections
+        if: steps.target.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          python -u prediction_learning_engine.py \
+            --start-date "${{ steps.target.outputs.start_date }}" \
+            --end-date   "${{ steps.target.outputs.end_date }}" \
+            --segment service \
+            --train-fraction 0.70 \
+            --strict
+
+      - name: Score full-NSE prediction ledger and stage validated calibration
+        if: >-
+          !cancelled() &&
+          steps.target.outputs.should_run == 'true' &&
+          steps.target.outcome == 'success' &&
+          steps.drive.outcome == 'success'
+        run: |
+          set -euo pipefail
+          python -u all_nse_prediction_learning.py \
+            --start-date "${{ steps.target.outputs.start_date }}" \
+            --end-date   "${{ steps.target.outputs.end_date }}"
+
+      - name: Skipped notice
+        if: steps.target.outputs.should_run != 'true'
+        run: echo "RETRAIN_SKIPPED — not an NSE trading day or before cash close"
+
+      - name: Summarise retraining outcome
+        if: always()
+        shell: bash
+        run: |
+          echo "## Model retraining outcome" >> "$GITHUB_STEP_SUMMARY"
+          echo "Status: **${{ job.status }}**" >> "$GITHUB_STEP_SUMMARY"
+          echo "learning_dates: ${{ steps.target.outputs.start_date }} – ${{ steps.target.outputs.end_date }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "should_run: ${{ steps.target.outputs.should_run }}" >> "$GITHUB_STEP_SUMMARY"

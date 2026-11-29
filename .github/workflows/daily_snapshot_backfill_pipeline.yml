@@ -1,95 +1,77 @@
-name: Daily snapshot backfill → compile → retrain pipeline
+name: "[1/3] 4 PM IST — Backfill missing 5-min snapshots (Cloud Run Job)"
 
-# Runs the daily missing-snapshot backfill Cloud Run Job, waits for it to
-# finish, then triggers compilation (drive predictions) and model retraining.
+# Stage 1 of the daily pipeline.
+# Fires at 16:00 IST (10:30 UTC) on weekdays — 30 min after NSE cash close
+# (15:30 IST) so all intraday source bars are settled before the job reads them.
 #
-# Schedule: 00:30 UTC (06:00 IST) on weekdays — well before the 09:59 UTC
-# (15:29 IST) compilation window so the backfill has up to 2 hours to close
-# any gaps before compilation reads from Drive.
+# The Cloud Run Job detects any NSE sessions in a rolling 30-day window that are
+# missing Delivery PIT snapshots (and/or 5-min bar snapshots) and rebuilds them
+# by calling the production refresh script for each gap.
 #
-# The pipeline is deliberately non-blocking at the backfill stage:
-# compilation and retraining fire even if gaps remain (status
-# BACKFILL_BATCH_COMPLETED_GAPS_REMAIN or BACKFILL_STOPPED_RESUMABLE),
-# because the most recent complete data is always sufficient for the models.
+# Pipeline order:
+#   16:00 IST  →  this job  (backfill missing snapshots)
+#   17:00 IST  →  compile_nse_predictions_pipeline.yml
+#   21:00 IST  →  model_retraining_pipeline.yml
+#
+# Non-blocking: gaps are never fatal for the downstream compile + retrain steps.
 
 on:
   workflow_dispatch:
     inputs:
-      skip_backfill:
-        description: "Skip the backfill step (true/false)"
-        required: false
-        default: "false"
       smoke:
-        description: "Run backfill in smoke-test mode (true/false)"
+        description: "Smoke-test run (true/false)"
         required: false
         default: "false"
   schedule:
-    # 00:30 UTC = 06:00 IST on weekdays
-    - cron: "30 0 * * 1-5"
+    # 16:00 IST = 10:30 UTC
+    - cron: "30 10 * * 1-5"
 
 permissions:
   contents: read
-  actions: write   # needed to trigger downstream workflow_dispatch calls
+  actions: write
 
 concurrency:
-  group: daily-snapshot-backfill-pipeline
-  # Never cancel a running pipeline mid-execution; queue the new run.
+  group: daily-5m-snapshot-backfill
   cancel-in-progress: false
 
 jobs:
-  # ------------------------------------------------------------------ #
-  # Stage 1: missing snapshot backfill (Cloud Run Job)                  #
-  # ------------------------------------------------------------------ #
   backfill:
-    name: Backfill missing daily snapshots
+    name: Backfill missing 5-min snapshots
     runs-on: ubuntu-latest
-    timeout-minutes: 150   # 2.5 h; job self-terminates at 08:30 IST
-    outputs:
-      backfill_status: ${{ steps.run_backfill.outputs.backfill_status }}
-      skipped: ${{ steps.check_skip.outputs.skipped }}
+    # Allow up to 55 min so the job finishes well before the 17:00 IST compile.
+    timeout-minutes: 55
 
     steps:
-      - name: Check whether backfill is skipped
-        id: check_skip
-        shell: bash
-        run: |
-          SKIP="${{ github.event.inputs.skip_backfill }}"
-          echo "skipped=${SKIP:-false}" >> "$GITHUB_OUTPUT"
-
       - name: Check out repository
-        if: steps.check_skip.outputs.skipped != 'true'
         uses: actions/checkout@v4
 
       - name: Authenticate to Google Cloud
-        if: steps.check_skip.outputs.skipped != 'true'
         uses: google-github-actions/auth@v2
         with:
           credentials_json: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           project_id: indian-market-trading
 
       - name: Set up gcloud
-        if: steps.check_skip.outputs.skipped != 'true'
         uses: google-github-actions/setup-gcloud@v2
         with:
           project_id: indian-market-trading
 
-      - name: Guard — verify market window
-        if: steps.check_skip.outputs.skipped != 'true'
+      - name: Confirm we are past NSE cash close (15:30 IST)
         shell: bash
         run: |
-          # Warn but do not block if the cron fires unexpectedly during market hours.
           HOUR_IST=$(TZ=Asia/Kolkata date +%H)
           MIN_IST=$(TZ=Asia/Kolkata date +%M)
           TOTAL_MIN=$(( HOUR_IST * 60 + MIN_IST ))
-          if [ "$TOTAL_MIN" -ge 555 ] && [ "$TOTAL_MIN" -lt 960 ]; then
-            echo "::warning::Backfill pipeline started during NSE market hours "\
-                 "(${HOUR_IST}:${MIN_IST} IST). The backfill job will self-terminate "\
-                 "at its configured stop boundary."
+          # 15:30 IST = 930 min
+          if [ "$TOTAL_MIN" -lt 930 ]; then
+            echo "::warning::Backfill fired before 15:30 IST (${HOUR_IST}:${MIN_IST}). "\
+                 "5-min source bars may still be incomplete."
+          else
+            echo "Post-close guard passed: ${HOUR_IST}:${MIN_IST} IST"
           fi
 
-      - name: Run daily-snapshot-backfill Cloud Run Job and wait
-        id: run_backfill
-        if: steps.check_skip.outputs.skipped != 'true'
+      - name: Execute daily-snapshot-backfill Cloud Run Job and wait
+        id: run_job
         env:
           PROJECT_ID: indian-market-trading
           REGION: asia-south1
@@ -99,220 +81,33 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Execute the Cloud Run Job and capture the execution name.
           EXECUTION="$(gcloud run jobs execute "$JOB" \
             --project="$PROJECT_ID" \
             --region="$REGION" \
-            --update-env-vars="BACKFILL_SMOKE=$SMOKE" \
+            --update-env-vars="BACKFILL_SMOKE=$SMOKE,BACKFILL_STOP_HOUR=16,BACKFILL_STOP_MIN=50" \
             --wait \
             --format='value(name)')"
           echo "BACKFILL_EXECUTION=$EXECUTION"
 
-          # Retrieve the final exit code from the execution conditions.
-          STATUS_COND="$(gcloud run jobs executions describe "$EXECUTION" \
+          STATUS="$(gcloud run jobs executions describe "$EXECUTION" \
             --project="$PROJECT_ID" --region="$REGION" \
             --format='value(status.conditions[0].type)')"
-          echo "backfill_status=$STATUS_COND" >> "$GITHUB_OUTPUT"
-          echo "BACKFILL_EXECUTION_STATUS=$STATUS_COND"
+          echo "backfill_status=$STATUS" >> "$GITHUB_OUTPUT"
+          echo "BACKFILL_EXECUTION_STATUS=$STATUS"
 
-          # Tail the most recent Cloud Logging lines for visibility.
+          # Tail logs for visibility in the Actions run summary.
           sleep 5
           gcloud logging read \
             "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$JOB\"" \
-            --project="$PROJECT_ID" --limit=60 --order=asc \
+            --project="$PROJECT_ID" --limit=80 --order=asc \
             --format='value(textPayload)' 2>/dev/null \
-            | grep -aE "SNAPSHOT_BACKFILL_|Traceback|ERROR|Error|FAILED" || true
+            | grep -aE "SNAPSHOT_BACKFILL_|Traceback|ERROR|FAILED" || true
 
-      - name: Skipped notice
-        if: steps.check_skip.outputs.skipped == 'true'
-        run: echo "SNAPSHOT_BACKFILL_SKIPPED by workflow_dispatch input"
-
-  # ------------------------------------------------------------------ #
-  # Stage 2: compile ALL-NSE predictions from Drive                     #
-  # (runs even if backfill had gaps — non-blocking by design)           #
-  # ------------------------------------------------------------------ #
-  compile:
-    name: Compile ALL-NSE Drive predictions
-    needs: backfill
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    if: |
-      always() &&
-      !cancelled() &&
-      (needs.backfill.result == 'success' || needs.backfill.result == 'skipped')
-    env:
-      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
-      GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
-      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
-      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Set repository import path
-        run: echo "PYTHONPATH=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
-
-      - name: Resolve India market date for history cache
-        id: market_date
+      - name: Summarise backfill outcome
+        if: always()
+        shell: bash
         run: |
-          python - <<'PY'
-          import os
-          from datetime import datetime
-          from zoneinfo import ZoneInfo
-          value = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y%m%d")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write("value=" + value + "\n")
-          PY
-
-      - name: Restore Drive history cache
-        uses: actions/cache/restore@v4
-        with:
-          path: /tmp/drive_all_nse/history_cache
-          key: nse-history-${{ steps.market_date.outputs.value }}
-          restore-keys: |
-            nse-history-
-
-      - name: Verify Drive credentials
-        run: |
-          python - <<'PY'
-          import os
-          from persistent_store import drive_status
-          if not os.getenv("GOOGLE_OAUTH_TOKEN_JSON") or not os.getenv("GOOGLE_DRIVE_ROOT_ID"):
-              raise SystemExit("Google Drive secrets are missing.")
-          status = drive_status(require_write=True)
-          if status.get("reachable") is not True or status.get("write_ready") is not True:
-              raise SystemExit("Google Drive read/write preflight failed.")
-          print({k: status.get(k) for k in ("configured", "reachable", "write_ready", "auth_method")})
-          PY
-
-      - name: Compile and test Drive-only prediction path
-        run: |
-          set -euo pipefail
-          python -m py_compile drive_all_nse_prediction_compiler.py all_nse_minute_prediction_capture.py
-          pytest -q \
-            tests/test_indstocks_client.py \
-            tests/test_all_nse_minute_prediction_capture.py \
-            tests/test_drive_all_nse_prediction_compiler.py \
-            tests/test_autonomous_intraday_worker.py \
-            tests/test_market_news_pit_collector.py
-
-      - name: Compile latest persisted Drive snapshot and upload predictions
-        run: python -u drive_all_nse_prediction_compiler.py
-
-      - name: Publish daily tradable picks
-        continue-on-error: true
-        run: python -u daily_picks.py
-
-      - name: Save updated Drive history cache
-        uses: actions/cache/save@v4
-        continue-on-error: true
-        with:
-          path: /tmp/drive_all_nse/history_cache
-          key: nse-history-${{ steps.market_date.outputs.value }}
-
-  # ------------------------------------------------------------------ #
-  # Stage 3: model retraining / prediction learning                     #
-  # ------------------------------------------------------------------ #
-  retrain:
-    name: Retrain prediction models
-    needs: [backfill, compile]
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    if: |
-      always() &&
-      !cancelled() &&
-      needs.compile.result == 'success'
-    env:
-      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
-      GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
-      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
-      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Resolve learning date range and NSE session
-        id: target
-        env:
-          REQUESTED_START_DATE: ""
-          REQUESTED_END_DATE: ""
-        run: |
-          python - <<'PY'
-          import os
-          from datetime import date, datetime, time, timedelta
-          from zoneinfo import ZoneInfo
-          from market_session_guard import is_nse_trading_day
-
-          now = datetime.now(ZoneInfo("Asia/Kolkata"))
-          today = now.date()
-          end = today
-          start = end - timedelta(days=29)
-          after_cash_close = now.time() >= time(15, 45)
-          should_run = (
-              is_nse_trading_day(end)
-              and (end < today or after_cash_close)
-          )
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"start_date={start.isoformat()}\n")
-              out.write(f"end_date={end.isoformat()}\n")
-              out.write(f"should_run={'true' if should_run else 'false'}\n")
-          print(
-              f"learning_start={start} learning_end={end} "
-              f"trading_day={is_nse_trading_day(end)} "
-              f"after_cash_close={after_cash_close} learning_allowed={should_run}"
-          )
-          PY
-
-      - name: Verify Google Drive read/write access
-        id: drive
-        if: steps.target.outputs.should_run == 'true'
-        run: |
-          python - <<'PY'
-          from persistent_store import drive_status
-          status = drive_status(require_write=True)
-          print(status)
-          if not status.get("configured") or status.get("reachable") is False or status.get("write_ready") is False:
-              raise SystemExit("Google Drive read/write preflight failed: " + str(status.get("reason", "not ready")))
-          PY
-
-      - name: Diagnose prediction errors and evaluate challenger corrections
-        if: steps.target.outputs.should_run == 'true'
-        run: |
-          set -euo pipefail
-          python -u prediction_learning_engine.py \
-            --start-date "${{ steps.target.outputs.start_date }}" \
-            --end-date "${{ steps.target.outputs.end_date }}" \
-            --segment service \
-            --train-fraction 0.70 \
-            --strict
-
-      - name: Score the full-NSE prediction ledger and stage validated calibration
-        if: ${{ !cancelled() && steps.target.outputs.should_run == 'true' && steps.target.outcome == 'success' && steps.drive.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          python -u all_nse_prediction_learning.py \
-            --start-date "${{ steps.target.outputs.start_date }}" \
-            --end-date "${{ steps.target.outputs.end_date }}"
-
-      - name: Skipped notice (not a trading day or before cash close)
-        if: steps.target.outputs.should_run != 'true'
-        run: echo "RETRAIN_SKIPPED — not an NSE trading day or before cash close"
+          STATUS="${{ steps.run_job.outputs.backfill_status }}"
+          echo "## Backfill outcome" >> "$GITHUB_STEP_SUMMARY"
+          echo "Cloud Run execution status: **${STATUS:-unknown}**" >> "$GITHUB_STEP_SUMMARY"
+          echo "Next stage: compile fires independently at 17:00 IST." >> "$GITHUB_STEP_SUMMARY"
