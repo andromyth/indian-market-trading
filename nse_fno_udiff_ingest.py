@@ -32,6 +32,8 @@ RAW_BASE = UDIFF_RAW_BASE
 
 DERIVED = BASE / "production_data/nse_official/fno/fno_daily_features_2026.parquet"
 DERIVED_META = BASE / "production_data/nse_official/fno/fno_daily_features_2026.meta.json"
+RANGE_DERIVED = BASE / "production_data/nse_official/fno/fno_daily_features_2024_2026.parquet"
+RANGE_DERIVED_META = BASE / "production_data/nse_official/fno/fno_daily_features_2024_2026.meta.json"
 
 PRIMARY = "https://archives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{date}_F_0000.csv.zip"
 FALLBACK = "https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{date}_F_0000.csv.zip"
@@ -744,21 +746,42 @@ def _persist_derived_rows(
         )
 
 
-def _merge_and_persist(day_features: pd.DataFrame) -> None:
+def _merge_into_target(
+    day_features: pd.DataFrame,
+    *,
+    derived: Path,
+    meta_path: Path,
+    require_existing: bool = False,
+    upload: bool = True,
+) -> bool:
+    """Download existing Drive parquet if missing locally, merge new rows, and persist."""
+    if (not derived.exists() or derived.stat().st_size == 0) and not str(BASE).startswith("/content/drive/MyDrive/"):
+        _drive_download(f"production_data/nse_official/fno/{derived.name}", derived)
+    if require_existing and (not derived.exists() or derived.stat().st_size == 0):
+        return False
     old = (
-        pd.read_parquet(DERIVED)
-        if DERIVED.exists() and DERIVED.stat().st_size > 0
+        pd.read_parquet(derived)
+        if derived.exists() and derived.stat().st_size > 0
         else pd.DataFrame()
     )
     all_rows = (
-        pd.concat(
-            [old, day_features],
-            ignore_index=True,
-        )
+        pd.concat([old, day_features], ignore_index=True)
         if not old.empty
         else day_features.copy()
     )
-    _persist_derived_rows(all_rows)
+    _persist_derived_rows(all_rows, derived=derived, meta_path=meta_path, upload=upload)
+    return True
+
+
+def _merge_and_persist(day_features: pd.DataFrame, *, upload: bool = True) -> None:
+    _merge_into_target(day_features, derived=DERIVED, meta_path=DERIVED_META, require_existing=False, upload=upload)
+    _merge_into_target(
+        day_features,
+        derived=RANGE_DERIVED,
+        meta_path=RANGE_DERIVED_META,
+        require_existing=True,
+        upload=upload,
+    )
 
 
 def _rebuild_derived_range(

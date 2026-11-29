@@ -10,7 +10,7 @@ on:
       days_back:
         description: 'Weekdays to catch up when date is empty'
         required: false
-        default: '3'
+        default: '5'
       rebuild_2026:
         description: 'Rebuild the full 2026 derived F&O layer from persisted official raw archives'
         required: false
