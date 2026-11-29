@@ -23,6 +23,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 IST = ZoneInfo("Asia/Kolkata")
+FOLDER_MIME = "application/vnd.google-apps.folder"
 REMOTE_DIR = "production_data/nse_official/intraday_seed/olo_5m_archive/symbols/symbol=__NIFTY50__"
 MERGED_NAME = "nifty50_5m_merged_close_only.parquet"
 MANIFEST_NAME = "nifty50_5m_merged_close_only_yahoo_manifest.json"
@@ -135,7 +136,7 @@ def merge_nifty_context(existing: pd.DataFrame | None, fresh: pd.DataFrame) -> t
 
 def _download_existing_parquet(store: Any, remote_path: str, local_path: Path) -> pd.DataFrame | None:
     """Download an existing Drive parquet if present via folder walk."""
-    from persistent_store import FOLDER_MIME, download_drive_file_with_retry
+    from persistent_store import download_drive_file_with_retry
 
     parts = [p for p in remote_path.split("/") if p]
     parent = store.root_id
