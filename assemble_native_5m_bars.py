@@ -62,6 +62,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--archive-dir", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--sessions", type=int, default=500)
+    parser.add_argument(
+        "--min-sessions",
+        type=int,
+        default=0,
+        help="Optional per-symbol minimum usable sessions required for inclusion (0 = keep all with >=1)",
+    )
     parser.add_argument("--min-bars-per-session", type=int, default=68)
     parser.add_argument("--symbols", default="", help="Optional comma-separated allow-list")
     parser.add_argument("--max-symbols", type=int, default=0, help="0 = all archive symbols")
@@ -116,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     rows = 0
     written = 0
     skipped: list[dict[str, str]] = []
+    symbol_session_counts: dict[str, int] = {}
     chunk: list[pd.DataFrame] = []
 
     def flush() -> None:
@@ -145,11 +152,19 @@ def main(argv: list[str] | None = None) -> int:
             if x.empty:
                 skipped.append({"symbol": symbol, "reason": "no_usable_sessions"})
                 continue
+            sym_sessions = sorted(set(pd.DatetimeIndex(x.index).normalize().strftime("%Y-%m-%d")))
+            if args.min_sessions > 0 and len(sym_sessions) < args.min_sessions:
+                skipped.append({
+                    "symbol": symbol,
+                    "reason": f"below_min_sessions:{len(sym_sessions)}<{args.min_sessions}",
+                })
+                continue
+            symbol_session_counts[symbol] = len(sym_sessions)
             out = x.reset_index()
             out.columns = ["Timestamp", *OHLCV]
             out.insert(0, "symbol", symbol)
             chunk.append(out)
-            sessions |= set(pd.DatetimeIndex(x.index).normalize().strftime("%Y-%m-%d"))
+            sessions |= set(sym_sessions)
             rows += len(out)
         except Exception as exc:  # pragma: no cover - depends on Drive/archive state
             skipped.append({"symbol": symbol, "reason": f"{type(exc).__name__}: {exc}"})
@@ -167,6 +182,9 @@ def main(argv: list[str] | None = None) -> int:
         "parquet_files": sum(len(files) for files in by_symbol.values()),
         "symbols_written": len(paths) - len(skipped),
         "symbols_skipped": len(skipped),
+        "min_sessions_per_symbol_required": args.min_sessions,
+        "min_symbol_sessions_observed": min(symbol_session_counts.values()) if symbol_session_counts else 0,
+        "max_symbol_sessions_observed": max(symbol_session_counts.values()) if symbol_session_counts else 0,
         "rows": rows,
         "sessions": len(sessions),
         "first_session": min(sessions) if sessions else None,
