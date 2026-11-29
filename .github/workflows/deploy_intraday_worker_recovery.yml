@@ -18,13 +18,13 @@ on:
           - "1"
           - "0"
       min_instances:
-        description: "Cloud Run min instances: 0 (scale to zero, cheapest) or 1 (always warm)"
+        description: "Cloud Run min instances: 1 (always warm, eliminates cold-start misses) or 0 (scale to zero, cheapest)"
         required: false
-        default: "0"
+        default: "1"
         type: choice
         options:
-          - "0"
           - "1"
+          - "0"
       cpu:
         description: "vCPU per instance (1 keeps us nearest the free tier)"
         required: false
@@ -70,7 +70,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
-      MIN_INSTANCES: ${{ github.event.inputs.min_instances || '0' }}
+      MIN_INSTANCES: ${{ github.event.inputs.min_instances || '1' }}
       CPU: ${{ github.event.inputs.cpu || '2' }}
       MEMORY: ${{ github.event.inputs.memory || '8Gi' }}
       CPU_THROTTLING_FLAG: ${{ (github.event.inputs.cpu_throttling || '0') == '1' && 'cpu-throttling' || 'no-cpu-throttling' }}
@@ -162,7 +162,7 @@ jobs:
             --no-allow-unauthenticated \
             --no-traffic \
             --tag=preflight5m \
-            --update-env-vars "INDSTOCKS_AUTH_MODE=totp,AUTONOMOUS_INTRADAY_ROOT=/tmp/autonomous_intraday,AUTONOMOUS_INTRADAY_MAX_STOCKS=5,AUTONOMOUS_INTRADAY_INTERVAL_SECONDS=300,ALL_NSE_CAPTURE_WORKERS=8,ALL_NSE_CAPTURE_GRACE_MINUTES=3,ALL_NSE_BACKLOG_DRAIN=1,ALL_NSE_BACKLOG_MAX_SLOTS=12,ALL_NSE_BACKLOG_DEADLINE_SECONDS=90,ALL_NSE_TICK_LEASE=0,QUANT_TIMEFRAME_DIAGNOSTICS=1,ALL_NSE_IN_WORKER_PREDICTION=${ALL_NSE_IN_WORKER_PREDICTION_FLAG},ALL_NSE_IN_WORKER_PREDICTION_DEADLINE_SECONDS=180" \
+            --update-env-vars "INDSTOCKS_AUTH_MODE=totp,AUTONOMOUS_INTRADAY_ROOT=/tmp/autonomous_intraday,AUTONOMOUS_INTRADAY_MAX_STOCKS=5,AUTONOMOUS_INTRADAY_INTERVAL_SECONDS=300,ALL_NSE_CAPTURE_WORKERS=8,ALL_NSE_CAPTURE_GRACE_MINUTES=4,ALL_NSE_TICK_BUDGET_SECONDS=240,ALL_NSE_BACKLOG_DRAIN=1,ALL_NSE_BACKLOG_MAX_SLOTS=4,ALL_NSE_BACKLOG_DEADLINE_SECONDS=45,ALL_NSE_TICK_LEASE=0,QUANT_TIMEFRAME_DIAGNOSTICS=1,ALL_NSE_IN_WORKER_PREDICTION=${ALL_NSE_IN_WORKER_PREDICTION_FLAG},ALL_NSE_IN_WORKER_PREDICTION_DEADLINE_SECONDS=120" \
             --update-secrets "GOOGLE_DRIVE_ROOT_ID=google-drive-root-id:latest,GDRIVE_ROOT_FOLDER_ID=google-drive-root-id:latest,GOOGLE_OAUTH_TOKEN_JSON=google-oauth-token-json:latest"
 
       - name: Validate staged five-minute model bundle with runtime credentials
