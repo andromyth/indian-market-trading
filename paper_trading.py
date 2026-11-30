@@ -1012,10 +1012,7 @@ def _render_live_market_overview(
 POPULAR_NSE_CHIPS = (
     "SBIN",
     "RELIANCE",
-    "TCS",
-    "HDFCBANK",
     "INFY",
-    "ICICIBANK",
     "BHARTIARTL",
     "ITC",
 )
@@ -1192,8 +1189,19 @@ def render_paper_trading(
                 st.error(f"Could not create paper account: {type(exc).__name__}: {exc}")
         return
 
+    roster_list = (
+        sorted({normalize_symbol(s) for s in available_symbols if str(s).strip()})
+        if available_symbols
+        else []
+    )
+    roster_set = set(roster_list)
+
     if "paper_symbol_input" not in st.session_state:
-        st.session_state["paper_symbol_input"] = "SBIN"
+        st.session_state["paper_symbol_input"] = (
+            "SBIN" if (not roster_set or "SBIN" in roster_set) else roster_list[0]
+        )
+    elif roster_set and str(st.session_state["paper_symbol_input"]).strip().upper().replace(".NS", "") not in roster_set:
+        st.session_state["paper_symbol_input"] = "SBIN" if "SBIN" in roster_set else roster_list[0]
     if "paper_order_side" not in st.session_state or st.session_state["paper_order_side"] not in {"BUY", "SELL"}:
         st.session_state["paper_order_side"] = "BUY"
     if "paper_order_qty" not in st.session_state:
@@ -1363,38 +1371,39 @@ def render_paper_trading(
     desk_left, desk_right = st.columns([1.42, 1.0], gap="large")
 
     with desk_left:
-        # Quick watchlist chips bar
-        chip_cols = st.columns(len(POPULAR_NSE_CHIPS))
-        for idx, ticker in enumerate(POPULAR_NSE_CHIPS):
-            is_active = symbol == ticker
-            chip_cols[idx].button(
-                ticker,
-                key=f"paper_chip_{ticker}",
-                type="primary" if is_active else "secondary",
-                use_container_width=True,
-                on_click=_set_symbol_input,
-                args=(ticker,),
-            )
+        # Quick watchlist chips filtered to the 500-stock roster
+        active_chips = [t for t in POPULAR_NSE_CHIPS if (not roster_set or t in roster_set)]
+        if active_chips:
+            chip_cols = st.columns(len(active_chips))
+            for idx, ticker in enumerate(active_chips):
+                is_active = symbol == ticker
+                chip_cols[idx].button(
+                    ticker,
+                    key=f"paper_chip_{ticker}",
+                    type="primary" if is_active else "secondary",
+                    use_container_width=True,
+                    on_click=_set_symbol_input,
+                    args=(ticker,),
+                )
 
-        pick1, pick2 = st.columns([1.0, 1.35])
-        with pick1:
+        if roster_list:
+            selector_options = roster_list
+            if symbol and symbol not in roster_set and symbol in selected_book_state["positions"]:
+                selector_options = [symbol] + roster_list
+            symbol_text = str(
+                st.selectbox(
+                    f"Select stock ({len(roster_list)} selected roster)",
+                    options=selector_options,
+                    key="paper_symbol_input",
+                    help="Filtered strictly to your selected 500-stock roster.",
+                )
+            )
+        else:
             symbol_text = st.text_input(
                 "Active NSE symbol",
                 key="paper_symbol_input",
-                help="Enter any NSE cash equity ticker (e.g. RELIANCE, SBIN, TCS) or click a chip above.",
+                help="Enter an NSE cash equity ticker (e.g. RELIANCE, SBIN).",
             )
-        with pick2:
-            if available_symbols:
-                picker_options = ["— Choose NSE symbol —"] + list(available_symbols)
-                st.selectbox(
-                    "Browse NSE equity universe",
-                    options=picker_options,
-                    key="paper_symbol_picker",
-                    on_change=_on_symbol_picker_change,
-                    help="Jump cleanly to any listed NSE cash equity.",
-                )
-            else:
-                st.caption("Tip: Type any NSE cash ticker on the left or click a quick-select chip above.")
 
         try:
             symbol = normalize_symbol(symbol_text)
@@ -1900,22 +1909,26 @@ def render_paper_trading(
 
     with tab_watchlist:
         _render_live_market_overview(fills, snapshot, snapshot_loader, revision)
-        watched_symbols = sorted(
+        candidate_watch = (
             {symbol}
             | {str(row.get("symbol") or "").upper() for row in fills}
             | set(POPULAR_NSE_CHIPS)
             - {""}
         )
-        st.caption("Click a symbol to load it directly into the Order Ticket:")
-        wcols = st.columns(min(8, len(watched_symbols)))
-        for idx, wsym in enumerate(watched_symbols[:16]):
-            wcols[idx % len(wcols)].button(
-                wsym,
-                key=f"watch_jump_{wsym}",
-                use_container_width=True,
-                on_click=_set_symbol_input,
-                args=(wsym,),
-            )
+        if roster_set:
+            candidate_watch = {sym for sym in candidate_watch if sym in roster_set}
+        watched_symbols = sorted(candidate_watch)
+        if watched_symbols:
+            st.caption("Click a symbol to load it directly into the Order Ticket:")
+            wcols = st.columns(min(8, len(watched_symbols)))
+            for idx, wsym in enumerate(watched_symbols[:16]):
+                wcols[idx % len(wcols)].button(
+                    wsym,
+                    key=f"watch_jump_{wsym}",
+                    use_container_width=True,
+                    on_click=_set_symbol_input,
+                    args=(wsym,),
+                )
 
     with tab_settings:
         st.markdown("**Strategy Cash Allocations**")

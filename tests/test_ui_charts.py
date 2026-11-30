@@ -87,3 +87,19 @@ def test_app_has_no_clutter_or_1m_regressions():
     assert "5-minute Intraday signals" in app_text
     assert "How to read this forecast" not in app_text
     assert "Intraday · 1 minute" not in app_text
+
+
+def test_ui_selectors_and_chips_stay_inside_authoritative_500_roster():
+    from pathlib import Path
+    import paper_trading
+    from prediction_universe import authoritative_roster
+
+    roster = set(authoritative_roster())
+    assert len(roster) == 500
+    assert all(chip in roster for chip in paper_trading.POPULAR_NSE_CHIPS)
+
+    app_text = Path(__file__).resolve().parents[1].joinpath("app.py").read_text(encoding="utf-8")
+    assert "def _pinned_roster_symbols" in app_text
+    assert "paper_symbols: list[str] | None = _pinned_roster_symbols() or None" in app_text
+    assert "pinned_roster = _pinned_roster_symbols()" in app_text
+    assert ".isin(roster_set)" in app_text
