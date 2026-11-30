@@ -506,38 +506,19 @@ def _cached_latest_all_nse_5m_snapshot(
 
 
 
-def _intraday_display_session(now_ist: Any) -> Any:
-    """Trading day whose 09:15-15:30 slot table the desk should display.
-
-    During and after a live session this is today. Before the open, on weekends
-    and on market holidays it is the most recent completed session, so the
-    completed 15:30 slot record stays visible until the next session actually
-    starts producing data.
-    """
-    from production_data_freshness_gate import previous_trading_day
-
-    now = pd.Timestamp(now_ist)
-    today = now.date()
-    try:
-        from nse_trading_calendar import is_nse_trading_day
-    except Exception:
-        is_nse_trading_day = lambda value: value.weekday() < 5  # noqa: E731
-    if is_nse_trading_day(today) and now.time() >= pd.Timestamp("09:15").time():
-        return today
-    return previous_trading_day(today)
-
-
 @st.cache_data(ttl=60, show_spinner=False)
 def _cached_all_nse_session_close_predictions(
     selected_symbol: str, refresh_revision: int = 0
 ) -> dict[str, Any]:
-    """Return per-slot session-close predictions for the selected symbol.
+    """Return per-slot session-close predictions for the selected symbol
+    across the recently persisted 5-minute cycles and the remaining slots of
+    today's NSE session.
 
-    The table covers the full 09:15-15:30 window of the display session: the
-    live session while it is running, and the most recently completed session
-    overnight/weekends until the next session starts. Each slot is a separate
-    persisted prediction cycle, and later slots carry the newest stored
-    forecast forward until their own capture is persisted.
+    Each slot is a separate persisted prediction cycle (e.g. 11:20, 11:25,
+    ... 15:30). The desk shows stored cycles before the current slot as well
+    as the remaining ones, because prediction persistence always trails the
+    clock by at least part of a slot. A forward-only window would therefore
+    render an all-PENDING table even though stored forecasts exist.
     """
     drive = persistent_drive_status()
     if not drive.get("configured") or drive.get("reachable") is False:
@@ -594,28 +575,27 @@ def _cached_all_nse_session_close_predictions(
         )
         return x
 
+    today = pd.Timestamp.now(tz="Asia/Kolkata").date()
     now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
+
     market_close_time = pd.Timestamp("15:30").time()
-    # Keep the completed session's table visible after the close and until the
-    # next session starts. Both slot timestamps and Drive folders must refer to
-    # that same session, otherwise the table would be empty overnight.
-    display_session = _intraday_display_session(now_ist)
-    session_complete = (
-        display_session != now_ist.date()
-        or now_ist.time() >= market_close_time
-    )
-    window_now = (
-        pd.Timestamp.combine(
-            display_session, market_close_time, tzinfo=now_ist.tzinfo
-        )
-        if session_complete
-        else now_ist
-    )
-    window_start, window_end, current, close_ts = session_slot_window(window_now)
+
+    if now_ist.time() >= market_close_time:
+        return {
+            "status": "SESSION_CLOSED",
+            "session_date": today.isoformat(),
+            "slots": [],
+            "reason": "NSE session is closed.",
+        }
+
+    # Include the most recently persisted cycles before the current slot so
+    # stored predictions stay visible while the current slot is inferred, and
+    # stop a few slots ahead because every forecast targets the 15:30 close.
+    window_start, window_end, current, close_ts = session_slot_window(now_ist)
 
     prediction_folder = folder_id([
         "production_data", "all_nse_minute_predictions",
-        f"{display_session:%Y}", f"{display_session:%m}", f"{display_session:%d}",
+        f"{today:%Y}", f"{today:%m}", f"{today:%d}",
     ])
     prediction_files: dict[str, Any] = {}
     if prediction_folder:
@@ -629,7 +609,7 @@ def _cached_all_nse_session_close_predictions(
     # prediction's stale actual_market_value).
     quote_folder = folder_id([
         "production_data", "all_universe_minute_snapshots",
-        f"{display_session:%Y}", f"{display_session:%m}", f"{display_session:%d}",
+        f"{today:%Y}", f"{today:%m}", f"{today:%d}",
     ])
     quote_files: dict[str, Any] = {}
     if quote_folder:
@@ -766,8 +746,7 @@ def _cached_all_nse_session_close_predictions(
     # leading empty slots so the desk displays from 09:15 IST onward.
     return {
         "status": "OK",
-        "session_date": display_session.isoformat(),
-        "session_complete": session_complete,
+        "session_date": today.isoformat(),
         "slots": slots,
         "total_slots": len(slots),
     }
@@ -2039,11 +2018,7 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
         return
 
     session_date = slot_predictions.get("session_date", "today")
-    session_complete = bool(slot_predictions.get("session_complete"))
-    session_suffix = " · COMPLETED SESSION" if session_complete else ""
-    st.markdown(
-        f"#### 5-Minute Session Slots · {selected_symbol} ({session_date}{session_suffix})"
-    )
+    st.markdown(f"#### 5-Minute Session Slots · {selected_symbol} ({session_date})")
 
     stored_slots = [slot for slot in slots if slot.get("prediction")]
     carried_count = sum(1 for slot in slots if slot.get("carried_prediction"))
@@ -2053,23 +2028,15 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
             (slot.get("prediction") or {}).get("reference_price_source") or ""
         ).upper() == "PREVIOUS_PREDICTED_CLOSE"
     )
-    complete_prefix = "Completed session — " if session_complete else ""
     if stored_slots:
         latest_label = stored_slots[-1].get("slot_label", "—")
         st.caption(
-            complete_prefix
-            + f"{len(stored_slots)} stored cycle(s) · latest {latest_label} · "
+            f"{len(stored_slots)} stored cycle(s) · latest {latest_label} · "
             f"{chained_count} slot(s) chained to the previous predicted close "
             "because their own actual quote was missing · "
-            f"{carried_count} later slot(s) show that forecast "
+            f"{carried_count} later slot(s) show that live forecast "
             f"(status LATEST · {latest_label}) until their own 5-minute "
             "capture is persisted."
-        )
-    elif session_complete:
-        st.info(
-            "Completed session — no stored 5-minute prediction is available "
-            "for this symbol in the displayed window. The desk never "
-            "fabricates a forecast: uncaptured slots remain explicit gaps."
         )
     else:
         st.info(
