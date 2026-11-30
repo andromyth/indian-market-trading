@@ -549,3 +549,87 @@ def test_session_close_prediction_reports_blocking_reason():
     assert prediction == {}
     assert status == "NOT READY"
     assert returned_reason == reason
+
+
+def test_build_square_off_order_handles_long_short_and_flat():
+    assert paper.build_square_off_order("SBIN", 0) is None
+    assert paper.build_square_off_order("sbin.ns", 25) == {
+        "symbol": "SBIN",
+        "side": "SELL",
+        "quantity": 25,
+    }
+    assert paper.build_square_off_order("RELIANCE", -12) == {
+        "symbol": "RELIANCE",
+        "side": "BUY",
+        "quantity": 12,
+    }
+
+
+def test_estimate_max_affordable_quantity_respects_charges_and_margin():
+    max_buy = paper.estimate_max_affordable_quantity(
+        "BUY",
+        available_cash=5_000.0,
+        execution_price=100.0,
+        segment="INTRADAY",
+        fee_bps=10.0,
+        slippage_bps=5.0,
+        current_qty=0,
+        cash_fraction=1.0,
+    )
+    assert 45 <= max_buy <= 49
+    # Verify buying max_buy fits inside available_cash after slippage + statutory fees
+    fill_px = round(100.0 * (1 + 5.0 / 10_000), 2)
+    turnover = round(max_buy * fill_px, 2)
+    charges = float(paper.calculate_trade_charges("INTRADAY", "BUY", turnover, 10.0)["total_charges"])
+    assert turnover + charges <= 5_000.0 + 0.01
+
+    half_buy = paper.estimate_max_affordable_quantity(
+        "BUY",
+        available_cash=5_000.0,
+        execution_price=100.0,
+        segment="INTRADAY",
+        fee_bps=10.0,
+        slippage_bps=5.0,
+        cash_fraction=0.5,
+    )
+    assert 20 <= half_buy < max_buy
+
+    # Closing an existing long position returns its exact size on 100% SELL preset
+    assert (
+        paper.estimate_max_affordable_quantity(
+            "SELL",
+            available_cash=200.0,
+            execution_price=100.0,
+            segment="INTRADAY",
+            fee_bps=10.0,
+            slippage_bps=5.0,
+            current_qty=18,
+            cash_fraction=1.0,
+        )
+        == 18
+    )
+
+
+def test_calculate_margin_utilization_metrics():
+    flat = paper.calculate_margin_utilization(
+        {"equity": 100_000.0, "long_market_value": 0.0, "short_liability": 0.0, "initial_margin_required": 0.0, "available_cash": 100_000.0}
+    )
+    assert flat["utilization_pct"] == 0.0
+    assert flat["gross_exposure"] == 0.0
+
+    used = paper.calculate_margin_utilization(
+        {"equity": 100_000.0, "long_market_value": 40_000.0, "short_liability": 10_000.0, "initial_margin_required": 15_000.0, "available_cash": 45_000.0}
+    )
+    assert used["gross_exposure"] == 50_000.0
+    assert used["used_capital"] == 55_000.0
+    assert 54.0 <= used["utilization_pct"] <= 56.0
+
+
+def test_app_ui_uses_5_minute_intraday_labels():
+    from pathlib import Path
+
+    app_text = Path(__file__).resolve().parents[1].joinpath("app.py").read_text(encoding="utf-8")
+    assert "Intraday · 5 minute" in app_text
+    assert "5-minute Intraday signals" in app_text
+    assert "Intraday · 1 minute" not in app_text
+    assert "minute-level Intraday signals" not in app_text

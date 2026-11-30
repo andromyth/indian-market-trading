@@ -1777,12 +1777,116 @@ def _cached_paper_trading_snapshot(
         }
 
 
+def _inject_trading_terminal_css() -> None:
+    """Apply cohesive broker-terminal styling across Live Test and Paper Trading."""
+    st.markdown(
+        """
+        <style>
+        .block-container {max-width: 1500px; padding-top: 1.1rem; padding-bottom: 2.5rem;}
+        .trading-hero {
+            border-radius: 18px; padding: 1.25rem 1.5rem; margin: 0.1rem 0 1rem;
+            background: linear-gradient(118deg, #0b1324 0%, #132544 55%, #0f4c5c 100%);
+            color: #f8fafc; border: 1px solid rgba(148, 163, 184, 0.18);
+            box-shadow: 0 10px 26px rgba(15, 23, 42, 0.12);
+        }
+        .trading-eyebrow {
+            font-size: .72rem; letter-spacing: .16em; text-transform: uppercase;
+            color: #5eead4; font-weight: 750; margin-bottom: .3rem;
+        }
+        .trading-title {font-size: 1.9rem; line-height: 1.15; font-weight: 780; margin: 0; letter-spacing: -0.02em;}
+        .trading-subtitle {font-size: .92rem; color: #cbd5e1; margin-top: .45rem;}
+        .terminal-card {
+            background: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px;
+            padding: 1rem 1.15rem; box-shadow: 0 2px 10px rgba(15, 23, 42, .04);
+            margin-bottom: .75rem;
+        }
+        .terminal-card-pos {border-top: 3px solid #10b981;}
+        .terminal-card-neg {border-top: 3px solid #ef4444;}
+        .terminal-card-info {border-top: 3px solid #0ea5e9;}
+        .terminal-label {
+            font-size: .74rem; text-transform: uppercase; letter-spacing: .06em;
+            color: #64748b; font-weight: 700; margin-bottom: .25rem;
+        }
+        .terminal-value {
+            font-size: 1.45rem; font-weight: 780; color: #0f172a;
+            font-variant-numeric: tabular-nums; line-height: 1.2;
+        }
+        .terminal-sub {font-size: .8rem; color: #475569; margin-top: .25rem; font-variant-numeric: tabular-nums;}
+        .text-pos {color: #059669 !important; font-weight: 700;}
+        .text-neg {color: #dc2626 !important; font-weight: 700;}
+        .text-muted {color: #64748b !important;}
+        .pill {
+            display: inline-block; padding: .2rem .65rem; border-radius: 999px;
+            font-size: .75rem; font-weight: 750; letter-spacing: .04em; text-transform: uppercase;
+            vertical-align: middle;
+        }
+        .pill-buy {background: #dcfce7; color: #166534; border: 1px solid #86efac;}
+        .pill-sell {background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5;}
+        .pill-hold {background: #fef3c7; color: #92400e; border: 1px solid #fcd34d;}
+        .pill-live {background: #ccfbf1; color: #115e59; border: 1px solid #5eead4;}
+        .pill-closed {background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1;}
+        .ticket-shell {
+            background: #ffffff; border: 1px solid #cbd5e1; border-radius: 16px;
+            padding: 1rem 1.1rem; box-shadow: 0 6px 20px rgba(15, 23, 42, .06);
+        }
+        .ticket-strip-buy {
+            background: linear-gradient(90deg, #059669 0%, #10b981 100%);
+            color: #ffffff; border-radius: 10px; padding: .55rem .9rem;
+            font-weight: 750; font-size: .92rem; margin-bottom: .75rem;
+            display: flex; justify-content: space-between; align-items: center;
+        }
+        .ticket-strip-sell {
+            background: linear-gradient(90deg, #dc2626 0%, #ef4444 100%);
+            color: #ffffff; border-radius: 10px; padding: .55rem .9rem;
+            font-weight: 750; font-size: .92rem; margin-bottom: .75rem;
+            display: flex; justify-content: space-between; align-items: center;
+        }
+        .margin-bar-track {
+            width: 100%; height: 8px; background: #e2e8f0; border-radius: 999px; overflow: hidden; margin-top: .4rem;
+        }
+        .margin-bar-fill {height: 100%; border-radius: 999px; transition: width .25s ease;}
+        div[data-testid="stMetric"] {
+            background: #ffffff; border: 1px solid #e2e8f0;
+            border-radius: 13px; padding: .8rem 1rem;
+            box-shadow: 0 2px 8px rgba(15,23,42,.035);
+            font-variant-numeric: tabular-nums;
+        }
+        div[data-testid="stMetricLabel"] {color: #64748b; font-weight: 600;}
+        div[data-testid="stMetricValue"] {color: #0f172a; font-weight: 750; font-variant-numeric: tabular-nums;}
+        div.stButton > button {border-radius: 10px; min-height: 2.45rem; font-weight: 650;}
+        div[data-testid="stRadio"] > div {gap: .45rem;}
+        div[data-testid="stRadio"] label {
+            border: 1px solid #dbe4ee; padding: .35rem .8rem;
+            border-radius: 10px; background: #fff; font-weight: 600;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 if interface_mode == "Paper Trading":
+    _inject_trading_terminal_css()
     from paper_trading import render_paper_trading
+
+    paper_symbols: list[str] | None = None
+    try:
+        _paper_universe = _searchable_nse_universe()
+        if isinstance(_paper_universe, pd.DataFrame) and not _paper_universe.empty and "symbol" in _paper_universe.columns:
+            paper_symbols = sorted(
+                {
+                    str(sym).strip().upper()
+                    for sym in _paper_universe["symbol"].dropna().tolist()
+                    if str(sym).strip()
+                }
+            )
+    except Exception:
+        paper_symbols = None
 
     render_paper_trading(
         _cached_paper_trading_snapshot,
         delivery_prediction_loader=_cached_paper_trading_7day_forecast,
+        available_symbols=paper_symbols,
     )
     st.stop()
 
@@ -1853,29 +1957,13 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
 if interface_mode == "Live Test":
     # A single-stock workflow modelled on modern broker terminals: compact market
     # status, searchable watchlist, and explicit Delivery/Intraday workspaces.
+    _inject_trading_terminal_css()
     st.markdown(
         """
-        <style>
-        .block-container {max-width: 1500px; padding-top: 1.25rem; padding-bottom: 2.5rem;}
-        .trading-hero {border-radius: 18px; padding: 1.35rem 1.5rem; margin: 0.15rem 0 1rem;
-            background: linear-gradient(115deg,#101d35 0%,#162b4d 56%,#1a4661 100%); color: #f8fafc;}
-        .trading-eyebrow {font-size: .72rem; letter-spacing: .16em; text-transform: uppercase;
-            color: #9dd7d7; font-weight: 750; margin-bottom: .35rem;}
-        .trading-title {font-size: 2rem; line-height: 1.15; font-weight: 760; margin: 0;}
-        .trading-subtitle {font-size: .92rem; color: #d2dfed; margin-top: .55rem;}
-        div[data-testid="stMetric"] {background: #ffffff; border: 1px solid #e2e8f0;
-            border-radius: 13px; padding: .8rem 1rem; box-shadow: 0 2px 8px rgba(15,23,42,.035);}
-        div[data-testid="stMetricLabel"] {color: #64748b; font-weight: 600;}
-        div[data-testid="stMetricValue"] {color: #10213d; font-weight: 750;}
-        div.stButton > button {border-radius: 10px; min-height: 2.55rem; font-weight: 650;}
-        div[data-testid="stRadio"] > div {gap: .45rem;}
-        div[data-testid="stRadio"] label {border: 1px solid #dbe4ee; padding: .35rem .8rem;
-            border-radius: 10px; background: #fff;}
-        </style>
         <div class="trading-hero">
-          <div class="trading-eyebrow">NSE · Market intelligence</div>
-          <div class="trading-title">Indian Market <span style="color:#8be0d3">Trading Desk</span></div>
-          <div class="trading-subtitle">One selected stock at a time · seven-session Delivery outlook · minute-level Intraday signals</div>
+          <div class="trading-eyebrow">NSE · Live 5-minute &amp; 7-session intelligence</div>
+          <div class="trading-title">Indian Market <span style="color:#5eead4">Trading Desk</span></div>
+          <div class="trading-subtitle">Single-stock inspection · seven-session Delivery outlook · 5-minute Intraday signals</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -1990,7 +2078,7 @@ if interface_mode == "Live Test":
 
     workspace = st.radio(
         "Workspace",
-        ["Market overview", "5-minute NSE snapshots", "Delivery · 7 sessions", "Intraday · 1 minute"],
+        ["Market overview", "5-minute NSE snapshots", "Delivery · 7 sessions", "Intraday · 5 minute"],
         horizontal=True,
         label_visibility="collapsed",
         key="trading_workspace",
@@ -2448,10 +2536,10 @@ if interface_mode == "Live Test":
                 )
 
     else:
-        st.subheader(f"{selected_root} · Intraday signal desk" if selected_root else "Intraday signal desk")
+        st.subheader(f"{selected_root} · Intraday 5-minute signal desk" if selected_root else "Intraday 5-minute signal desk")
         st.caption(
-            "Predictions are generated by the scheduled GitHub five-minute workflow and read from Google Drive. "
-            "This dashboard does not run intraday model inference. Delivery forecasting is unchanged."
+            "Predictions are generated every 5 minutes by Cloud Run and persisted to Google Drive "
+            "(with GitHub post-close reconciliation). This dashboard reads stored forecasts without running on-demand intraday inference."
         )
 
 
@@ -2459,12 +2547,12 @@ if interface_mode == "Live Test":
             "Auto-refresh this stock every 60 seconds",
             value=True,
             key=f"intraday_auto_refresh::{selected_root or 'none'}",
-            help="Refreshes the persisted GitHub prediction record during regular NSE market hours.",
+            help="Refreshes the persisted Cloud Run / Google Drive 5-minute prediction record during regular NSE market hours.",
         )
         if not selected_symbol:
             st.stop()
         if not market_open:
-            st.info("Market is closed. The latest persisted GitHub prediction remains available below when present.")
+            st.info("NSE market is closed. The latest persisted 5-minute Cloud Run / Drive prediction remains shown below.")
         @st.fragment(run_every="60s" if auto_refresh and market_open else None, key="selected_intraday_prediction_panel")
         def _render_selected_intraday_panel():
             snapshot = _cached_latest_all_nse_5m_snapshot(refresh_revision)
@@ -2579,11 +2667,52 @@ if interface_mode == "Live Test":
                 float(reference_price) * (1.0 + float(expected_return))
                 if pd.notna(reference_price) and pd.notna(expected_return) else np.nan
             )
+            signal_pill_cls = (
+                "pill-buy" if signal == "BUY"
+                else ("pill-sell" if signal == "SELL" else "pill-hold")
+            )
+            card_accent_cls = (
+                "terminal-card-pos" if signal == "BUY"
+                else ("terminal-card-neg" if signal == "SELL" else "terminal-card-info")
+            )
+            freshness_badge_cls = "pill-live" if market_open and not freshness.is_final else "pill-closed"
+            freshness_badge_text = (
+                "FINAL SESSION CYCLE" if freshness.is_final
+                else (str(freshness.status).replace("_", " "))
+            )
+            exp_ret_str = f"{float(expected_return):+.2%}" if pd.notna(expected_return) else "—"
+            exp_ret_cls = (
+                "text-pos" if (pd.notna(expected_return) and float(expected_return) > 0)
+                else ("text-neg" if (pd.notna(expected_return) and float(expected_return) < 0) else "text-muted")
+            )
+            st.markdown(
+                f"""
+                <div class="terminal-card {card_accent_cls}" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.75rem;">
+                  <div>
+                    <div class="terminal-label">{selected_root} · 5-Minute Session-Close Model</div>
+                    <div style="display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;">
+                      <span class="pill {signal_pill_cls}">{signal}</span>
+                      <span class="pill {freshness_badge_cls}">{freshness_badge_text}</span>
+                      <span class="terminal-sub">Cycle: {cycle_ts.strftime('%d %b %Y %H:%M IST')}</span>
+                    </div>
+                  </div>
+                  <div style="text-align:right;">
+                    <div class="terminal-label">Expected Close Move</div>
+                    <div class="terminal-value {exp_ret_cls}">{exp_ret_str}</div>
+                  </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
             p1, p2, p3, p4 = st.columns(4)
-            p1.metric("Snapshot price", f"₹{float(reference_price):,.2f}" if pd.notna(reference_price) else "—")
+            p1.metric("Snapshot LTP", f"₹{float(reference_price):,.2f}" if pd.notna(reference_price) else "—")
             p2.metric("Signal · session close", signal)
             p3.metric("P(up) · close", f"{float(probability):.1%}" if pd.notna(probability) else "—")
-            p4.metric("Forecast price · close", f"₹{predicted_price:,.2f}" if pd.notna(predicted_price) else "Unavailable")
+            p4.metric(
+                "Target close",
+                f"₹{predicted_price:,.2f}" if pd.notna(predicted_price) else "Unavailable",
+                delta=f"{float(expected_return):+.2%}" if pd.notna(expected_return) else None,
+            )
             target_ts = pd.to_datetime(row.get("forecast_target_timestamp_utc"), errors="coerce", utc=True)
             details = {
                 "Prediction cycle (IST)": cycle_ts.strftime("%Y-%m-%d %H:%M:%S"),
