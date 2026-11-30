@@ -21,11 +21,6 @@ from intraday_prediction_cycle import SESSION_CLOSE, SESSION_OPEN
 # cycles (the ones feeding the header cards) exist just behind it.
 DEFAULT_SLOT_HISTORY = 12
 
-# Slot labels describe when a forecast was made; every forecast targets the
-# same 15:30 close, so far-future slots are guaranteed-empty placeholders.
-# Show only the next few so the table stays focused on persisted results.
-DEFAULT_SLOT_UPCOMING = 6
-
 # Prediction persistence trails quote capture by a slot or two (the capture
 # worker drains the newest cycles first, and inference is time-capped). An
 # elapsed slot inside this grace window is still expected to arrive.
@@ -45,7 +40,6 @@ def session_slot_window(
     now_ist: Any,
     *,
     history_slots: int = DEFAULT_SLOT_HISTORY,
-    upcoming_slots: int = DEFAULT_SLOT_UPCOMING,
     session_open: time = SESSION_OPEN,
     session_close: time = SESSION_CLOSE,
 ) -> tuple[datetime, datetime, datetime, datetime]:
@@ -55,10 +49,9 @@ def session_slot_window(
     worker stamps each prediction cycle with ``now.floor("5min")``. The window
     starts ``history_slots`` slots before the current one (never earlier than
     the session open) so persisted cycles stay visible while the newest slot is
-    still being inferred, and ends ``upcoming_slots`` slots after it because
-    every forecast targets the same session close. ``current_slot`` is the
-    in-progress cycle; slots before it are expected to have a stored
-    prediction already.
+    still being inferred, and runs through the session close so every remaining
+    slot is listed. ``current_slot`` is the in-progress cycle; slots before it
+    are expected to have a stored prediction already.
 
     The helper is pure: it reads no clock, Drive, or config.
     """
@@ -72,9 +65,8 @@ def session_slot_window(
     if current < open_ts:
         current = open_ts
     history_minutes = max(0, int(history_slots)) * SLOT_MINUTES
-    upcoming_minutes = max(0, int(upcoming_slots)) * SLOT_MINUTES
     window_start = max(open_ts, current - timedelta(minutes=history_minutes))
-    window_end = min(close_ts, current + timedelta(minutes=upcoming_minutes))
+    window_end = close_ts
     return window_start, window_end, current, close_ts
 
 

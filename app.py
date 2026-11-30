@@ -1952,12 +1952,13 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
     st.markdown(f"#### 5-Minute Session Slots · {selected_symbol} ({session_date})")
 
     stored_slots = [slot for slot in slots if slot.get("prediction")]
-    upcoming_count = sum(1 for slot in slots if slot.get("is_upcoming"))
+    pending_count = len(slots) - len(stored_slots)
     if stored_slots:
         latest_label = stored_slots[-1].get("slot_label", "—")
         st.caption(
             f"{len(stored_slots)} stored cycle(s) · latest {latest_label} · "
-            f"{upcoming_count} upcoming slot(s) fill in as each 5-minute capture is persisted."
+            f"{pending_count} later slot(s) remain and fill in as each "
+            "5-minute capture is persisted."
         )
     else:
         st.info(
@@ -1976,7 +1977,7 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
         table_rows,
         width="stretch",
         hide_index=True,
-        height=min(360, 42 + 34 * len(table_rows)),
+        height=min(520, 42 + 34 * len(table_rows)),
         column_config={
             "Horizon (min)": st.column_config.NumberColumn(format="%d"),
             "P(up)": st.column_config.ProgressColumn(

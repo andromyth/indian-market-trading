@@ -25,8 +25,9 @@ def test_slot_window_includes_recent_stored_slots_before_current():
     # 11:31 floors to the 11:30 cycle; an hour of persisted slots precedes it.
     assert current.strftime("%H:%M") == "11:30"
     assert start.strftime("%H:%M") == "10:30"
-    # Only the next few placeholders follow: every forecast targets 15:30.
-    assert end.strftime("%H:%M") == "12:00"
+    # Every remaining slot is listed through the close so future slots are
+    # visible (as PENDING) instead of being silently dropped.
+    assert end.strftime("%H:%M") == "15:30"
     assert close.strftime("%H:%M") == "15:30"
     assert current.tzinfo is not None
 
@@ -35,7 +36,7 @@ def test_slot_window_never_starts_before_session_open():
     start, end, current, close = session_slot_window(_ist(9, 20), history_slots=12)
 
     assert start.strftime("%H:%M") == "09:15"
-    assert end.strftime("%H:%M") == "09:50"
+    assert end.strftime("%H:%M") == "15:30"
     assert current.strftime("%H:%M") == "09:20"
     assert close.strftime("%H:%M") == "15:30"
 
@@ -44,7 +45,7 @@ def test_slot_window_before_open_starts_at_first_slot():
     start, end, current, _ = session_slot_window(_ist(9, 5), history_slots=12)
 
     assert start.strftime("%H:%M") == "09:15"
-    assert end.strftime("%H:%M") == "09:45"
+    assert end.strftime("%H:%M") == "15:30"
     assert current.strftime("%H:%M") == "09:15"
 
 
@@ -56,7 +57,7 @@ def test_slot_window_without_history_starts_at_current_slot():
 
 
 def test_slot_window_never_ends_after_the_session_close():
-    _, end, current, close = session_slot_window(_ist(15, 25), upcoming_slots=6)
+    _, end, current, close = session_slot_window(_ist(15, 25))
 
     assert current.strftime("%H:%M") == "15:25"
     assert end == close
