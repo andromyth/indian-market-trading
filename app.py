@@ -40,10 +40,9 @@ from intraday_prediction_cycle import (
     SESSION_FINAL,
     classify_cycle_status,
     select_prediction_complete_cycles,
-    session_slot_window,
     slots_between,
-    trim_leading_empty_slots,
 )
+from slot_window import session_slot_window, trim_leading_empty_slots
 from prediction_readiness import stored_prediction_is_ready as _stored_prediction_is_ready
 from data_fetcher import (
     INDEX_TICKER_MAP,
