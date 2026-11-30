@@ -39,7 +39,6 @@ def _floor_to_slot(moment: datetime) -> datetime:
 def session_slot_window(
     now_ist: Any,
     *,
-    history_slots: int = DEFAULT_SLOT_HISTORY,
     session_open: time = SESSION_OPEN,
     session_close: time = SESSION_CLOSE,
 ) -> tuple[datetime, datetime, datetime, datetime]:
@@ -47,11 +46,10 @@ def session_slot_window(
 
     Slots are labelled on absolute five-minute boundaries because the capture
     worker stamps each prediction cycle with ``now.floor("5min")``. The window
-    starts ``history_slots`` slots before the current one (never earlier than
-    the session open) so persisted cycles stay visible while the newest slot is
-    still being inferred, and runs through the session close so every remaining
-    slot is listed. ``current_slot`` is the in-progress cycle; slots before it
-    are expected to have a stored prediction already.
+    always starts at the session open so the desk shows every 5-minute slot
+    from the start of the trading day through the session close. ``current_slot``
+    is the in-progress cycle; slots before it are expected to have a stored
+    prediction already.
 
     The helper is pure: it reads no clock, Drive, or config.
     """
@@ -64,8 +62,7 @@ def session_slot_window(
     current = _floor_to_slot(now_ist)
     if current < open_ts:
         current = open_ts
-    history_minutes = max(0, int(history_slots)) * SLOT_MINUTES
-    window_start = max(open_ts, current - timedelta(minutes=history_minutes))
+    window_start = open_ts
     window_end = close_ts
     return window_start, window_end, current, close_ts
 

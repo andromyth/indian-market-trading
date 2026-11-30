@@ -19,21 +19,19 @@ def _ist(hour: int, minute: int, second: int = 0) -> datetime:
     return datetime(2026, 11, 30, hour, minute, second, tzinfo=IST)
 
 
-def test_slot_window_includes_recent_stored_slots_before_current():
-    start, end, current, close = session_slot_window(_ist(11, 31), history_slots=12)
+def test_slot_window_starts_at_session_open():
+    start, end, current, close = session_slot_window(_ist(11, 31))
 
-    # 11:31 floors to the 11:30 cycle; an hour of persisted slots precedes it.
+    # The desk shows every slot from market open through the session close.
     assert current.strftime("%H:%M") == "11:30"
-    assert start.strftime("%H:%M") == "10:30"
-    # Every remaining slot is listed through the close so future slots are
-    # visible (as PENDING) instead of being silently dropped.
+    assert start.strftime("%H:%M") == "09:15"
     assert end.strftime("%H:%M") == "15:30"
     assert close.strftime("%H:%M") == "15:30"
     assert current.tzinfo is not None
 
 
 def test_slot_window_never_starts_before_session_open():
-    start, end, current, close = session_slot_window(_ist(9, 20), history_slots=12)
+    start, end, current, close = session_slot_window(_ist(9, 20))
 
     assert start.strftime("%H:%M") == "09:15"
     assert end.strftime("%H:%M") == "15:30"
@@ -42,18 +40,11 @@ def test_slot_window_never_starts_before_session_open():
 
 
 def test_slot_window_before_open_starts_at_first_slot():
-    start, end, current, _ = session_slot_window(_ist(9, 5), history_slots=12)
+    start, end, current, _ = session_slot_window(_ist(9, 5))
 
     assert start.strftime("%H:%M") == "09:15"
     assert end.strftime("%H:%M") == "15:30"
     assert current.strftime("%H:%M") == "09:15"
-
-
-def test_slot_window_without_history_starts_at_current_slot():
-    start, _, current, _ = session_slot_window(_ist(11, 31), history_slots=0)
-
-    assert start == current
-    assert start.strftime("%H:%M") == "11:30"
 
 
 def test_slot_window_never_ends_after_the_session_close():

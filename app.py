@@ -45,7 +45,6 @@ from intraday_prediction_cycle import (
 from slot_window import (
     is_slot_lagging,
     session_slot_window,
-    trim_leading_empty_slots,
 )
 from prediction_readiness import stored_prediction_is_ready as _stored_prediction_is_ready
 from data_fetcher import (
@@ -731,9 +730,10 @@ def _cached_all_nse_session_close_predictions(
 
     # Every forecast targets the same 15:30 close. Stored predictions stay
     # visible for later slots by carrying the newest stored forecast forward
-    # (labelled LATEST · HH:MM) until that slot's own prediction is persisted.
-    # Underlying prediction computation chains each cycle's reference price to
-    # the previous cycle's actual or predicted close (see AllNSEMinutePredictor).
+    # (labelled LATEST · HH:MM · CHAINED) until that slot's own prediction is
+    # persisted. Underlying prediction computation chains each cycle's reference
+    # price to the previous cycle's actual or predicted close (see
+    # AllNSEMinutePredictor).
     stored_slots = [item for item in slots if item.get("prediction")]
     latest_stored = stored_slots[-1] if stored_slots else None
     if latest_stored is not None:
@@ -742,10 +742,8 @@ def _cached_all_nse_session_close_predictions(
                 item["carried_prediction"] = latest_stored["prediction"]
                 item["carried_from_label"] = latest_stored["slot_label"]
 
-    # Never lead with placeholders: start at the oldest stored cycle in the
-    # window (or the current slot when nothing was persisted yet).
-    slots = trim_leading_empty_slots(slots)
-
+    # Show every slot from market open through the session close; do not trim
+    # leading empty slots so the desk displays from 09:15 IST onward.
     return {
         "status": "OK",
         "session_date": today.isoformat(),
