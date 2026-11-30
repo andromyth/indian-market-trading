@@ -592,6 +592,21 @@ def _cached_all_nse_session_close_predictions(
             item.get("name"): item for item in list_children(prediction_folder)
         }
 
+    # Quote snapshots carry the live actual price observed at each 5-minute
+    # session slot. Read them from the all_universe_minute_snapshots namespace
+    # so every slot shows its own actual price (distinct from the carried
+    # prediction's stale actual_market_value).
+    quote_folder = folder_id([
+        "production_data", "all_universe_minute_snapshots",
+        f"{today:%Y}", f"{today:%m}", f"{today:%d}",
+    ])
+    quote_files: dict[str, Any] = {}
+    if quote_folder:
+        quote_files = {
+            item.get("name"): item for item in list_children(quote_folder)
+            if str(item.get("name") or "").startswith("snapshot_")
+        }
+
     canonical = str(selected_symbol or "").strip().upper()
     canonical = canonical.replace(".NS", "").replace(".BO", "")
 
@@ -601,6 +616,7 @@ def _cached_all_nse_session_close_predictions(
         minute_key = slot.strftime("%Y%m%d_%H%M")
         prediction_file = prediction_files.get(f"predictions_{minute_key}.parquet")
         prediction_manifest_file = prediction_files.get(f"manifest_{minute_key}.json")
+        quote_file = quote_files.get(f"snapshot_{minute_key}.parquet")
 
         # Only read the manifest for slots that actually stored a prediction
         # file; the manifest cannot exist without it and every extra Drive
@@ -658,6 +674,25 @@ def _cached_all_nse_session_close_predictions(
             except Exception:
                 pass
 
+        # Live actual price observed at this slot's 5-minute snapshot time.
+        # Each slot shows its own actual price; it differs across slots as
+        # live data arrives at every 5-minute interval.
+        actual_price: float | None = None
+        if quote_file:
+            try:
+                quote_frame = pd.read_parquet(
+                    io.BytesIO(read_bytes(quote_file["id"]))
+                )
+                if not quote_frame.empty and "symbol" in quote_frame.columns:
+                    quote_frame = normalize_symbols(quote_frame)
+                    sym_rows = quote_frame.loc[quote_frame["symbol"].eq(canonical)]
+                    if not sym_rows.empty:
+                        actual_price = pd.to_numeric(
+                            sym_rows.iloc[0].get("actual_observed_price"), errors="coerce"
+                        )
+            except Exception:
+                actual_price = None
+
         slots.append({
             "slot_ist": slot.isoformat(),
             "minute_key": minute_key,
@@ -666,16 +701,17 @@ def _cached_all_nse_session_close_predictions(
             "is_upcoming": bool(slot >= current),
             "is_lagging": is_slot_lagging(slot, current),
             "prediction": row_data,
+            "actual_price": actual_price,
             "manifest_status": manifest_status,
             "prediction_file_stored": file_stored,
         })
         slot += pd.Timedelta(minutes=5)
 
-    # Every forecast targets the same 15:30 close, so the newest stored cycle
-    # is the desk's current best estimate for the rest of the session. Carry it
-    # forward explicitly (never silently) so later slots show the live forecast
-    # instead of blank rows, while `prediction` stays None for slots that have
-    # not been captured yet.
+    # Every forecast targets the same 15:30 close. Stored predictions stay
+    # visible for later slots by carrying the newest stored forecast forward
+    # (labelled LATEST · HH:MM) until that slot's own prediction is persisted.
+    # Underlying prediction computation chains each cycle's reference price to
+    # the previous cycle's actual or predicted close (see AllNSEMinutePredictor).
     stored_slots = [item for item in slots if item.get("prediction")]
     latest_stored = stored_slots[-1] if stored_slots else None
     if latest_stored is not None:
@@ -1997,8 +2033,8 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
             "P(up)": st.column_config.ProgressColumn(
                 "P(up)", format="%.1f%%", min_value=0, max_value=100
             ),
-            # Exp. return and Target close are pre-formatted strings: a
-            # formatted NumberColumn prints null cells as the literal "None".
+            # Exp. return, Target close and Actual are pre-formatted strings:
+            # a formatted NumberColumn prints null cells as the literal "None".
         },
     )
 

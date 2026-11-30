@@ -18,6 +18,7 @@ SLOT_TABLE_COLUMNS = (
     "P(up)",
     "Exp. return (%)",
     "Target close",
+    "Actual (₹)",
     "Status",
 )
 
@@ -73,6 +74,11 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
                 status = "PENDING"
             else:
                 status = "MISSING"
+        # Live actual price observed at this 5-minute slot (from the quote
+        # snapshot captured at this slot's time). Distinct from the carried
+        # prediction's stale actual_market_value so the desk can compare the
+        # fixed session-close forecast against the live price at each slot.
+        actual_price = pd.to_numeric(slot.get("actual_price"), errors="coerce")
         rows.append({
             "Slot (IST)": slot.get("slot_label", "—"),
             "Horizon (min)": float(horizon) if pd.notna(horizon) else np.nan,
@@ -82,6 +88,7 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
             # the literal "None" in the current Streamlit grid.
             "Exp. return (%)": f"{float(exp_ret) * 100.0:+.2f}%" if pd.notna(exp_ret) else "—",
             "Target close": f"₹{float(fc_price):,.2f}" if pd.notna(fc_price) else "—",
+            "Actual (₹)": f"₹{float(actual_price):,.2f}" if pd.notna(actual_price) else "—",
             "Status": status,
         })
     return pd.DataFrame(rows, columns=list(SLOT_TABLE_COLUMNS))

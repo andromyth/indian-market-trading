@@ -20,8 +20,12 @@ def _stored(label: str, **prediction) -> dict:
 
 def test_slot_table_keeps_stored_rows_and_explains_empty_slots():
     slots = [
-        _stored("11:20 IST"),
-        {"slot_label": "11:25 IST", "horizon_minutes": 245, "is_upcoming": False},
+        {"slot_label": "11:20 IST", "horizon_minutes": 250, "actual_price": 100.0,
+         "prediction": {"prediction_status": "PREDICTED", "signal": "BUY",
+                        "probability_up": 0.61, "expected_return": 0.012,
+                        "actual_market_value": 100.0}},
+        {"slot_label": "11:25 IST", "horizon_minutes": 245, "is_upcoming": False,
+         "actual_price": 100.50},
         {"slot_label": "11:30 IST", "horizon_minutes": 240, "is_upcoming": True},
         {
             "slot_label": "11:35 IST",
@@ -40,6 +44,7 @@ def test_slot_table_keeps_stored_rows_and_explains_empty_slots():
     assert table.loc[0, "P(up)"] == 61.0
     assert table.loc[0, "Exp. return (%)"] == "+1.20%"
     assert table.loc[0, "Target close"] == "₹101.20"
+    assert table.loc[0, "Actual (₹)"] == "₹100.00"
     assert table.loc[0, "Horizon (min)"] == 250.0
 
     # Elapsed slot without a stored prediction is a pipeline gap, an upcoming
@@ -47,6 +52,12 @@ def test_slot_table_keeps_stored_rows_and_explains_empty_slots():
     assert table.loc[1, "Status"] == "MISSING"
     assert table.loc[2, "Status"] == "PENDING"
     assert table.loc[3, "Status"] == "NO_ROW"
+
+    # Slots without predictions may still have live actual prices where the
+    # quote snapshot exists. Slots with neither stay blank.
+    assert table.loc[1, "Actual (₹)"] == "₹100.50"
+    assert table.loc[2, "Actual (₹)"] == "—"
+    assert table.loc[3, "Actual (₹)"] == "—"
 
     # Exp. return and Target close are pre-formatted strings so no grid can
     # print the literal "None" for a missing value.
@@ -88,17 +99,21 @@ def test_slot_table_never_emits_the_none_literal():
     assert table.astype(str).apply(lambda col: col.eq("None")).to_numpy().sum() == 0
     assert table.loc[2, "Exp. return (%)"] == "—"
     assert table.loc[2, "Target close"] == "—"
+    assert table.loc[2, "Actual (₹)"] == "—"
     assert table.loc[2, "Signal"] == "BUY"
 
 
 def test_slot_table_carries_the_latest_forecast_with_an_explicit_label():
     latest = {"prediction_status": "PREDICTED", "signal": "HOLD",
               "probability_up": 0.476, "expected_return": 0.0003,
-              "actual_market_value": 308.80, "horizon_minutes": 176}
+              "actual_market_value": 308.80, "actual_price": 308.80,
+              "horizon_minutes": 176}
     slots = [
-        {"slot_label": "12:30 IST", "horizon_minutes": 180, "prediction": dict(latest)},
+        {"slot_label": "12:30 IST", "horizon_minutes": 180, "prediction": dict(latest),
+         "actual_price": 308.80},
         {"slot_label": "12:35 IST", "horizon_minutes": 175, "is_upcoming": True,
-         "carried_prediction": dict(latest), "carried_from_label": "12:30 IST"},
+         "carried_prediction": dict(latest), "carried_from_label": "12:30 IST",
+         "actual_price": 309.20},
     ]
 
     table = build_slot_table_rows(slots)
@@ -107,11 +122,13 @@ def test_slot_table_carries_the_latest_forecast_with_an_explicit_label():
     assert table.loc[1, "P(up)"] == pytest.approx(47.6)
     assert table.loc[1, "Exp. return (%)"] == "+0.03%"
     assert table.loc[1, "Target close"] == "₹308.89"
+    assert table.loc[1, "Actual (₹)"] == "₹309.20"
     # ... attributes them to the cycle that produced them ...
     assert table.loc[1, "Status"] == "LATEST · 12:30 IST"
     # ... and keeps its own horizon, not the source cycle's.
     assert table.loc[1, "Horizon (min)"] == 175.0
     assert table.loc[0, "Status"] == "PREDICTED"
+    assert table.loc[0, "Actual (₹)"] == "₹308.80"
 
 
 def test_slot_table_uses_slot_horizon_when_prediction_lacks_one():

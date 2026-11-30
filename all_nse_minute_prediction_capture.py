@@ -576,6 +576,11 @@ class AllNSEMinutePredictor:
         self._pending_quote_rows: dict[str, list[tuple[pd.Timestamp, dict[str, Any]]]] = {}
         self._last_day_volume: dict[str, tuple[date, float]] = {}
         self._last_minute: str | None = None
+        # Chained reference price: each 5-minute cycle's prediction uses the
+        # previous cycle's actual price as reference; when the actual hasn't
+        # arrived yet it falls back to the previous cycle's predicted close so
+        # every slot gets a fresh forecast instead of repeating a stale one.
+        self._previous_predicted_close: dict[str, float] = {}
         self._model_api = None
         self._champion_configured = False
         self._classifier = None
@@ -3084,7 +3089,12 @@ class AllNSEMinutePredictor:
                     row["probability_up_session_close_raw"] = raw_probability
                     row["expected_return_session_close_raw"] = expected_return
                     row["signal_raw"] = raw_signal
-                    reference_price = _safe_float(row.get("actual_market_value"))
+                    actual_price = _safe_float(row.get("actual_market_value"))
+                    # Chained reference: use this cycle's actual price if it has
+                    # arrived; otherwise fall back to the previous cycle's
+                    # predicted close so the forecast is always based on the
+                    # most recent known price rather than repeating a stale one.
+                    reference_price = actual_price if actual_price is not None else self._previous_predicted_close.get(symbol)
                     predicted_price = (
                         reference_price * (1.0 + expected_return)
                         if reference_price is not None and expected_return is not None
@@ -3132,6 +3142,12 @@ class AllNSEMinutePredictor:
                     if readiness < MIN_SIGNAL_READINESS:
                         data_limited_count += 1
                     prediction_count += 1
+                    # Remember this cycle's predicted close so the next slot can
+                    # use it as reference when its own actual hasn't arrived yet.
+                    if predicted_price is not None:
+                        self._previous_predicted_close[symbol] = predicted_price
+                    elif actual_price is not None:
+                        self._previous_predicted_close[symbol] = actual_price
             except Exception as exc:
                 model_failures += len(feature_rows)
                 for row in current_rows:
