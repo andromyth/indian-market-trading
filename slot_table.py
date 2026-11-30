@@ -27,7 +27,10 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
     """One display row per 5-minute slot for the intraday desk table.
 
     Stored cycles carry the persisted signal, P(up), expected return and
-    session-close target. Every forecast targets the same session close, so a
+    session-close target. A slot whose own actual quote was missing is still a
+    stored cycle: capture infers it from the previous predicted close and emits
+    ``reference_price_source = PREVIOUS_PREDICTED_CLOSE``, which this table
+    labels ``CHAINED``. Every forecast targets the same session close, so a
     slot that has not been captured yet may instead carry the newest stored
     forecast forward (``carried_prediction``); those rows are labelled
     ``LATEST · HH:MM`` so they are never mistaken for a fresh per-slot
@@ -57,11 +60,19 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
             horizon = pd.to_numeric(slot.get("horizon_minutes"), errors="coerce")
         prob = pd.to_numeric(pred.get("probability_up"), errors="coerce")
         exp_ret = pd.to_numeric(pred.get("expected_return"), errors="coerce")
-        ref_price = pd.to_numeric(pred.get("actual_market_value"), errors="coerce")
-        fc_price = (
-            float(ref_price) * (1.0 + float(exp_ret))
-            if pd.notna(ref_price) and pd.notna(exp_ret) else np.nan
-        )
+        # The reference basis is the slot's own actual price when it exists.
+        # When the actual is missing, capture stores the previous predicted
+        # close here and labels the source so the target is reproducible.
+        ref_price = pd.to_numeric(pred.get("reference_price"), errors="coerce")
+        if pd.isna(ref_price):
+            ref_price = pd.to_numeric(pred.get("actual_market_value"), errors="coerce")
+        fc_price = pd.to_numeric(pred.get("predicted_price"), errors="coerce")
+        if pd.isna(fc_price):
+            fc_price = (
+                float(ref_price) * (1.0 + float(exp_ret))
+                if pd.notna(ref_price) and pd.notna(exp_ret) else np.nan
+            )
+        reference_source = str(pred.get("reference_price_source") or "").strip().upper()
         status = str(pred.get("prediction_status") or "").strip().upper()
         if carried_from:
             status = f"LATEST · {carried_from}"
@@ -74,6 +85,10 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
                 status = "PENDING"
             else:
                 status = "MISSING"
+        elif reference_source == "PREVIOUS_PREDICTED_CLOSE":
+            # Make it explicit that this slot had no actual quote and its
+            # calculation chained to the last predicted session-close value.
+            status = f"{status} · CHAINED"
         # Live actual price observed at this 5-minute slot (from the quote
         # snapshot captured at this slot's time). Distinct from the carried
         # prediction's stale actual_market_value so the desk can compare the

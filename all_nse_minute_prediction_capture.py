@@ -1,8 +1,14 @@
 """Per-stock five-minute prediction and contemporaneous actual-price persistence.
 
-Only symbols with a valid quote in the stored snapshot for that five-minute slot
-are sent to inference and written as prediction rows. Missing-stock quotes do
-not block eligible stocks. This module never submits or places orders.
+Symbols with a valid quote in the stored snapshot for that five-minute slot are
+sent to inference with their own actual price as the reference basis. When a
+symbol's current quote is missing or invalid, the predictor keeps the 5-minute
+chain continuous: a symbol that already has an earlier stored prediction is
+still inferred, using its most recent predicted session-close price as the
+reference basis (``reference_price_source`` =
+``PREVIOUS_PREDICTED_CLOSE``). No actual quote is fabricated; ``actual_market_value``
+stays missing on those rows. Missing-stock quotes do not block eligible stocks.
+This module never submits or places orders.
 
 Historical OHLCV uses five-minute bars. The current quote supplies the observed
 price; unavailable OHLC fields remain missing instead of being fabricated.
@@ -149,6 +155,58 @@ def _safe_float(value: Any) -> float | None:
         return None
 
 
+def _prediction_close_by_symbol(frame: pd.DataFrame | None) -> dict[str, float]:
+    """Effective predicted session-close price stored for each symbol.
+
+    Newer prediction files persist ``predicted_price_session_close`` directly.
+    Older files are reconstructed from the reference price and expected return
+    so a restarted worker or the stateless Drive compiler can still chain the
+    next slot's calculation to the last predicted value.
+    """
+    if frame is None or frame.empty or "symbol" not in frame.columns:
+        return {}
+    close_columns = [
+        column for column in (
+            "predicted_price_session_close",
+            "predicted_price_session_close_calibrated",
+        )
+        if column in frame.columns
+    ]
+    reference_columns = [
+        column for column in ("reference_price", "actual_market_value")
+        if column in frame.columns
+    ]
+    return_columns = [
+        column for column in (
+            "expected_return_session_close",
+            "expected_return_30m",
+        )
+        if column in frame.columns
+    ]
+
+    def first_number(row: dict[str, Any], columns: list[str]) -> float | None:
+        for column in columns:
+            value = _safe_float(row.get(column))
+            if value is not None:
+                return value
+        return None
+
+    values: dict[str, float] = {}
+    for row in frame.to_dict(orient="records"):
+        symbol = str(row.get("symbol") or "").strip().upper()
+        if not symbol:
+            continue
+        close = first_number(row, close_columns)
+        if close is None:
+            reference = first_number(row, reference_columns)
+            expected_return = first_number(row, return_columns)
+            if reference is not None and expected_return is not None:
+                close = reference * (1.0 + expected_return)
+        if close is not None and close > 0:
+            values[symbol] = float(close)
+    return values
+
+
 def _clean(value: Any) -> Any:
     if value is None:
         return None
@@ -251,7 +309,7 @@ def _current_minute_row(
         "symbol": symbol,
         "exchange": "NSE",
         "actual_market_value": actual_price,
-        "actual_price_source": "INDSTOCKS_BATCH_QUOTE",
+        "actual_price_source": "INDSTOCKS_BATCH_QUOTE" if quote_ok else None,
         "actual_observed_at_ist": observed_at.isoformat(),
         "actual_observed_at_utc": observed_at.tz_convert("UTC").isoformat(),
         "actual_timestamp_basis": "collector_observation_time_not_exchange_tick_timestamp",
@@ -576,11 +634,14 @@ class AllNSEMinutePredictor:
         self._pending_quote_rows: dict[str, list[tuple[pd.Timestamp, dict[str, Any]]]] = {}
         self._last_day_volume: dict[str, tuple[date, float]] = {}
         self._last_minute: str | None = None
-        # Chained reference price: each 5-minute cycle's prediction uses the
-        # previous cycle's actual price as reference; when the actual hasn't
-        # arrived yet it falls back to the previous cycle's predicted close so
-        # every slot gets a fresh forecast instead of repeating a stale one.
+        # Chained reference price: each 5-minute cycle's prediction uses its
+        # own actual price when available; when the actual is missing it falls
+        # back to the last predicted session-close price so every slot is
+        # calculated from the most recent known value instead of a stale one.
         self._previous_predicted_close: dict[str, float] = {}
+        # The chain is session-scoped. A new trading date clears yesterday's
+        # forecasts before the reference map is restored from stored files.
+        self._reference_price_date: date | None = None
         self._model_api = None
         self._champion_configured = False
         self._classifier = None
@@ -2481,6 +2542,8 @@ class AllNSEMinutePredictor:
                 "record_type", "schema_version", "snapshot_minute_ist", "symbol",
                 "actual_market_value", "actual_quote_status", "prediction_status",
                 "probability_up_session_close", "signal",
+                "reference_price", "reference_price_source",
+                "predicted_price_session_close",
             ])
         prediction_frame.to_parquet(tmp_path, index=False, compression="zstd")
         tmp_path.replace(local_path)
@@ -2565,6 +2628,40 @@ class AllNSEMinutePredictor:
             "manifest_drive_path": manifest_remote,
             "error": manifest.get("prediction_drive_error") or manifest.get("manifest_drive_error"),
         }
+
+    def _reset_reference_prices_for_cycle(self, minute: pd.Timestamp) -> None:
+        """Keep the chained reference map scoped to one trading session."""
+        if self._reference_price_date != minute.date():
+            self._previous_predicted_close.clear()
+            self._reference_price_date = minute.date()
+        self._restore_previous_predicted_close(minute)
+
+    def _restore_previous_predicted_close(self, minute: pd.Timestamp) -> None:
+        """Seed missing references from the latest stored prediction today.
+
+        The in-memory map survives across cycles in a long-running worker. This
+        restores it after a process restart by reading the newest local
+        prediction files older than the current slot. Values already in memory
+        are newer and are never overwritten.
+        """
+        day_dir = self.root / f"{minute:%Y}" / f"{minute:%m}" / f"{minute:%d}"
+        if not day_dir.is_dir():
+            return
+        current_name = f"predictions_{minute:%Y%m%d_%H%M}.parquet"
+        earlier = sorted(
+            (
+                path for path in day_dir.glob("predictions_*.parquet")
+                if path.name < current_name
+            ),
+            reverse=True,
+        )
+        for path in earlier[:3]:
+            try:
+                frame = pd.read_parquet(path)
+            except Exception:
+                continue
+            for symbol, close in _prediction_close_by_symbol(frame).items():
+                self._previous_predicted_close.setdefault(symbol, close)
 
     def run_for_capture(
         self,
@@ -2664,6 +2761,10 @@ class AllNSEMinutePredictor:
                 excluded_symbol_count=len(non_selected_symbols),
                 excluded_symbol_samples=non_selected_symbols[:20],
             )
+        # Restore the previous predicted close before choosing inference rows:
+        # per-symbol actuals may be missing, and those slots must still chain
+        # their calculation to the last predicted value for the session.
+        self._reset_reference_prices_for_cycle(minute)
         snapshot_rows = quote_frame.to_dict(orient="records")
         snapshot_symbols = sorted({
             str(row.get("symbol") or "").strip().upper()
@@ -2680,7 +2781,14 @@ class AllNSEMinutePredictor:
         expected_universe_count = len(selected_roster)
         missing_quotes = max(0, expected_universe_count - len(quote_by_symbol))
 
-        if not quote_by_symbol:
+        # A snapshot whose quotes are all missing or invalid is still usable for
+        # chained forecasts when earlier slots produced predicted closes. Only
+        # stop when there is neither a usable actual nor a prior prediction.
+        chained_reference_candidates = {
+            symbol for symbol in self._previous_predicted_close
+            if symbol in self._history
+        }
+        if not quote_by_symbol and not chained_reference_candidates:
             quote_validation_errors = _snapshot_quote_error_counts(snapshot_rows, minute)
             quote_diagnostics = _snapshot_quote_diagnostics(snapshot_rows, minute)
             with self._lock:
@@ -2749,7 +2857,7 @@ class AllNSEMinutePredictor:
                 )
         failed_refresh_symbols = set(history_refresh.get("failed_symbols") or [])
         with self._lock:
-            symbols = sorted(quote_by_symbol)
+            quote_symbols = sorted(quote_by_symbol)
             history_ready = self._seed_ready
             history_seed_complete = self._seed_complete
             seed_status = self._seed_status
@@ -2758,6 +2866,14 @@ class AllNSEMinutePredictor:
             seed_deferred_batches = self._seed_deferred_batches
             seed_universe_source = self._seed_universe_source
             histories = {symbol: frame.copy() for symbol, frame in self._history.items()}
+            # A symbol whose current quote is missing or invalid still gets a
+            # fresh forecast when an earlier slot produced a predicted close.
+            # That previous predicted value becomes this slot's reference base.
+            fallback_symbols = sorted(
+                symbol for symbol in self._previous_predicted_close
+                if symbol in histories
+            )
+            symbols = sorted(set(quote_symbols) | set(fallback_symbols))
             market_history = self._market_history.copy()
         market_history_before_minute = self._fresh_market_history_before(
             market_history,
@@ -2806,6 +2922,7 @@ class AllNSEMinutePredictor:
 
         for symbol in symbols:
             quote = quote_by_symbol.get(symbol)
+            previous_predicted_close = self._previous_predicted_close.get(symbol)
             hist = histories.get(symbol, pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"]))
             hist = hist.copy()
             # Point-in-time safety: the actual quote and derived volume delta may
@@ -2845,7 +2962,9 @@ class AllNSEMinutePredictor:
                 quote_info["error"] = model_error
                 model_failures += 1
                 current_rows.append(quote_info)
-            elif _price_row is not None:
+            elif _price_row is not None or previous_predicted_close is not None:
+                # Without its own actual quote the slot is still inferred; the
+                # last predicted close becomes the reference base below.
                 try:
                     decision_ts = None
                     if (
@@ -2969,6 +3088,10 @@ class AllNSEMinutePredictor:
 
                 for idx, symbol, probability, raw_probability, predicted_return, inference_error in inference_results:
                     row = record_by_symbol[symbol]
+                    # Look up this symbol's own chained base. The outer loop
+                    # variable is no longer in scope here (this loop runs after
+                    # all symbols have been queued).
+                    chained_reference_price = self._previous_predicted_close.get(symbol)
                     if inference_error:
                         row.update({
                             "prediction_status": "MODEL_INFERENCE_ERROR",
@@ -3090,16 +3213,27 @@ class AllNSEMinutePredictor:
                     row["expected_return_session_close_raw"] = expected_return
                     row["signal_raw"] = raw_signal
                     actual_price = _safe_float(row.get("actual_market_value"))
-                    # Chained reference: use this cycle's actual price if it has
-                    # arrived; otherwise fall back to the previous cycle's
-                    # predicted close so the forecast is always based on the
-                    # most recent known price rather than repeating a stale one.
-                    reference_price = actual_price if actual_price is not None else self._previous_predicted_close.get(symbol)
+                    # Use this cycle's own actual price when it arrived. When
+                    # the actual is missing, the last predicted session-close
+                    # value is the base for this slot's calculation.
+                    reference_price = (
+                        actual_price
+                        if actual_price is not None else chained_reference_price
+                    )
+                    reference_price_source = (
+                        "ACTUAL_MARKET_VALUE"
+                        if actual_price is not None
+                        else "PREVIOUS_PREDICTED_CLOSE"
+                        if reference_price is not None else None
+                    )
                     predicted_price = (
                         reference_price * (1.0 + expected_return)
                         if reference_price is not None and expected_return is not None
                         and np.isfinite(expected_return) else None
                     )
+                    row["reference_price"] = reference_price
+                    row["reference_price_source"] = reference_price_source
+                    row["predicted_price_session_close"] = predicted_price
                     overlay = self._apply_calibration_overlay({
                         "horizon_min": CALIBRATION_HORIZON_MINUTES,
                         "prediction_horizon": HORIZON_NAME,
@@ -3139,15 +3273,27 @@ class AllNSEMinutePredictor:
                                 else "MEDIUM" if abs(calibrated_probability - 0.5) >= 0.12
                                 else "LOW"
                             )
+                    # Persist the calibrated target when the overlay changed
+                    # the expected return; otherwise keep the raw target.
+                    effective_predicted_price = predicted_price
+                    if row.get("calibration_applied"):
+                        calibrated_price = _safe_float(overlay.get("predicted_price_calibrated"))
+                        if calibrated_price is None:
+                            calibrated_return = _safe_float(
+                                row.get("expected_return_session_close")
+                            )
+                            if reference_price is not None and calibrated_return is not None:
+                                calibrated_price = reference_price * (1.0 + calibrated_return)
+                        if calibrated_price is not None:
+                            effective_predicted_price = calibrated_price
+                    row["predicted_price_session_close"] = effective_predicted_price
                     if readiness < MIN_SIGNAL_READINESS:
                         data_limited_count += 1
                     prediction_count += 1
                     # Remember this cycle's predicted close so the next slot can
                     # use it as reference when its own actual hasn't arrived yet.
-                    if predicted_price is not None:
-                        self._previous_predicted_close[symbol] = predicted_price
-                    elif actual_price is not None:
-                        self._previous_predicted_close[symbol] = actual_price
+                    if effective_predicted_price is not None:
+                        self._previous_predicted_close[symbol] = effective_predicted_price
             except Exception as exc:
                 model_failures += len(feature_rows)
                 for row in current_rows:
@@ -3168,9 +3314,9 @@ class AllNSEMinutePredictor:
                 if item["day_volume"] is not None:
                     self._last_day_volume[symbol] = (item["date"], float(item["day_volume"]))
 
-        # Persist only symbols with a valid current quote from this stored slot.
-        # Missing/invalid symbols remain represented in the source snapshot and
-        # manifest counts, but do not receive fabricated prediction rows.
+        # Persist every inferred symbol: valid-quote rows and chained rows that
+        # reused the last predicted close because the current actual was
+        # missing. No actual quote is fabricated for the latter.
         current_rows_by_symbol = {str(row["symbol"]): row for row in current_rows}
         records = [
             current_rows_by_symbol[symbol]
@@ -3219,11 +3365,13 @@ class AllNSEMinutePredictor:
             "started_at_utc": datetime.now(timezone.utc).isoformat(),
             "expected_symbol_count": expected_universe_count,
             "snapshot_symbol_count": len(snapshot_symbols),
-            "eligible_symbol_count": len(symbols),
+            "eligible_symbol_count": len(quote_symbols),
             "skipped_missing_quote_count": missing_quotes,
             "skipped_missing_quote_symbols": skipped_quote_symbols[:100],
+            "chained_reference_symbol_count": len(fallback_symbols),
+            "chained_reference_policy": "PREVIOUS_PREDICTED_CLOSE_WHEN_CURRENT_QUOTE_MISSING",
             "row_count": len(records),
-            "actual_quote_count": len(symbols),
+            "actual_quote_count": len(quote_symbols),
             "missing_quote_count": missing_quotes,
             "prediction_count": prediction_count,
             "prediction_coverage_pct": round(100 * prediction_coverage, 3),
@@ -3281,7 +3429,9 @@ class AllNSEMinutePredictor:
             "quote_snapshot_capture_status": capture_status,
             "quote_snapshot_persisted": snapshot_persisted,
             "capture_eligibility_policy": "PER_SYMBOL_STORED_QUOTE",
-            "prediction_eligibility_policy": "VALID_QUOTE_IN_SAME_STORED_FIVE_MINUTE_SLOT",
+            "prediction_eligibility_policy": (
+                "VALID_QUOTE_OR_PREVIOUS_PREDICTED_CLOSE_REFERENCE"
+            ),
             "quote_snapshot_expected_symbol_count": int(capture_manifest.get("expected_symbol_count") or 0),
             "quote_snapshot_schema_validated": True,
             "quote_snapshot_read_error": read_error,
@@ -3311,7 +3461,8 @@ class AllNSEMinutePredictor:
         self._log(
             "all_nse_minute_prediction_actual_capture",
             cycle_minute_ist=minute.isoformat(),
-            expected_symbol_count=len(symbols),
+            inference_symbol_count=len(symbols),
+            chained_reference_symbol_count=len(fallback_symbols),
             prediction_count=prediction_count,
             missing_quote_count=missing_quotes,
             data_limited_count=data_limited_count,
@@ -3333,7 +3484,8 @@ class AllNSEMinutePredictor:
             **persisted,
             "cycle_minute_ist": minute.isoformat(),
             "expected_symbol_count": expected_universe_count,
-            "eligible_symbol_count": len(symbols),
+            "eligible_symbol_count": len(quote_symbols),
+            "chained_reference_symbol_count": len(fallback_symbols),
             "prediction_count": prediction_count,
             "missing_quote_count": missing_quotes,
             "data_limited_count": data_limited_count,

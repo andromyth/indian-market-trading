@@ -131,6 +131,46 @@ def test_slot_table_carries_the_latest_forecast_with_an_explicit_label():
     assert table.loc[0, "Actual (₹)"] == "₹308.80"
 
 
+def test_slot_table_uses_chained_previous_predicted_close_as_base():
+    table = build_slot_table_rows([
+        {
+            "slot_label": "13:10 IST",
+            "horizon_minutes": 140,
+            "prediction": {
+                "prediction_status": "PREDICTED",
+                "signal": "BUY",
+                "probability_up": 0.63,
+                "expected_return": 0.012,
+                "actual_market_value": None,
+                "reference_price": 102.50,
+                "reference_price_source": "PREVIOUS_PREDICTED_CLOSE",
+                "predicted_price": 103.73,
+            },
+        },
+        {
+            "slot_label": "13:15 IST",
+            "horizon_minutes": 135,
+            "prediction": {
+                "prediction_status": "PREDICTED",
+                "signal": "BUY",
+                "probability_up": 0.64,
+                "expected_return": 0.01,
+                "actual_market_value": None,
+                "reference_price": 103.73,
+                "reference_price_source": "PREVIOUS_PREDICTED_CLOSE",
+            },
+        },
+    ])
+
+    # The chained row uses the previous predicted close, not a made-up actual.
+    assert table.loc[0, "Target close"] == "₹103.73"
+    assert table.loc[0, "Status"] == "PREDICTED · CHAINED"
+    assert table.loc[0, "Actual (₹)"] == "—"
+    # Without a persisted target, the table reconstructs it from the base.
+    assert table.loc[1, "Target close"] == "₹104.77"
+    assert table.loc[1, "Status"] == "PREDICTED · CHAINED"
+
+
 def test_slot_table_uses_slot_horizon_when_prediction_lacks_one():
     table = build_slot_table_rows(
         [{"slot_label": "11:20 IST", "horizon_minutes": 250, "prediction": {"signal": "HOLD"}}]

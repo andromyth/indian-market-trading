@@ -13,15 +13,32 @@ import numpy as np
 import pandas as pd
 
 MATCHED_LINK_STATUS = "MATCHED_TO_SNAPSHOT_QUOTE"
+CHAINED_REFERENCE_LINK_STATUS = "CHAINED_REFERENCE_NO_CURRENT_QUOTE"
+CHAINED_REFERENCE_SOURCE = "PREVIOUS_PREDICTED_CLOSE"
+
+
+def _finite_positive(value: Any) -> bool:
+    number = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
+    return bool(pd.notna(number) and np.isfinite(float(number)) and float(number) > 0)
 
 
 def stored_prediction_is_ready(row: Any) -> bool:
-    """True only for a persisted, snapshot-linked, successfully predicted row.
+    """True for a persisted, usable, successfully predicted row.
 
     Accepts any mapping-like object (``dict`` or a pandas ``Series``) so the
     Live desk and Paper Trading share one readiness contract. A row is ready
-    only when it is stored, linked to the stored snapshot quote, marked
+    only when it is stored, linked to a valid reference basis, marked
     ``PREDICTED*``, and carries a finite session-close probability.
+
+    Two reference bases are valid:
+
+    ``MATCHED_TO_SNAPSHOT_QUOTE``
+        The slot's own actual quote was present and matched the prediction row.
+    ``CHAINED_REFERENCE_NO_CURRENT_QUOTE``
+        The slot's actual quote was missing, so the calculation used the last
+        predicted session-close value. The row must explicitly declare that
+        source and carry a finite positive reference price; a chained row with
+        no base is never treated as ready.
     """
     if row is None or not hasattr(row, "get"):
         return False
@@ -32,7 +49,13 @@ def stored_prediction_is_ready(row: Any) -> bool:
         return False
     if not bool(row.get("_prediction_row_stored")):
         return False
-    if str(row.get("prediction_snapshot_link_status") or "") != MATCHED_LINK_STATUS:
+    link_status = str(row.get("prediction_snapshot_link_status") or "")
+    if link_status == CHAINED_REFERENCE_LINK_STATUS:
+        if str(row.get("reference_price_source") or "").upper() != CHAINED_REFERENCE_SOURCE:
+            return False
+        if not _finite_positive(row.get("reference_price")):
+            return False
+    elif link_status != MATCHED_LINK_STATUS:
         return False
     if not str(row.get("prediction_status") or "").upper().startswith("PREDICTED"):
         return False

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
 from drive_all_nse_prediction_compiler import _read_history
 from zoneinfo import ZoneInfo
@@ -61,6 +62,47 @@ def test_read_history_filters_to_requested_symbol(tmp_path):
     assert len(result) == 1
     assert result.iloc[0]["Close"] == 200.5
 
+
+
+def test_restore_previous_predicted_close_seeds_a_stateless_compiler(monkeypatch, tmp_path):
+    import drive_all_nse_prediction_compiler as compiler
+    from all_nse_minute_prediction_capture import AllNSEMinutePredictor
+
+    minute = pd.Timestamp("2026-11-09 10:10:00", tz=IST)
+    items = [
+        {"id": "new", "name": "predictions_20261109_1005.parquet"},
+        {"id": "old", "name": "predictions_20261109_1000.parquet"},
+        {"id": "current", "name": "predictions_20261109_1010.parquet"},
+    ]
+    monkeypatch.setattr(compiler, "_find_remote", lambda store, remote: {"id": "day"})
+    monkeypatch.setattr(compiler, "_list_children", lambda store, parent_id: items)
+
+    def download(store, file_id, destination):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if file_id == "new":
+            pd.DataFrame([{
+                "symbol": "AAA",
+                "reference_price": 100.0,
+                "expected_return_session_close": 0.01,
+            }]).to_parquet(destination, index=False)
+        elif file_id == "old":
+            pd.DataFrame([{
+                "symbol": "BBB",
+                "predicted_price_session_close": 205.0,
+            }]).to_parquet(destination, index=False)
+        else:
+            raise AssertionError("the current slot's own prediction must not be used")
+
+    monkeypatch.setattr(compiler, "_download", download)
+
+    predictor = AllNSEMinutePredictor(tmp_path)
+    restored = compiler._restore_previous_predicted_close(None, predictor, minute)
+
+    assert restored == 2
+    assert predictor._previous_predicted_close == pytest.approx({
+        "AAA": 101.0,
+        "BBB": 205.0,
+    })
 
 
 def test_latest_capture_skips_blocked_pointer_and_uses_fresh_stored_minute_manifest(monkeypatch, tmp_path):

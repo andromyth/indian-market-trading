@@ -304,6 +304,168 @@ def test_run_for_capture_predicts_only_stock_with_stored_quote_without_universe_
     assert "quality_gate_pass" not in saved_manifest
 
 
+def test_missing_actual_uses_previous_predicted_close_as_reference(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from all_nse_minute_prediction_capture import AllNSEMinutePredictor
+
+    monkeypatch.setattr(
+        "prediction_universe.authoritative_roster",
+        lambda: ["AAA", "BBB"] + [f"EXTRA{i:03d}" for i in range(498)],
+    )
+
+    minute = pd.Timestamp("2026-10-28 11:30:00", tz=IST)
+    predictor = AllNSEMinutePredictor(tmp_path)
+    predictor.start = lambda: pytest.fail("Drive-only inference must not start the history seed")
+    predictor._seed_ready = True
+    predictor._seed_complete = True
+    predictor._seed_status = "READY"
+    predictor._symbols = ["AAA", "BBB"]
+    predictor._trained_symbols = {"AAA", "BBB"}
+    predictor._model_status = {
+        "training_symbol_count": 2,
+        "trained_until": "2026-10-27T09:15:00+00:00",
+        "manifest_sha256_match": True,
+    }
+    predictor._schedule_current_session_history_refresh = lambda _minute: pytest.fail(
+        "Drive-only inference must not call INDstocks history endpoints"
+    )
+    predictor._load_completed_fno_context = lambda _minute: ({}, "UNAVAILABLE", None)
+    predictor._history = {
+        symbol: pd.DataFrame(
+            {
+                "Open": [price - 1.0],
+                "High": [price + 1.0],
+                "Low": [price - 2.0],
+                "Close": [price],
+                "Volume": [1000.0],
+            },
+            index=pd.DatetimeIndex([minute], tz=IST, name="Datetime"),
+        )
+        for symbol, price in (("AAA", 109.0), ("BBB", 202.25))
+    }
+    predictor._market_history = pd.DataFrame(
+        columns=["Open", "High", "Low", "Close", "Volume"],
+        index=pd.DatetimeIndex([], tz=IST, name="Datetime"),
+    )
+    predictor._model_api = SimpleNamespace(
+        FEATURES=["f1", "f2"],
+        _latest_features=lambda price_df, market_df=None, fno=None, decision_timestamp=None: {
+            "f1": float(price_df["Close"].iloc[-1]),
+            "f2": 0.5,
+        },
+    )
+    predictor._classifier = SimpleNamespace(
+        predict_proba=lambda frame: np.array([[0.2, 0.8]])
+    )
+    predictor._regressor = SimpleNamespace(predict=lambda frame: np.array([0.01]))
+    predictor._fetch_current_nifty_quote = lambda: pytest.fail(
+        "Drive-only inference must not call a live broker quote endpoint"
+    )
+    # AAA already has a predicted close from an earlier slot; its current
+    # quote below is invalid, so this slot must chain to that value.
+    predictor._previous_predicted_close = {"AAA": 110.0}
+    predictor._reference_price_date = minute.date()
+
+    snapshot_dir = tmp_path / "all_universe_minute_snapshots"
+    snapshot_dir.mkdir(parents=True)
+    pd.DataFrame([
+        {
+            "symbol": "AAA",
+            "instrument_code": "NSE_1",
+            "cycle_minute_ist": minute.isoformat(),
+            "quote_status": "FAIL",
+            "actual_observed_price": 111.5,
+            "quote_observed_at_ist": (minute + pd.Timedelta(seconds=2)).isoformat(),
+            "day_volume": 10000,
+        },
+        {
+            "symbol": "BBB",
+            "instrument_code": "NSE_2",
+            "cycle_minute_ist": minute.isoformat(),
+            "quote_status": "PASS",
+            "actual_observed_price": 202.25,
+            "quote_observed_at_ist": (minute + pd.Timedelta(seconds=3)).isoformat(),
+            "day_volume": 20000,
+        },
+    ]).to_parquet(snapshot_dir / f"snapshot_{minute:%Y%m%d_%H%M}.parquet", index=False)
+
+    class FakeDriveStore:
+        def upload_or_update(self, local_path, remote_relative_path, mime_type="application/octet-stream"):
+            return {
+                "status": "OK",
+                "action": "created",
+                "remote_path": remote_relative_path,
+                "file_id": "fake-drive-id",
+            }
+
+    monkeypatch.setattr("persistent_store.GoogleDriveStore", FakeDriveStore)
+
+    result = predictor.run_for_capture(
+        {
+            "cycle_minute_ist": minute.isoformat(),
+            "status": "STORED",
+            "snapshot_persisted": True,
+            "expected_symbol_count": 500,
+            "row_count": 2,
+            "snapshot_drive_path": (
+                "production_data/all_universe_minute_snapshots/"
+                f"{minute:%Y/%m/%d}/snapshot_{minute:%Y%m%d_%H%M}.parquet"
+            ),
+        },
+        worker_root=tmp_path,
+        drive_only=True,
+    )
+
+    assert result["status"] == "STORED"
+    assert result["prediction_count"] == 2
+    assert result["chained_reference_symbol_count"] == 1
+    stored = pd.read_parquet(
+        tmp_path / "all_nse_minute_predictions" / f"{minute:%Y}" / f"{minute:%m}" /
+        f"{minute:%d}" / f"predictions_{minute:%Y%m%d_%H%M}.parquet"
+    ).set_index("symbol")
+    assert set(stored.index) == {"AAA", "BBB"}
+    aaa = stored.loc["AAA"]
+    assert aaa["prediction_status"] == "PREDICTED"
+    assert pd.isna(aaa["actual_market_value"])
+    assert aaa["reference_price"] == pytest.approx(110.0)
+    assert aaa["reference_price_source"] == "PREVIOUS_PREDICTED_CLOSE"
+    assert aaa["predicted_price_session_close"] == pytest.approx(111.1)
+    bbb = stored.loc["BBB"]
+    assert bbb["reference_price"] == pytest.approx(202.25)
+    assert bbb["reference_price_source"] == "ACTUAL_MARKET_VALUE"
+    assert bbb["predicted_price_session_close"] == pytest.approx(204.2725)
+    # The next slot chains from this slot's predicted close.
+    assert predictor._previous_predicted_close["AAA"] == pytest.approx(111.1)
+
+
+def test_prediction_close_helper_restores_the_last_predicted_value():
+    frame = pd.DataFrame([
+        {
+            "symbol": "AAA",
+            "actual_market_value": 100.0,
+            "expected_return_session_close": 0.01,
+        },
+        {
+            "symbol": "BBB",
+            "reference_price": 200.0,
+            "expected_return_session_close": 0.02,
+        },
+        {
+            "symbol": "CCC",
+            "predicted_price_session_close": 305.0,
+            "actual_market_value": 300.0,
+            "expected_return_session_close": 0.01,
+        },
+    ])
+
+    assert capture._prediction_close_by_symbol(frame) == pytest.approx({
+        "AAA": 101.0,
+        "BBB": 204.0,
+        "CCC": 305.0,
+    })
+
+
 def test_prediction_capture_blocks_when_snapshot_was_not_persisted(tmp_path):
     from all_nse_minute_prediction_capture import AllNSEMinutePredictor
 

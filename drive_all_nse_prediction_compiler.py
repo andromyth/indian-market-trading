@@ -110,6 +110,47 @@ def _download(store, file_id: str, destination: Path) -> None:
     )
 
 
+def _restore_previous_predicted_close(store, predictor, minute: pd.Timestamp) -> int:
+    """Seed the chained reference from the latest stored prediction earlier today.
+
+    Each GitHub compiler run is a fresh process, so the in-memory chain starts
+    empty. Reading the newest earlier prediction file keeps a missing actual
+    quote chained to the last predicted close instead of dropping the slot.
+    Returns the number of symbols restored.
+    """
+    from all_nse_minute_prediction_capture import _prediction_close_by_symbol
+
+    folder = _find_remote(
+        store, f"production_data/all_nse_minute_predictions/{minute:%Y/%m/%d}"
+    )
+    if not folder:
+        return 0
+    current_name = f"predictions_{minute:%Y%m%d_%H%M}.parquet"
+    earlier = sorted(
+        (
+            item for item in _list_children(store, folder["id"])
+            if re.fullmatch(
+                r"predictions_\d{8}_\d{4}\.parquet", str(item.get("name") or "")
+            ) and str(item.get("name") or "") < current_name
+        ),
+        key=lambda item: str(item.get("name")),
+        reverse=True,
+    )
+    restored: set[str] = set()
+    for item in earlier[:3]:
+        local = Path("/tmp/drive_all_nse") / f"previous_{item['name']}"
+        try:
+            _download(store, item["id"], local)
+            frame = pd.read_parquet(local)
+        except Exception:
+            continue
+        for symbol, close in _prediction_close_by_symbol(frame).items():
+            if symbol not in predictor._previous_predicted_close:
+                restored.add(symbol)
+            predictor._previous_predicted_close.setdefault(symbol, close)
+    return len(restored)
+
+
 def _manifest_has_predictions(manifest: dict[str, Any]) -> bool:
     """A STORED slot with zero forecasts is a failed compile, not a completed slot."""
     if str(manifest.get("status") or "").upper() != "STORED":
@@ -929,6 +970,10 @@ def main() -> int:
     predictor._seed_status = "READY" if len(history) == len(symbols) else "READY_PARTIAL"
     predictor._seed_coverage = len(history)
     predictor._seed_universe_source = "GOOGLE_DRIVE_ARCHIVE"
+    # A missing actual quote must still chain to the last predicted value.
+    # This process is stateless, so restore the chain from Drive first.
+    predictor._reference_price_date = minute.date()
+    restored_reference_symbols = _restore_previous_predicted_close(store, predictor, minute)
     result = predictor.run_for_capture(manifest, worker_root=work, drive_only=True)
     print(json.dumps({
         "mode": mode,
@@ -939,6 +984,7 @@ def main() -> int:
         "history_symbols": len(history),
         "history_missing_symbols": len(symbols) - len(history),
         "prediction_count": result.get("prediction_count"),
+        "chained_reference_symbols": restored_reference_symbols,
         "data_limited_count": result.get("data_limited_count"),
         "prediction_drive_path": result.get("remote_path"),
         "manifest_drive_path": result.get("manifest_drive_path"),

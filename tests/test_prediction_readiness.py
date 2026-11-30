@@ -49,6 +49,31 @@ def test_non_predicted_status_is_not_ready():
     assert stored_prediction_is_ready(_ready_row(prediction_status="WARMING")) is False
 
 
+def test_chained_row_with_previous_predicted_close_is_ready():
+    assert stored_prediction_is_ready(
+        _ready_row(
+            prediction_snapshot_link_status="CHAINED_REFERENCE_NO_CURRENT_QUOTE",
+            reference_price_source="PREVIOUS_PREDICTED_CLOSE",
+            reference_price=101.75,
+        )
+    ) is True
+
+
+def test_chained_row_without_a_valid_reference_base_is_not_ready():
+    for overrides in (
+        {"reference_price_source": None},
+        {"reference_price_source": "PREVIOUS_PREDICTED_CLOSE", "reference_price": None},
+        {"reference_price_source": "PREVIOUS_PREDICTED_CLOSE", "reference_price": 0.0},
+        {"reference_price_source": "ACTUAL_MARKET_VALUE", "reference_price": 100.0},
+    ):
+        assert stored_prediction_is_ready(
+            _ready_row(
+                prediction_snapshot_link_status="CHAINED_REFERENCE_NO_CURRENT_QUOTE",
+                **overrides,
+            )
+        ) is False
+
+
 def test_missing_or_non_finite_probability_is_not_ready():
     assert stored_prediction_is_ready(_ready_row(probability_up_session_close=None)) is False
     assert stored_prediction_is_ready(

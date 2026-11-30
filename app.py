@@ -368,6 +368,9 @@ def _cached_latest_all_nse_5m_snapshot(
                         "forecast_target_timestamp_utc",
                         "actual_market_value", "actual_observed_at_utc",
                         "actual_quote_status", "actual_quote_age_seconds",
+                        "reference_price", "reference_price_source",
+                        "predicted_price_session_close",
+                        "predicted_price_session_close_calibrated",
                         "source_snapshot_drive_path", "error",
                     ]
                     prediction_frame = prediction_frame[
@@ -436,6 +439,15 @@ def _cached_latest_all_nse_5m_snapshot(
                     linked = view["_prediction_row_stored"] & price_match & time_match
                     view.loc[view["_prediction_row_stored"], "prediction_snapshot_link_status"] = "MISMATCH_OR_UNVERIFIED"
                     view.loc[linked, "prediction_snapshot_link_status"] = "MATCHED_TO_SNAPSHOT_QUOTE"
+                    if "reference_price_source" in view.columns:
+                        chained = (
+                            view["reference_price_source"].astype(str).str.upper()
+                            .eq("PREVIOUS_PREDICTED_CLOSE")
+                        )
+                        view.loc[
+                            chained & view["_prediction_row_stored"],
+                            "prediction_snapshot_link_status",
+                        ] = "CHAINED_REFERENCE_NO_CURRENT_QUOTE"
                 if "quote_observed_at_ist" not in view:
                     view["quote_observed_at_ist"] = view.get("quote_observed_at_utc")
                 view = view.sort_values(
@@ -669,6 +681,16 @@ def _cached_all_nse_session_close_predictions(
                             "data_readiness_score": r.get("data_readiness_score"),
                             "actual_market_value": pd.to_numeric(
                                 r.get("actual_market_value"), errors="coerce"
+                            ),
+                            "reference_price": pd.to_numeric(
+                                r.get("reference_price"), errors="coerce"
+                            ),
+                            "reference_price_source": str(
+                                r.get("reference_price_source") or ""
+                            ),
+                            "predicted_price": pd.to_numeric(
+                                r.get("predicted_price_session_close"),
+                                errors="coerce",
                             ),
                         }
             except Exception:
@@ -2002,10 +2024,18 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
 
     stored_slots = [slot for slot in slots if slot.get("prediction")]
     carried_count = sum(1 for slot in slots if slot.get("carried_prediction"))
+    chained_count = sum(
+        1 for slot in stored_slots
+        if str(
+            (slot.get("prediction") or {}).get("reference_price_source") or ""
+        ).upper() == "PREVIOUS_PREDICTED_CLOSE"
+    )
     if stored_slots:
         latest_label = stored_slots[-1].get("slot_label", "—")
         st.caption(
             f"{len(stored_slots)} stored cycle(s) · latest {latest_label} · "
+            f"{chained_count} slot(s) chained to the previous predicted close "
+            "because their own actual quote was missing · "
             f"{carried_count} later slot(s) show that live forecast "
             f"(status LATEST · {latest_label}) until their own 5-minute "
             "capture is persisted."
@@ -2634,10 +2664,24 @@ if interface_mode == "Live Test":
                 row.get("expected_return_session_close") if row.get("expected_return_session_close") is not None else row.get("expected_return_30m"),
                 errors="coerce",
             )
-            reference_price = pd.to_numeric(row.get("actual_market_value"), errors="coerce")
-            predicted_price = (
-                float(reference_price) * (1.0 + float(expected_return))
-                if pd.notna(reference_price) and pd.notna(expected_return) else np.nan
+            reference_price = pd.to_numeric(row.get("reference_price"), errors="coerce")
+            if pd.isna(reference_price):
+                reference_price = pd.to_numeric(
+                    row.get("actual_market_value"), errors="coerce"
+                )
+            predicted_price = pd.to_numeric(
+                row.get("predicted_price_session_close"), errors="coerce"
+            )
+            if pd.isna(predicted_price):
+                predicted_price = (
+                    float(reference_price) * (1.0 + float(expected_return))
+                    if pd.notna(reference_price) and pd.notna(expected_return) else np.nan
+                )
+            reference_source = str(row.get("reference_price_source") or "").upper()
+            reference_label = (
+                "Chained close"
+                if reference_source == "PREVIOUS_PREDICTED_CLOSE"
+                else "Snapshot LTP"
             )
             freshness_badge_cls = "pill-live" if market_open and not freshness.is_final else "pill-closed"
             freshness_badge_text = "FINAL CYCLE" if freshness.is_final else str(freshness.status).replace("_", " ")
@@ -2668,7 +2712,7 @@ if interface_mode == "Live Test":
             )
 
             p1, p2, p3, p4 = st.columns(4)
-            p1.metric("Snapshot LTP", f"₹{float(reference_price):,.2f}" if pd.notna(reference_price) else "—")
+            p1.metric(reference_label, f"₹{float(reference_price):,.2f}" if pd.notna(reference_price) else "—")
             p2.metric("Target Close", f"₹{predicted_price:,.2f}" if pd.notna(predicted_price) else "—", delta=exp_ret_str if pd.notna(expected_return) else None)
             p3.metric("P(up) · Close", f"{float(probability):.1%}" if pd.notna(probability) else "—")
             readiness_v = pd.to_numeric(row.get("data_readiness_score"), errors="coerce")
