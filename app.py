@@ -743,11 +743,27 @@ def normalize_symbol(value: str) -> str:
     return f"{s}.NS"
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _pinned_roster_symbols() -> list[str]:
+    """Return the owner-selected 500-symbol roster from backfill_universe.json."""
+    try:
+        from prediction_universe import authoritative_roster
+
+        return authoritative_roster()
+    except Exception:
+        return []
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def _today_stock_watchlist() -> dict:
-    """Cache the internet-sourced, source-attributed daily NSE watchlist for 15 minutes."""
+    """Cache the internet-sourced, source-attributed daily watchlist for the 500 roster."""
     try:
         universe = _searchable_nse_universe()
+        roster_set = set(_pinned_roster_symbols())
+        if roster_set and isinstance(universe, pd.DataFrame) and not universe.empty and "symbol" in universe.columns:
+            universe = universe.loc[
+                universe["symbol"].astype(str).str.strip().str.upper().isin(roster_set)
+            ].copy()
     except Exception:
         universe = pd.DataFrame()
     sources = fetch_watchlist_articles()
@@ -1820,19 +1836,7 @@ def _cached_paper_trading_snapshot(
 if interface_mode == "Paper Trading":
     from paper_trading import render_paper_trading
 
-    paper_symbols: list[str] | None = None
-    try:
-        _paper_universe = _searchable_nse_universe()
-        if isinstance(_paper_universe, pd.DataFrame) and not _paper_universe.empty and "symbol" in _paper_universe.columns:
-            paper_symbols = sorted(
-                {
-                    str(sym).strip().upper()
-                    for sym in _paper_universe["symbol"].dropna().tolist()
-                    if str(sym).strip()
-                }
-            )
-    except Exception:
-        paper_symbols = None
+    paper_symbols: list[str] | None = _pinned_roster_symbols() or None
 
     def _paper_intraday_chart_loader(sym: str, rev: int) -> pd.DataFrame:
         try:
@@ -1944,8 +1948,19 @@ if interface_mode == "Live Test":
     )
 
     refresh_revision = int(st.session_state.get("trading_refresh_revision", 0))
+    pinned_roster = _pinned_roster_symbols()
+    roster_set = set(pinned_roster)
     watch_data = _today_stock_watchlist()
-    stocks = watch_data.get("stocks", []) or []
+    raw_stocks = watch_data.get("stocks", []) or []
+    stocks = (
+        [
+            item
+            for item in raw_stocks
+            if str(item.get("symbol") or "").strip().upper().replace(".NS", "") in roster_set
+        ]
+        if roster_set
+        else raw_stocks
+    )
     sources = watch_data.get("sources", []) or []
 
     try:
@@ -1959,21 +1974,29 @@ if interface_mode == "Live Test":
             str(row.symbol).strip().upper(): str(row.company).strip()
             for row in universe.itertuples(index=False)
             if str(getattr(row, "symbol", "")).strip()
+            and (not roster_set or str(row.symbol).strip().upper() in roster_set)
         }
     watch_symbols: list[str] = []
     for stock in stocks:
         root = str(stock.get("symbol") or "").strip().upper().replace(".NS", "")
-        if root and root not in watch_symbols:
+        if root and (not roster_set or root in roster_set) and root not in watch_symbols:
             watch_symbols.append(root)
-    all_symbols = list(dict.fromkeys(watch_symbols + list(company_by_symbol))) or watch_symbols
+    all_symbols = (
+        list(dict.fromkeys(watch_symbols + pinned_roster))
+        if pinned_roster
+        else (list(dict.fromkeys(watch_symbols + list(company_by_symbol))) or watch_symbols)
+    )
 
     def _stock_label(root: str) -> str:
         company = company_by_symbol.get(root, "")
         return f"{root} — {company}" if company and company.lower() != "nan" else root
 
     labels = [_stock_label(root) for root in all_symbols]
+    stored_root = str(st.session_state.get("trading_selected_root", "")).strip().upper()
+    if stored_root not in all_symbols:
+        stored_root = ""
     default_root = (
-        str(st.session_state.get("trading_selected_root", "")).strip().upper()
+        stored_root
         or (watch_symbols[0] if watch_symbols else (all_symbols[0] if all_symbols else ""))
     )
     default_label = _stock_label(default_root) if default_root in all_symbols else (labels[0] if labels else None)
@@ -2088,6 +2111,15 @@ if interface_mode == "Live Test":
             st.info(stored_view.get("reason") or "No 5-minute persisted records available.")
         else:
             rows_5m = stored_view["rows"].copy()
+            if roster_set and "symbol" in rows_5m.columns:
+                rows_5m = rows_5m.loc[
+                    rows_5m["symbol"]
+                    .astype(str)
+                    .str.strip()
+                    .str.upper()
+                    .str.replace(".NS", "", regex=False)
+                    .isin(roster_set)
+                ].copy()
             capture_manifest = stored_view.get("capture_manifest") or {}
             prediction_manifest = stored_view.get("prediction_manifest") or {}
             cycle_minute = str(stored_view.get("cycle_minute_ist") or "Unknown")
