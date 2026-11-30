@@ -530,7 +530,14 @@ def _latest_capture(store, now: pd.Timestamp | None = None) -> tuple[dict, pd.Da
     )
 
 
-def _recovery_capture(store, target: pd.Timestamp, *, order: str = "oldest"):
+def _recovery_capture(
+    store,
+    target: pd.Timestamp,
+    *,
+    order: str = "oldest",
+    extra_skip_keys: Any = None,
+    max_seconds: float | None = None,
+):
     """Snapshot for ``target`` date whose prediction is not yet STORED.
 
     Live runs compile only the newest fresh slot, so a missed slot is never
@@ -539,6 +546,12 @@ def _recovery_capture(store, target: pd.Timestamp, *, order: str = "oldest"):
     chronologically for the repair lane; ``order="newest"`` surfaces the most
     recent missing slot first for the live worker so the freshest prediction
     becomes visible as soon as possible.
+
+    ``extra_skip_keys`` lets a caller exclude slots that are already being
+    predicted elsewhere (for example an in-flight in-worker thread) so a
+    second, expensive inference is never started for the same slot.
+    ``max_seconds`` bounds the manifest scan so a large day folder cannot
+    overrun the live worker's tick budget.
     """
     day_folder = _find_remote(store, f"{QUOTE_ROOT}/{target:%Y/%m/%d}")
     if not day_folder:
@@ -552,9 +565,15 @@ def _recovery_capture(store, target: pd.Timestamp, *, order: str = "oldest"):
         key=lambda item: str(item.get("name") or ""),
         reverse=str(order).strip().lower() == "newest",
     )
-    skip_keys = _recover_skip_minutes()
+    skip_keys = set(_recover_skip_minutes())
+    if extra_skip_keys:
+        skip_keys |= {str(key) for key in extra_skip_keys}
     skipped: list[str] = []
+    scan_started = time.monotonic()
     for index, item in enumerate(items):
+        if max_seconds is not None and (time.monotonic() - scan_started) >= max_seconds:
+            skipped.append("scan deadline exceeded")
+            break
         local = Path("/tmp/drive_all_nse") / f"recovery_manifest_{index}.json"
         _download(store, item["id"], local)
         try:

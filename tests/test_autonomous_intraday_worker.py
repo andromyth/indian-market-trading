@@ -906,6 +906,153 @@ def test_backlog_drain_is_disabled_by_flag(monkeypatch):
     assert report["attempted"] == 0
 
 
+def _stub_drain_drive(monkeypatch, *, quote_name="manifest_20261126_0920.json"):
+    """Point the drain's cheap missing-slot count at one quote, no prediction."""
+    import drive_all_nse_prediction_compiler as compiler
+    import persistent_store
+
+    monkeypatch.setattr(
+        compiler,
+        "_find_remote",
+        lambda store, path: (
+            {"id": "pred"} if "all_nse_minute_predictions" in path else {"id": "quote"}
+        ),
+    )
+    monkeypatch.setattr(
+        compiler,
+        "_list_children",
+        lambda store, folder_id: (
+            [{"name": quote_name}] if folder_id == "quote" else []
+        ),
+    )
+    monkeypatch.setattr(persistent_store, "GoogleDriveStore", lambda: object())
+
+
+def test_backlog_drain_hard_caps_slow_slot(monkeypatch):
+    import time
+
+    import autonomous_intraday_worker_service as service
+    import drive_all_nse_prediction_compiler as compiler
+
+    minute = pd.Timestamp("2026-11-28T09:20:00", tz=IST)
+    _stub_drain_drive(monkeypatch, quote_name="manifest_20261128_0920.json")
+
+    class SlowPredictor:
+        def run_for_capture(self, *args, **kwargs):
+            time.sleep(1.0)
+            return {"status": "STORED"}
+
+    monkeypatch.setattr(service, "ALL_NSE_MINUTE_PREDICTOR", SlowPredictor())
+    monkeypatch.setattr(service, "ALL_NSE_IN_WORKER_PREDICTION", True)
+    monkeypatch.setattr(service, "ALL_NSE_BACKLOG_DRAIN", True)
+    monkeypatch.setattr(service, "ALL_NSE_BACKLOG_MAX_SLOTS", 5)
+    monkeypatch.setattr(service, "ALL_NSE_BACKLOG_DEADLINE_SECONDS", 0.25)
+    monkeypatch.setattr(service, "ALL_NSE_BACKLOG_MIN_SLOT_SECONDS", 0.05)
+    monkeypatch.setattr(service, "ALL_NSE_IN_WORKER_DEADLINE_SECONDS", 0.25)
+    monkeypatch.setattr(
+        compiler,
+        "_recovery_capture",
+        lambda store, target, **kwargs: (
+            {"cycle_minute_ist": minute.isoformat(), "snapshot_drive_path": "snap"},
+            None,
+            minute,
+        ),
+    )
+
+    report = service._drain_missing_prediction_slots(
+        now=pd.Timestamp("2026-11-28T10:00:00", tz=IST)
+    )
+
+    assert report["drained"] == 0
+    assert report["attempted"] == 1
+    assert report["results"][0]["status"] == "TIMEOUT"
+    # The call is hard-capped; it must not wait for the 1s predictor.
+    assert report["elapsed_seconds"] < 0.9
+    slot_key = service._slot_key(minute)
+    assert slot_key in service._inflight_prediction_keys()
+    service._clear_prediction_inflight(slot_key)
+
+
+def test_backlog_drain_excludes_inflight_slots(monkeypatch):
+    import autonomous_intraday_worker_service as service
+    import drive_all_nse_prediction_compiler as compiler
+
+    minute = pd.Timestamp("2026-11-29T09:20:00", tz=IST)
+    slot_key = service._slot_key(minute)
+    service._mark_prediction_inflight(slot_key)
+    _stub_drain_drive(monkeypatch, quote_name="manifest_20261129_0920.json")
+    seen_skip_keys: list[set[str]] = []
+
+    class NeverCalledPredictor:
+        def run_for_capture(self, *args, **kwargs):
+            raise AssertionError("drain must not predict an in-flight slot")
+
+    def fake_recovery(
+        store, target, *, order="oldest", extra_skip_keys=None, max_seconds=None
+    ):
+        seen_skip_keys.append(set(extra_skip_keys or ()))
+        return None
+
+    monkeypatch.setattr(service, "ALL_NSE_MINUTE_PREDICTOR", NeverCalledPredictor())
+    monkeypatch.setattr(service, "ALL_NSE_IN_WORKER_PREDICTION", True)
+    monkeypatch.setattr(service, "ALL_NSE_BACKLOG_DRAIN", True)
+    monkeypatch.setattr(service, "ALL_NSE_BACKLOG_DEADLINE_SECONDS", 30.0)
+    monkeypatch.setattr(compiler, "_recovery_capture", fake_recovery)
+
+    try:
+        report = service._drain_missing_prediction_slots(
+            now=pd.Timestamp("2026-11-29T10:00:00", tz=IST)
+        )
+    finally:
+        service._clear_prediction_inflight(slot_key)
+
+    assert report["status"] == "NO_BACKLOG"
+    assert report["attempted"] == 0
+    assert len(seen_skip_keys) == 1
+    assert slot_key in seen_skip_keys[0]
+
+
+def test_in_worker_prediction_skips_duplicate_inflight_slot(monkeypatch):
+    import autonomous_intraday_worker_service as service
+
+    capture = {"status": "STORED", "cycle_minute_ist": "2026-11-30T09:20:00+05:30"}
+    slot_key = service._slot_key(capture["cycle_minute_ist"])
+    service._mark_prediction_inflight(slot_key)
+
+    class NeverCalledPredictor:
+        def run_for_capture(self, *args, **kwargs):
+            raise AssertionError("must not start a duplicate inference")
+
+    monkeypatch.setattr(service, "ALL_NSE_MINUTE_PREDICTOR", NeverCalledPredictor())
+    monkeypatch.setattr(service, "ALL_NSE_IN_WORKER_PREDICTION", True)
+    try:
+        result = service._run_all_nse_prediction_in_worker(capture)
+    finally:
+        service._clear_prediction_inflight(slot_key)
+
+    assert result["status"] == "PREDICTION_PENDING"
+    assert "already running" in result["reason"]
+
+
+def test_in_worker_prediction_clears_inflight_marker(monkeypatch):
+    import autonomous_intraday_worker_service as service
+
+    capture = {"status": "STORED", "cycle_minute_ist": "2026-11-30T09:25:00+05:30"}
+    slot_key = service._slot_key(capture["cycle_minute_ist"])
+
+    class FastPredictor:
+        def run_for_capture(self, *args, **kwargs):
+            return {"status": "STORED", "prediction_count": 3}
+
+    monkeypatch.setattr(service, "ALL_NSE_MINUTE_PREDICTOR", FastPredictor())
+    monkeypatch.setattr(service, "ALL_NSE_IN_WORKER_PREDICTION", True)
+
+    result = service._run_all_nse_prediction_in_worker(capture)
+
+    assert result["status"] == "STORED"
+    assert slot_key not in service._inflight_prediction_keys()
+
+
 def test_resource_usage_reports_peak_rss_and_cpu():
     import autonomous_intraday_worker_service as service
 

@@ -1037,3 +1037,101 @@ def test_recovery_capture_order_controls_which_manifest_is_scanned_first(monkeyp
     downloaded.clear()
     assert compiler._recovery_capture(SimpleNamespace(), target, order="oldest") is None
     assert downloaded[0] == "manifest_20261123_1210.json"
+
+
+def test_recovery_capture_honors_extra_skip_keys(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import drive_all_nse_prediction_compiler as compiler
+
+    target = pd.Timestamp("2026-11-23 12:00:00", tz=IST)
+    day_path = "production_data/all_universe_minute_snapshots/2026/11/23"
+    manifest = {
+        "cycle_minute_ist": "2026-11-23T12:10:00+05:30",
+        "status": "STORED",
+        "snapshot_persisted": True,
+        "worker_count": 1,
+        "snapshot_drive_path": "production_data/snap.parquet",
+    }
+
+    monkeypatch.setattr(
+        compiler, "_find_remote",
+        lambda store, remote: {"id": "day"} if remote == day_path else None,
+    )
+    monkeypatch.setattr(
+        compiler, "_list_children",
+        lambda store, parent: (
+            [{"id": "manifest", "name": "manifest_20261123_1210.json"}]
+            if parent == "day" else []
+        ),
+    )
+    monkeypatch.setattr(
+        compiler, "_download",
+        lambda store, file_id, destination: (
+            destination.parent.mkdir(parents=True, exist_ok=True),
+            destination.write_text(json.dumps(manifest), encoding="utf-8"),
+        ),
+    )
+    monkeypatch.setattr(compiler, "_recover_skip_minutes", lambda: set())
+    monkeypatch.setattr(
+        compiler, "_prediction_already_stored",
+        lambda store, minute: (_ for _ in ()).throw(
+            AssertionError("a slot passed in extra_skip_keys must be skipped first")
+        ),
+    )
+
+    assert compiler._recovery_capture(
+        SimpleNamespace(), target, extra_skip_keys={"20261123_1210"}
+    ) is None
+
+
+def test_recovery_capture_stops_scanning_at_max_seconds(monkeypatch):
+    import json
+    import time
+    from types import SimpleNamespace
+    import drive_all_nse_prediction_compiler as compiler
+
+    target = pd.Timestamp("2026-11-23 12:00:00", tz=IST)
+    day_path = "production_data/all_universe_minute_snapshots/2026/11/23"
+    manifests = {
+        "manifest_20261123_1210.json": "2026-11-23T12:10:00+05:30",
+        "manifest_20261123_1230.json": "2026-11-23T12:30:00+05:30",
+    }
+    downloaded: list[str] = []
+
+    monkeypatch.setattr(
+        compiler, "_find_remote",
+        lambda store, remote: {"id": "day"} if remote == day_path else None,
+    )
+    monkeypatch.setattr(
+        compiler, "_list_children",
+        lambda store, parent: (
+            [{"id": name, "name": name} for name in manifests]
+            if parent == "day" else []
+        ),
+    )
+
+    def slow_download(store, file_id, destination):
+        downloaded.append(file_id)
+        time.sleep(0.05)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(
+            json.dumps({
+                "cycle_minute_ist": manifests[file_id],
+                "status": "STORED",
+                "snapshot_persisted": True,
+                "worker_count": 1,
+                "snapshot_drive_path": "",
+            }),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(compiler, "_download", slow_download)
+    monkeypatch.setattr(compiler, "_recover_skip_minutes", lambda: set())
+    monkeypatch.setattr(compiler, "_prediction_already_stored", lambda store, minute: False)
+
+    assert compiler._recovery_capture(
+        SimpleNamespace(), target, order="newest", max_seconds=0.01
+    ) is None
+    # The deadline is checked between manifests, so only the first is scanned.
+    assert len(downloaded) == 1

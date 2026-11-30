@@ -103,6 +103,17 @@ ALL_NSE_BACKLOG_MAX_SLOTS = max(0, int(os.getenv("ALL_NSE_BACKLOG_MAX_SLOTS") or
 ALL_NSE_BACKLOG_DEADLINE_SECONDS = max(
     5.0, float(os.getenv("ALL_NSE_BACKLOG_DEADLINE_SECONDS") or 90)
 )
+# A single recovery inference can take minutes. Never start one unless at least
+# this much of the drain budget remains, and hard-cap each call so a slow slot
+# can never push the tick past the next five-minute boundary.
+ALL_NSE_BACKLOG_MIN_SLOT_SECONDS = max(
+    5.0, float(os.getenv("ALL_NSE_BACKLOG_MIN_SLOT_SECONDS") or 15)
+)
+# Slots whose prediction thread is still running in this process (for example
+# after an in-worker deadline). The drain must not start a second expensive copy
+# of the same slot, and the marker clears when the background thread finishes.
+_INFLIGHT_PREDICTION_SLOTS: dict[str, float] = {}
+_INFLIGHT_PREDICTION_LOCK = threading.Lock()
 # Hard total wall-clock budget for each /tick invocation so post-capture inference
 # and backlog drain never overrun into the next 5-minute Cloud Scheduler boundary
 # (Cloud Run runs with --max 1 --concurrency 1).
@@ -536,28 +547,29 @@ def _run_all_nse_prediction_in_worker(
             "before the next 5-minute capture; queued for backlog drain."
         )
         return fallback
-    started = datetime.now(timezone.utc)
-    outcome: dict[str, Any] = {}
+    slot_key = _slot_key(slot)
+    if slot_key and slot_key in _inflight_prediction_keys():
+        fallback["reason"] = (
+            "A prediction for this slot is already running in this worker; "
+            "not starting a duplicate inference."
+        )
+        return fallback
 
-    def _predict() -> None:
+    def _predict() -> dict[str, Any]:
         try:
-            outcome["result"] = ALL_NSE_MINUTE_PREDICTOR.run_for_capture(
+            return ALL_NSE_MINUTE_PREDICTOR.run_for_capture(
                 capture,
                 worker_root=WORKER_ROOT,
                 drive_only=False,
             )
-        except Exception as exc:
-            outcome["error"] = f"{type(exc).__name__}: {str(exc)[:240]}"
+        finally:
+            # A timed-out thread keeps running; clear the marker only once it
+            # actually finishes so the drain never starts a duplicate.
+            _clear_prediction_inflight(slot_key)
 
-    thread = threading.Thread(
-        target=_predict,
-        name="all-nse-in-worker-prediction",
-        daemon=True,
-    )
-    thread.start()
-    thread.join(timeout=budget)
-    elapsed = round((datetime.now(timezone.utc) - started).total_seconds(), 3)
-    if thread.is_alive():
+    _mark_prediction_inflight(slot_key)
+    finished, outcome, elapsed = _run_with_deadline(_predict, budget)
+    if not finished:
         _log(
             "all_nse_in_worker_prediction_timeout",
             cycle_minute_ist=slot,
@@ -660,6 +672,50 @@ def _slot_key(value: Any) -> str | None:
         return None
 
 
+def _inflight_prediction_keys() -> set[str]:
+    with _INFLIGHT_PREDICTION_LOCK:
+        return set(_INFLIGHT_PREDICTION_SLOTS)
+
+
+def _mark_prediction_inflight(slot_key: str | None) -> None:
+    if not slot_key:
+        return
+    with _INFLIGHT_PREDICTION_LOCK:
+        _INFLIGHT_PREDICTION_SLOTS[slot_key] = time.monotonic()
+
+
+def _clear_prediction_inflight(slot_key: str | None) -> None:
+    if not slot_key:
+        return
+    with _INFLIGHT_PREDICTION_LOCK:
+        _INFLIGHT_PREDICTION_SLOTS.pop(slot_key, None)
+
+
+def _run_with_deadline(func, timeout_seconds: float) -> tuple[bool, dict[str, Any], float]:
+    """Run ``func`` in a daemon thread and wait at most ``timeout_seconds``.
+
+    Returns ``(finished, outcome, elapsed)`` where ``outcome`` carries either
+    ``result`` or ``error``. A call that times out keeps running in the
+    background; callers must treat its slot as in flight until the thread
+    finishes (see ``_INFLIGHT_PREDICTION_SLOTS``).
+    """
+    outcome: dict[str, Any] = {}
+
+    def _target() -> None:
+        try:
+            outcome["result"] = func()
+        except Exception as exc:  # noqa: BLE001 - surfaced to the caller
+            outcome["error"] = f"{type(exc).__name__}: {str(exc)[:240]}"
+
+    started = time.monotonic()
+    thread = threading.Thread(
+        target=_target, name="all-nse-deadline-call", daemon=True
+    )
+    thread.start()
+    thread.join(timeout=max(0.0, float(timeout_seconds)))
+    return (not thread.is_alive()), outcome, round(time.monotonic() - started, 3)
+
+
 def _count_missing_prediction_slots(store: Any, target: pd.Timestamp) -> dict[str, Any]:
     """Cheap today-level count of quote slots with no prediction manifest."""
     try:
@@ -745,11 +801,26 @@ def _drain_missing_prediction_slots(
         }
         report.update(counts)
         return report
-    while len(results) < limit and (time.monotonic() - started) < budget:
+    inflight = _inflight_prediction_keys()
+    deferred_reason: str | None = None
+    while len(results) < limit:
+        remaining = budget - (time.monotonic() - started)
+        if remaining < ALL_NSE_BACKLOG_MIN_SLOT_SECONDS:
+            deferred_reason = "INSUFFICIENT_TICK_BUDGET"
+            break
         try:
             # The live worker prioritizes the freshest missing slot so a
-            # just-timed-out prediction is repaired before older backlog.
-            selection = _recovery_capture(store, target, order="newest")
+            # just-timed-out prediction is repaired before older backlog. Slots
+            # already being predicted in this process are excluded so the drain
+            # never starts a duplicate, expensive inference for the same slot.
+            # The scan itself is bounded so a large day folder cannot overrun.
+            selection = _recovery_capture(
+                store,
+                target,
+                order="newest",
+                extra_skip_keys=inflight,
+                max_seconds=max(1.0, remaining - 2.0),
+            )
         except RuntimeError as exc:
             if "No quote snapshot folder" in str(exc):
                 break
@@ -768,23 +839,67 @@ def _drain_missing_prediction_slots(
             }
         if selection is None:
             break
-        manifest, _quotes, minute = selection
-        try:
-            # drive_only=True loads the persisted history archive for that slot,
-            # so a backfilled prediction is point-in-time correct instead of
-            # borrowing the warm live predictor's newer bars.
-            result = ALL_NSE_MINUTE_PREDICTOR.run_for_capture(
-                manifest, worker_root=WORKER_ROOT, drive_only=True
-            )
-        except Exception as exc:
-            detail = f"{type(exc).__name__}: {str(exc)[:180]}"
-            results.append({"cycle_minute_ist": minute.isoformat(), "status": "ERROR", "error": detail})
+        # Re-check after the scan: if finding the slot consumed the budget,
+        # defer inference rather than starting a call that must be killed.
+        remaining = budget - (time.monotonic() - started)
+        if remaining < ALL_NSE_BACKLOG_MIN_SLOT_SECONDS:
+            deferred_reason = "INSUFFICIENT_TICK_BUDGET"
             break
+        manifest, _quotes, minute = selection
+        minute_key = _slot_key(minute)
+        if minute_key and minute_key in inflight:
+            # Defensive: the selector should already have skipped it.
+            break
+        # Hard per-call cap: a slow recovery inference can never push this tick
+        # past the next five-minute boundary. drive_only=True loads the
+        # persisted history archive for that slot, so a backfilled prediction is
+        # point-in-time correct instead of borrowing the warm live predictor's
+        # newer bars.
+        per_call_budget = min(remaining, ALL_NSE_IN_WORKER_DEADLINE_SECONDS)
+
+        def _drain_predict(manifest=manifest, minute_key=minute_key):
+            try:
+                return ALL_NSE_MINUTE_PREDICTOR.run_for_capture(
+                    manifest, worker_root=WORKER_ROOT, drive_only=True
+                )
+            finally:
+                # A timed-out thread keeps running; clear only when it ends.
+                _clear_prediction_inflight(minute_key)
+
+        _mark_prediction_inflight(minute_key)
+        if minute_key:
+            inflight.add(minute_key)
+        finished, outcome, elapsed = _run_with_deadline(_drain_predict, per_call_budget)
+        if not finished:
+            _log(
+                "backlog_drain_slot_timeout",
+                cycle_minute_ist=minute.isoformat(),
+                deadline_seconds=per_call_budget,
+                elapsed_seconds=elapsed,
+            )
+            results.append({
+                "cycle_minute_ist": minute.isoformat(),
+                "status": "TIMEOUT",
+                "elapsed_seconds": elapsed,
+            })
+            break
+        if minute_key:
+            inflight.discard(minute_key)
+        if outcome.get("error"):
+            detail = outcome["error"]
+            results.append({
+                "cycle_minute_ist": minute.isoformat(),
+                "status": "ERROR",
+                "error": detail,
+            })
+            break
+        result = dict(outcome.get("result") or {})
         status = str(result.get("status") or "").upper()
         results.append({
             "cycle_minute_ist": minute.isoformat(),
             "status": status,
             "prediction_count": result.get("prediction_count"),
+            "elapsed_seconds": elapsed,
         })
         if status in {"STORED", "OK", "PARTIAL"}:
             drained += 1
@@ -793,11 +908,20 @@ def _drain_missing_prediction_slots(
             # A failed slot is not retried in a tight loop; the next tick or the
             # post-close audit will pick it up again.
             break
+    if drained:
+        status = "OK"
+    elif deferred_reason:
+        status = "DEFERRED_TICK_BUDGET"
+    elif results:
+        status = "INCOMPLETE"
+    else:
+        status = "NO_BACKLOG"
     report = {
-        "status": "OK" if results else "NO_BACKLOG",
+        "status": status,
         "drained": drained,
         "attempted": len(results),
         "elapsed_seconds": round(time.monotonic() - started, 1),
+        "deferred_reason": deferred_reason,
         "newest_stored_cycle_minute_ist": (
             newest_stored.isoformat() if newest_stored is not None else None
         ),
