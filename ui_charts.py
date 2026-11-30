@@ -1,0 +1,657 @@
+"""Modern trading-terminal theme, micro-UI cards, and interactive Altair graphics."""
+from __future__ import annotations
+
+import html
+from typing import Any
+
+import altair as alt
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+
+def inject_terminal_theme_css() -> None:
+    """Apply clean fintech broker styling across all application modes."""
+    st.markdown(
+        """
+        <style>
+        .block-container {
+            max-width: 1480px;
+            padding-top: 1.0rem;
+            padding-bottom: 2.25rem;
+        }
+        /* Hide noisy Streamlit top deploy badge / menu clutter while keeping clean navigation */
+        [data-testid="stStatusWidget"] { opacity: 0.75; }
+        section[data-testid="stSidebar"] {
+            background: #ffffff;
+            border-right: 1px solid #e2e8f0;
+        }
+        .trading-hero {
+            border-radius: 16px;
+            padding: 1.05rem 1.4rem;
+            margin: 0.1rem 0 0.9rem;
+            background: linear-gradient(122deg, #09111f 0%, #0f213d 55%, #0d4b52 100%);
+            color: #f8fafc;
+            border: 1px solid rgba(148, 163, 184, 0.18);
+            box-shadow: 0 10px 28px rgba(15, 23, 42, 0.10);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 0.75rem;
+        }
+        .trading-eyebrow {
+            font-size: .68rem;
+            letter-spacing: .16em;
+            text-transform: uppercase;
+            color: #5eead4;
+            font-weight: 750;
+            margin-bottom: .2rem;
+        }
+        .trading-title {
+            font-size: 1.65rem;
+            line-height: 1.15;
+            font-weight: 800;
+            margin: 0;
+            letter-spacing: -0.02em;
+        }
+        .trading-subtitle {
+            font-size: .84rem;
+            color: #cbd5e1;
+            margin-top: .25rem;
+        }
+        .status-dot-live {
+            display: inline-block;
+            width: 8px;
+            height: 8px;
+            border-radius: 999px;
+            background: #10b981;
+            box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.28);
+            margin-right: 6px;
+            vertical-align: middle;
+        }
+        .status-dot-closed {
+            display: inline-block;
+            width: 8px;
+            height: 8px;
+            border-radius: 999px;
+            background: #94a3b8;
+            margin-right: 6px;
+            vertical-align: middle;
+        }
+        .hero-status-chip {
+            background: rgba(15, 23, 42, 0.55);
+            border: 1px solid rgba(148, 163, 184, 0.25);
+            border-radius: 12px;
+            padding: 0.45rem 0.85rem;
+            font-size: 0.82rem;
+            font-weight: 650;
+            color: #e2e8f0;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+        }
+        .terminal-card {
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 14px;
+            padding: .9rem 1.05rem;
+            box-shadow: 0 2px 10px rgba(15, 23, 42, .035);
+            margin-bottom: .75rem;
+        }
+        .terminal-card-pos { border-top: 3px solid #10b981; }
+        .terminal-card-neg { border-top: 3px solid #ef4444; }
+        .terminal-card-info { border-top: 3px solid #0f766e; }
+        .terminal-label {
+            font-size: .71rem;
+            text-transform: uppercase;
+            letter-spacing: .07em;
+            color: #64748b;
+            font-weight: 700;
+            margin-bottom: .22rem;
+        }
+        .terminal-value {
+            font-size: 1.42rem;
+            font-weight: 800;
+            color: #0f172a;
+            font-variant-numeric: tabular-nums;
+            line-height: 1.2;
+        }
+        .terminal-sub {
+            font-size: .79rem;
+            color: #475569;
+            margin-top: .22rem;
+            font-variant-numeric: tabular-nums;
+        }
+        .text-pos { color: #059669 !important; font-weight: 750; }
+        .text-neg { color: #dc2626 !important; font-weight: 750; }
+        .text-muted { color: #64748b !important; }
+        .pill {
+            display: inline-block;
+            padding: .18rem .62rem;
+            border-radius: 999px;
+            font-size: .73rem;
+            font-weight: 750;
+            letter-spacing: .04em;
+            text-transform: uppercase;
+            vertical-align: middle;
+        }
+        .pill-buy { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
+        .pill-sell { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
+        .pill-hold { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+        .pill-live { background: #ccfbf1; color: #115e59; border: 1px solid #5eead4; }
+        .pill-closed { background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; }
+        .ticket-strip-buy {
+            background: linear-gradient(90deg, #059669 0%, #10b981 100%);
+            color: #ffffff;
+            border-radius: 10px;
+            padding: .55rem .9rem;
+            font-weight: 750;
+            font-size: .9rem;
+            margin-bottom: .7rem;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .ticket-strip-sell {
+            background: linear-gradient(90deg, #dc2626 0%, #ef4444 100%);
+            color: #ffffff;
+            border-radius: 10px;
+            padding: .55rem .9rem;
+            font-weight: 750;
+            font-size: .9rem;
+            margin-bottom: .7rem;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .margin-bar-track, .prob-bar-track {
+            width: 100%;
+            height: 7px;
+            background: #e2e8f0;
+            border-radius: 999px;
+            overflow: hidden;
+            margin-top: .38rem;
+        }
+        .margin-bar-fill, .prob-bar-fill {
+            height: 100%;
+            border-radius: 999px;
+        }
+        div[data-testid="stMetric"] {
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 13px;
+            padding: .78rem .95rem;
+            box-shadow: 0 2px 8px rgba(15, 23, 42, .03);
+            font-variant-numeric: tabular-nums;
+        }
+        div[data-testid="stMetricLabel"] { color: #64748b; font-weight: 650; }
+        div[data-testid="stMetricValue"] {
+            color: #0f172a;
+            font-weight: 780;
+            font-variant-numeric: tabular-nums;
+        }
+        div.stButton > button {
+            border-radius: 10px;
+            min-height: 2.38rem;
+            font-weight: 650;
+        }
+        /* Clean segmented tab styling */
+        div[data-testid="stTabs"] button[role="tab"] {
+            font-weight: 650;
+            padding: 0.45rem 0.9rem;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def signal_pill_html(signal: str) -> str:
+    """Return color-coded pill HTML for BUY/SELL/HOLD/status strings."""
+    clean = str(signal or "HOLD").strip().upper()
+    if clean in {"BUY", "BULLISH", "UP", "LONG", "READY", "ACTIVE"}:
+        cls = "pill-buy"
+    elif clean in {"SELL", "BEARISH", "DOWN", "SHORT", "CALL", "ERROR"}:
+        cls = "pill-sell"
+    elif clean in {"OPEN", "LIVE", "FRESH", "FRESH BAR"}:
+        cls = "pill-live"
+    else:
+        cls = "pill-hold"
+    return f'<span class="pill {cls}">{html.escape(clean)}</span>'
+
+
+def render_probability_gauge_html(probability: float | None, label: str = "P(up)") -> str:
+    """Render a compact visual edge bar for calibrated probabilities."""
+    if probability is None or not np.isfinite(float(probability)):
+        return '<div class="terminal-sub">Probability gauge: unavailable</div>'
+    pct = max(0.0, min(100.0, float(probability) * 100.0))
+    fill = "#10b981" if pct >= 55.0 else ("#ef4444" if pct <= 45.0 else "#f59e0b")
+    return (
+        f'<div class="terminal-sub" style="display:flex;justify-content:space-between;">'
+        f'<span>{html.escape(label)}</span><strong>{pct:.1f}%</strong></div>'
+        f'<div class="prob-bar-track"><div class="prob-bar-fill" style="width:{pct:.1f}%;background:{fill};"></div></div>'
+    )
+
+
+def _to_ist_naive_timestamp(series: pd.Series) -> pd.Series:
+    ts = pd.to_datetime(series, errors="coerce")
+    if getattr(ts.dt, "tz", None) is not None:
+        ts = ts.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+    return ts
+
+
+def build_delivery_candlestick_forecast_chart(
+    history_df: pd.DataFrame | None,
+    ohlc_forecast: dict[str, Any] | None,
+    lookback_sessions: int = 35,
+) -> alt.Chart | None:
+    """Build an interactive candlestick history + 7-session OHLC forecast chart."""
+    hist_rows = pd.DataFrame()
+    if isinstance(history_df, pd.DataFrame) and not history_df.empty:
+        df = history_df.copy()
+        df.columns = [str(col).strip().lower() for col in df.columns]
+        if {"open", "high", "low", "close"}.issubset(df.columns):
+            idx = _to_ist_naive_timestamp(pd.Series(df.index, index=df.index))
+            df["session_dt"] = idx
+            df = df.dropna(subset=["session_dt", "open", "high", "low", "close"]).sort_values("session_dt")
+            df = df.tail(max(10, int(lookback_sessions))).copy()
+            for col in ("open", "high", "low", "close"):
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+            df = df.dropna(subset=["open", "high", "low", "close"])
+            if not df.empty:
+                df["date_str"] = df["session_dt"].dt.strftime("%d %b")
+                df["dir"] = np.where(df["close"] >= df["open"], "Up", "Down")
+                hist_rows = df
+
+    fc_list = []
+    if isinstance(ohlc_forecast, dict) and str(ohlc_forecast.get("status") or "").upper() == "CALCULATED":
+        forecasts = ohlc_forecast.get("forecasts", []) or []
+        targets = ohlc_forecast.get("target_sessions", []) or []
+        for idx, item in enumerate(forecasts):
+            if idx >= len(targets):
+                break
+            close_v = pd.to_numeric(item.get("close"), errors="coerce")
+            high_v = pd.to_numeric(item.get("high"), errors="coerce")
+            low_v = pd.to_numeric(item.get("low"), errors="coerce")
+            open_v = pd.to_numeric(item.get("open"), errors="coerce")
+            dt = pd.to_datetime(targets[idx], errors="coerce")
+            if pd.notna(dt) and pd.notna(close_v):
+                fc_list.append(
+                    {
+                        "session_dt": dt.tz_localize(None) if dt.tzinfo is not None else dt,
+                        "date_str": dt.strftime("%d %b"),
+                        "open": float(open_v) if pd.notna(open_v) else float(close_v),
+                        "high": float(high_v) if pd.notna(high_v) else float(close_v),
+                        "low": float(low_v) if pd.notna(low_v) else float(close_v),
+                        "close": float(close_v),
+                        "horizon": f"Day +{int(item.get('horizon', idx + 1))}",
+                    }
+                )
+    fc_df = pd.DataFrame(fc_list)
+
+    if hist_rows.empty and fc_df.empty:
+        return None
+
+    layers: list[alt.Chart] = []
+    if not hist_rows.empty:
+        color_scale = alt.Scale(domain=["Up", "Down"], range=["#10b981", "#ef4444"])
+        wicks = (
+            alt.Chart(hist_rows)
+            .mark_rule(strokeWidth=1.4)
+            .encode(
+                x=alt.X("session_dt:T", title=None, axis=alt.Axis(format="%d %b", labelAngle=-25)),
+                y=alt.Y("low:Q", title="Price (₹)", scale=alt.Scale(zero=False)),
+                y2="high:Q",
+                color=alt.Color("dir:N", scale=color_scale, legend=None),
+            )
+        )
+        candles = (
+            alt.Chart(hist_rows)
+            .mark_bar(size=6, cornerRadius=1.5)
+            .encode(
+                x=alt.X("session_dt:T", title=None),
+                y=alt.Y("open:Q", scale=alt.Scale(zero=False)),
+                y2="close:Q",
+                color=alt.Color("dir:N", scale=color_scale, legend=None),
+                tooltip=[
+                    alt.Tooltip("date_str:N", title="Session"),
+                    alt.Tooltip("open:Q", title="Open", format=",.2f"),
+                    alt.Tooltip("high:Q", title="High", format=",.2f"),
+                    alt.Tooltip("low:Q", title="Low", format=",.2f"),
+                    alt.Tooltip("close:Q", title="Close", format=",.2f"),
+                ],
+            )
+        )
+        layers.extend([wicks, candles])
+
+    if not fc_df.empty:
+        # Anchor forecast line cleanly to latest historical close when available
+        line_df = fc_df[["session_dt", "date_str", "close", "low", "high", "horizon"]].copy()
+        if not hist_rows.empty:
+            last_hist = hist_rows.iloc[-1]
+            anchor = pd.DataFrame(
+                [
+                    {
+                        "session_dt": last_hist["session_dt"],
+                        "date_str": last_hist["date_str"],
+                        "close": float(last_hist["close"]),
+                        "low": float(last_hist["close"]),
+                        "high": float(last_hist["close"]),
+                        "horizon": "Latest Close",
+                    }
+                ]
+            )
+            line_df = pd.concat([anchor, line_df], ignore_index=True)
+
+        band = (
+            alt.Chart(fc_df)
+            .mark_area(color="#0f766e", opacity=0.16)
+            .encode(
+                x=alt.X("session_dt:T", title=None),
+                y=alt.Y("low:Q", scale=alt.Scale(zero=False)),
+                y2="high:Q",
+            )
+        )
+        fc_line = (
+            alt.Chart(line_df)
+            .mark_line(color="#0f766e", strokeWidth=2.4, strokeDash=[5, 4])
+            .encode(
+                x=alt.X("session_dt:T", title=None),
+                y=alt.Y("close:Q", scale=alt.Scale(zero=False)),
+            )
+        )
+        fc_pts = (
+            alt.Chart(fc_df)
+            .mark_circle(color="#0f766e", size=62, stroke="#ffffff", strokeWidth=1.5)
+            .encode(
+                x=alt.X("session_dt:T", title=None),
+                y=alt.Y("close:Q", scale=alt.Scale(zero=False)),
+                tooltip=[
+                    alt.Tooltip("horizon:N", title="Forecast"),
+                    alt.Tooltip("date_str:N", title="Session"),
+                    alt.Tooltip("open:Q", title="Pred Open", format=",.2f"),
+                    alt.Tooltip("high:Q", title="Pred High", format=",.2f"),
+                    alt.Tooltip("low:Q", title="Pred Low", format=",.2f"),
+                    alt.Tooltip("close:Q", title="Pred Close", format=",.2f"),
+                ],
+            )
+        )
+        layers.extend([band, fc_line, fc_pts])
+
+    return (
+        alt.layer(*layers)
+        .properties(height=300)
+        .configure_axis(gridColor="#e2e8f0", gridOpacity=0.55, domainColor="#cbd5e1", labelColor="#475569")
+        .configure_view(strokeWidth=0)
+        .interactive()
+    )
+
+
+def build_intraday_price_chart(
+    bars_df: pd.DataFrame | None,
+    target_close: float | None = None,
+    signal: str = "HOLD",
+    max_points: int = 90,
+) -> alt.Chart | None:
+    """Build an interactive TradingView-style intraday area chart with optional target rule."""
+    if not isinstance(bars_df, pd.DataFrame) or bars_df.empty:
+        return None
+    df = bars_df.copy()
+    df.columns = [str(col).strip().lower() for col in df.columns]
+    if "close" not in df.columns:
+        return None
+    df["bar_dt"] = _to_ist_naive_timestamp(pd.Series(df.index, index=df.index))
+    df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    df = df.dropna(subset=["bar_dt", "close"]).sort_values("bar_dt").tail(max(10, int(max_points)))
+    if df.empty:
+        return None
+    df["time_str"] = df["bar_dt"].dt.strftime("%d %b %H:%M")
+
+    sig = str(signal or "HOLD").upper()
+    accent = "#059669" if sig == "BUY" else ("#dc2626" if sig == "SELL" else "#0f766e")
+
+    area = (
+        alt.Chart(df)
+        .mark_area(
+            line={"color": accent, "width": 2.2},
+            color=alt.Gradient(
+                gradient="linear",
+                stops=[
+                    alt.GradientStop(color=accent, offset=1.0),
+                    alt.GradientStop(color="rgba(255,255,255,0.0)", offset=0.0),
+                ],
+                x1=1,
+                x2=1,
+                y1=1,
+                y2=0,
+            ),
+            opacity=0.28,
+        )
+        .encode(
+            x=alt.X("bar_dt:T", title=None, axis=alt.Axis(format="%H:%M", labelAngle=0)),
+            y=alt.Y("close:Q", title="Price (₹)", scale=alt.Scale(zero=False)),
+            tooltip=[
+                alt.Tooltip("time_str:N", title="Time (IST)"),
+                alt.Tooltip("close:Q", title="Close", format=",.2f"),
+            ],
+        )
+    )
+    layers: list[alt.Chart] = [area]
+    if target_close is not None and np.isfinite(float(target_close)) and float(target_close) > 0:
+        rule_df = pd.DataFrame([{"target": float(target_close), "label": f"Session Target ₹{float(target_close):,.2f}"}])
+        rule = (
+            alt.Chart(rule_df)
+            .mark_rule(color="#f59e0b", strokeDash=[6, 4], strokeWidth=2)
+            .encode(
+                y="target:Q",
+                tooltip=[alt.Tooltip("label:N", title="Forecast")],
+            )
+        )
+        layers.append(rule)
+
+    return (
+        alt.layer(*layers)
+        .properties(height=255)
+        .configure_axis(gridColor="#e2e8f0", gridOpacity=0.55, domainColor="#cbd5e1", labelColor="#475569")
+        .configure_view(strokeWidth=0)
+        .interactive()
+    )
+
+
+def build_slot_trajectory_chart(slots: list[dict[str, Any]] | None) -> alt.Chart | None:
+    """Plot expected session-close return (%) and P(up) across 5-minute intraday slots."""
+    if not slots:
+        return None
+    rows = []
+    for item in slots:
+        pred = item.get("prediction") or {}
+        exp_ret = pd.to_numeric(pred.get("expected_return"), errors="coerce")
+        prob = pd.to_numeric(pred.get("probability_up"), errors="coerce")
+        if pd.isna(exp_ret) and pd.isna(prob):
+            continue
+        rows.append(
+            {
+                "slot": str(item.get("slot_label") or item.get("minute_key") or ""),
+                "exp_pct": float(exp_ret) * 100.0 if pd.notna(exp_ret) else 0.0,
+                "prob_pct": float(prob) * 100.0 if pd.notna(prob) else 50.0,
+                "signal": str(pred.get("signal") or "HOLD"),
+                "dir": "Positive" if (pd.notna(exp_ret) and float(exp_ret) >= 0) else "Negative",
+            }
+        )
+    if not rows:
+        return None
+    df = pd.DataFrame(rows)
+    bars = (
+        alt.Chart(df)
+        .mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
+        .encode(
+            x=alt.X("slot:N", title=None, sort=None, axis=alt.Axis(labelAngle=-35)),
+            y=alt.Y("exp_pct:Q", title="Expected Move (%)"),
+            color=alt.Color(
+                "dir:N",
+                scale=alt.Scale(domain=["Positive", "Negative"], range=["#10b981", "#ef4444"]),
+                legend=None,
+            ),
+            tooltip=[
+                alt.Tooltip("slot:N", title="Slot"),
+                alt.Tooltip("signal:N", title="Signal"),
+                alt.Tooltip("exp_pct:Q", title="Exp Move %", format="+.2f"),
+                alt.Tooltip("prob_pct:Q", title="P(up) %", format=".1f"),
+            ],
+        )
+    )
+    zero_rule = alt.Chart(pd.DataFrame({"y": [0.0]})).mark_rule(color="#94a3b8", strokeWidth=1).encode(y="y:Q")
+    return (
+        alt.layer(zero_rule, bars)
+        .properties(height=210)
+        .configure_axis(gridColor="#e2e8f0", gridOpacity=0.55, domainColor="#cbd5e1", labelColor="#475569")
+        .configure_view(strokeWidth=0)
+    )
+
+
+def build_market_breadth_chart(rows_df: pd.DataFrame | None) -> alt.Chart | None:
+    """Horizontal signal-breadth distribution bar across scanned NSE stocks."""
+    if not isinstance(rows_df, pd.DataFrame) or rows_df.empty or "signal" not in rows_df.columns:
+        return None
+    counts = (
+        rows_df["signal"]
+        .dropna()
+        .astype(str)
+        .str.strip()
+        .str.upper()
+        .value_counts()
+        .rename_axis("signal")
+        .reset_index(name="count")
+    )
+    if counts.empty:
+        return None
+    color_scale = alt.Scale(
+        domain=["BUY", "HOLD", "SELL"],
+        range=["#10b981", "#f59e0b", "#ef4444"],
+    )
+    return (
+        alt.Chart(counts)
+        .mark_bar(height=22, cornerRadiusEnd=6)
+        .encode(
+            x=alt.X("count:Q", title="Symbols", stack="zero"),
+            color=alt.Color("signal:N", scale=color_scale, legend=alt.Legend(orient="top", title=None)),
+            tooltip=[alt.Tooltip("signal:N", title="Signal"), alt.Tooltip("count:Q", title="Count", format=",")],
+        )
+        .properties(height=68)
+        .configure_view(strokeWidth=0)
+        .configure_axis(gridColor="#e2e8f0", domainColor="#cbd5e1")
+    )
+
+
+def build_watchlist_buzz_chart(stocks: list[dict[str, Any]] | None) -> alt.Chart | None:
+    """Horizontal bar chart comparing watchlist mentions & multi-publisher coverage."""
+    if not stocks:
+        return None
+    rows = []
+    for item in stocks[:12]:
+        sym = str(item.get("symbol") or "").strip().upper().replace(".NS", "")
+        if not sym:
+            continue
+        rows.append(
+            {
+                "symbol": sym,
+                "mentions": int(item.get("mention_count") or 0),
+                "publishers": int(item.get("source_count") or 0),
+            }
+        )
+    if not rows:
+        return None
+    df = pd.DataFrame(rows)
+    return (
+        alt.Chart(df)
+        .mark_bar(cornerRadiusEnd=5, color="#0f766e")
+        .encode(
+            x=alt.X("mentions:Q", title="News Mentions"),
+            y=alt.Y("symbol:N", sort="-x", title=None),
+            tooltip=[
+                alt.Tooltip("symbol:N", title="Symbol"),
+                alt.Tooltip("mentions:Q", title="Mentions"),
+                alt.Tooltip("publishers:Q", title="Publishers"),
+            ],
+        )
+        .properties(height=min(320, max(140, 26 * len(df))))
+        .configure_axis(gridColor="#e2e8f0", gridOpacity=0.55, domainColor="#cbd5e1")
+        .configure_view(strokeWidth=0)
+    )
+
+
+def build_portfolio_allocation_chart(positions_df: pd.DataFrame | None) -> alt.Chart | None:
+    """Donut chart of open gross exposure across held symbols in a paper book."""
+    if not isinstance(positions_df, pd.DataFrame) or positions_df.empty:
+        return None
+    work = positions_df.copy()
+    long_val = pd.to_numeric(work.get("Long market value"), errors="coerce").fillna(0.0)
+    short_val = pd.to_numeric(work.get("Short liability"), errors="coerce").fillna(0.0)
+    work["Exposure"] = long_val + short_val
+    work = work.loc[work["Exposure"] > 0, ["Symbol", "Position", "Exposure"]]
+    if work.empty:
+        return None
+    return (
+        alt.Chart(work)
+        .mark_arc(innerRadius=48, outerRadius=86, cornerRadius=4)
+        .encode(
+            theta=alt.Theta("Exposure:Q"),
+            color=alt.Color("Symbol:N", scale=alt.Scale(scheme="tableau10"), legend=alt.Legend(orient="right", title="Holdings")),
+            tooltip=[
+                alt.Tooltip("Symbol:N", title="Symbol"),
+                alt.Tooltip("Position:N", title="Side"),
+                alt.Tooltip("Exposure:Q", title="Value (₹)", format=",.2f"),
+            ],
+        )
+        .properties(height=220)
+        .configure_view(strokeWidth=0)
+    )
+
+
+def build_realised_equity_curve_chart(
+    fills: list[dict[str, Any]] | None,
+    starting_capital: float,
+) -> alt.Chart | None:
+    """Plot cumulative book cash + notional balance step trajectory across paper fills."""
+    if not fills:
+        return None
+    ordered = sorted(
+        fills,
+        key=lambda row: str(row.get("timestamp_utc") or row.get("timestamp_ist") or row.get("id") or ""),
+    )
+    points = [{"trade": "Start", "idx": 0, "charges_cum": 0.0, "turnover_cum": 0.0}]
+    cum_charges = 0.0
+    cum_turnover = 0.0
+    for idx, fill in enumerate(ordered, start=1):
+        cum_charges += float(fill.get("charges") or 0.0)
+        cum_turnover += float(fill.get("gross") or 0.0)
+        points.append(
+            {
+                "trade": f"#{idx} {fill.get('side', '')} {fill.get('symbol', '')}",
+                "idx": idx,
+                "charges_cum": round(cum_charges, 2),
+                "turnover_cum": round(cum_turnover, 2),
+                "remaining_cap": round(float(starting_capital) - cum_charges, 2),
+            }
+        )
+    df = pd.DataFrame(points)
+    return (
+        alt.Chart(df)
+        .mark_area(
+            line={"color": "#0f766e", "width": 2.2},
+            color="#0f766e",
+            opacity=0.18,
+        )
+        .encode(
+            x=alt.X("idx:Q", title="Fill Sequence", axis=alt.Axis(tickMinStep=1)),
+            y=alt.Y("turnover_cum:Q", title="Cumulative Turnover (₹)"),
+            tooltip=[
+                alt.Tooltip("trade:N", title="Order"),
+                alt.Tooltip("turnover_cum:Q", title="Turnover (₹)", format=",.2f"),
+                alt.Tooltip("charges_cum:Q", title="Charges (₹)", format=",.2f"),
+            ],
+        )
+        .properties(height=210)
+        .configure_axis(gridColor="#e2e8f0", gridOpacity=0.55, domainColor="#cbd5e1")
+        .configure_view(strokeWidth=0)
+    )

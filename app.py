@@ -4,6 +4,7 @@ The dashboard produces decision-support signals only. It does not place orders.
 """
 from __future__ import annotations
 
+import html
 import io
 import json
 import os
@@ -15,6 +16,17 @@ import numpy as np
 import streamlit as st
 import subprocess
 import sys
+
+from ui_charts import (
+    build_delivery_candlestick_forecast_chart,
+    build_intraday_price_chart,
+    build_market_breadth_chart,
+    build_slot_trajectory_chart,
+    build_watchlist_buzz_chart,
+    inject_terminal_theme_css,
+    render_probability_gauge_html,
+    signal_pill_html,
+)
 
 # INDstocks credentials and API access are reserved for the singleton Cloud Run worker.
 os.environ["INDSTOCKS_AUTH_MODE"] = "disabled"
@@ -620,21 +632,49 @@ except Exception:
     _indstocks_configured = _indstocks_historical_1m = None
     _indstocks_latest_quote = _indstocks_test_history = _indstocks_profile = None
 
-st.set_page_config(page_title="Indian Market Trading", layout="wide")
-
-interface_mode = st.sidebar.radio(
-    "Interface",
-    ["Live Test", "Paper Trading", "Research / Diagnostics"],
-    index=0,
-    help="Live Test provides model research signals; Paper Trading simulates manual NSE cash-equity fills without broker orders; Research / Diagnostics contains audits and replay tools.",
+st.set_page_config(
+    page_title="NSE Terminal · Live & Paper Trading",
+    page_icon="📈",
+    layout="wide",
+    initial_sidebar_state="expanded",
 )
+inject_terminal_theme_css()
+
+with st.sidebar:
+    st.markdown(
+        """
+        <div style="padding:0.25rem 0 0.6rem;">
+          <div style="font-size:0.72rem;letter-spacing:0.14em;text-transform:uppercase;color:#0f766e;font-weight:800;">NSE Cash Equity</div>
+          <div style="font-size:1.25rem;font-weight:800;color:#0f172a;letter-spacing:-0.02em;">Trading Terminal</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    _primary_nav = st.segmented_control(
+        "Terminal Mode",
+        ["Live Desk", "Paper Trading"],
+        default="Live Desk",
+        key="terminal_primary_nav",
+        label_visibility="collapsed",
+        width="stretch",
+    )
+    st.divider()
+    _show_research_tools = st.toggle(
+        "Research & Dev Tools",
+        value=False,
+        key="terminal_dev_mode",
+    )
+
+if _show_research_tools:
+    interface_mode = "Research / Diagnostics"
+elif _primary_nav == "Paper Trading":
+    interface_mode = "Paper Trading"
+else:
+    interface_mode = "Live Test"
 
 if interface_mode == "Research / Diagnostics":
-    st.title("Indian Market Trading — Research & Diagnostics")
-    st.caption(
-        "Development and research tools. Live Test uses the Beta V2 self-driving Delivery and Intraday runtime adapters. "
-        "Research / Diagnostics remains separate from live model serving. No orders are placed."
-    )
+    st.title("Research & Diagnostics")
+    st.caption("Internal replay, data archive controls, and historical audits.")
 
 INDEX_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"}
 
@@ -1777,96 +1817,7 @@ def _cached_paper_trading_snapshot(
         }
 
 
-def _inject_trading_terminal_css() -> None:
-    """Apply cohesive broker-terminal styling across Live Test and Paper Trading."""
-    st.markdown(
-        """
-        <style>
-        .block-container {max-width: 1500px; padding-top: 1.1rem; padding-bottom: 2.5rem;}
-        .trading-hero {
-            border-radius: 18px; padding: 1.25rem 1.5rem; margin: 0.1rem 0 1rem;
-            background: linear-gradient(118deg, #0b1324 0%, #132544 55%, #0f4c5c 100%);
-            color: #f8fafc; border: 1px solid rgba(148, 163, 184, 0.18);
-            box-shadow: 0 10px 26px rgba(15, 23, 42, 0.12);
-        }
-        .trading-eyebrow {
-            font-size: .72rem; letter-spacing: .16em; text-transform: uppercase;
-            color: #5eead4; font-weight: 750; margin-bottom: .3rem;
-        }
-        .trading-title {font-size: 1.9rem; line-height: 1.15; font-weight: 780; margin: 0; letter-spacing: -0.02em;}
-        .trading-subtitle {font-size: .92rem; color: #cbd5e1; margin-top: .45rem;}
-        .terminal-card {
-            background: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px;
-            padding: 1rem 1.15rem; box-shadow: 0 2px 10px rgba(15, 23, 42, .04);
-            margin-bottom: .75rem;
-        }
-        .terminal-card-pos {border-top: 3px solid #10b981;}
-        .terminal-card-neg {border-top: 3px solid #ef4444;}
-        .terminal-card-info {border-top: 3px solid #0ea5e9;}
-        .terminal-label {
-            font-size: .74rem; text-transform: uppercase; letter-spacing: .06em;
-            color: #64748b; font-weight: 700; margin-bottom: .25rem;
-        }
-        .terminal-value {
-            font-size: 1.45rem; font-weight: 780; color: #0f172a;
-            font-variant-numeric: tabular-nums; line-height: 1.2;
-        }
-        .terminal-sub {font-size: .8rem; color: #475569; margin-top: .25rem; font-variant-numeric: tabular-nums;}
-        .text-pos {color: #059669 !important; font-weight: 700;}
-        .text-neg {color: #dc2626 !important; font-weight: 700;}
-        .text-muted {color: #64748b !important;}
-        .pill {
-            display: inline-block; padding: .2rem .65rem; border-radius: 999px;
-            font-size: .75rem; font-weight: 750; letter-spacing: .04em; text-transform: uppercase;
-            vertical-align: middle;
-        }
-        .pill-buy {background: #dcfce7; color: #166534; border: 1px solid #86efac;}
-        .pill-sell {background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5;}
-        .pill-hold {background: #fef3c7; color: #92400e; border: 1px solid #fcd34d;}
-        .pill-live {background: #ccfbf1; color: #115e59; border: 1px solid #5eead4;}
-        .pill-closed {background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1;}
-        .ticket-shell {
-            background: #ffffff; border: 1px solid #cbd5e1; border-radius: 16px;
-            padding: 1rem 1.1rem; box-shadow: 0 6px 20px rgba(15, 23, 42, .06);
-        }
-        .ticket-strip-buy {
-            background: linear-gradient(90deg, #059669 0%, #10b981 100%);
-            color: #ffffff; border-radius: 10px; padding: .55rem .9rem;
-            font-weight: 750; font-size: .92rem; margin-bottom: .75rem;
-            display: flex; justify-content: space-between; align-items: center;
-        }
-        .ticket-strip-sell {
-            background: linear-gradient(90deg, #dc2626 0%, #ef4444 100%);
-            color: #ffffff; border-radius: 10px; padding: .55rem .9rem;
-            font-weight: 750; font-size: .92rem; margin-bottom: .75rem;
-            display: flex; justify-content: space-between; align-items: center;
-        }
-        .margin-bar-track {
-            width: 100%; height: 8px; background: #e2e8f0; border-radius: 999px; overflow: hidden; margin-top: .4rem;
-        }
-        .margin-bar-fill {height: 100%; border-radius: 999px; transition: width .25s ease;}
-        div[data-testid="stMetric"] {
-            background: #ffffff; border: 1px solid #e2e8f0;
-            border-radius: 13px; padding: .8rem 1rem;
-            box-shadow: 0 2px 8px rgba(15,23,42,.035);
-            font-variant-numeric: tabular-nums;
-        }
-        div[data-testid="stMetricLabel"] {color: #64748b; font-weight: 600;}
-        div[data-testid="stMetricValue"] {color: #0f172a; font-weight: 750; font-variant-numeric: tabular-nums;}
-        div.stButton > button {border-radius: 10px; min-height: 2.45rem; font-weight: 650;}
-        div[data-testid="stRadio"] > div {gap: .45rem;}
-        div[data-testid="stRadio"] label {
-            border: 1px solid #dbe4ee; padding: .35rem .8rem;
-            border-radius: 10px; background: #fff; font-weight: 600;
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
 if interface_mode == "Paper Trading":
-    _inject_trading_terminal_css()
     from paper_trading import render_paper_trading
 
     paper_symbols: list[str] | None = None
@@ -1883,25 +1834,31 @@ if interface_mode == "Paper Trading":
     except Exception:
         paper_symbols = None
 
+    def _paper_intraday_chart_loader(sym: str, rev: int) -> pd.DataFrame:
+        try:
+            frame, _ = _live_5m_price_frame(sym, force_refresh=bool(rev))
+            return frame if isinstance(frame, pd.DataFrame) else pd.DataFrame()
+        except Exception:
+            return pd.DataFrame()
+
     render_paper_trading(
         _cached_paper_trading_snapshot,
         delivery_prediction_loader=_cached_paper_trading_7day_forecast,
         available_symbols=paper_symbols,
+        intraday_chart_loader=_paper_intraday_chart_loader,
+        daily_history_loader=_cached_daily_ohlc_history,
     )
     st.stop()
 
 
 def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_symbol: str) -> None:
-    """Render per-slot session-close predictions for all remaining 5-min slots."""
+    """Render interactive slot trajectory chart and formatted 5-min session-close predictions."""
     status = slot_predictions.get("status")
     if status == "DRIVE_UNAVAILABLE":
-        st.warning(
-            "Per-slot predictions unavailable: "
-            + str(slot_predictions.get("reason") or "Google Drive is not reachable.")
-        )
+        st.warning(str(slot_predictions.get("reason") or "Per-slot predictions unavailable (Drive unreachable)."))
         return
     if status == "SESSION_CLOSED":
-        st.info("NSE session is closed — no remaining five-minute slots today.")
+        st.info("NSE session is closed — no remaining 5-minute slots today.")
         return
     if status != "OK":
         st.warning(f"Per-slot predictions unavailable ({status}).")
@@ -1909,66 +1866,50 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
 
     slots = slot_predictions.get("slots") or []
     if not slots:
-        st.info("No five-minute prediction slots found for today's session.")
+        st.info("No 5-minute prediction slots found for today's session.")
         return
 
     session_date = slot_predictions.get("session_date", "today")
-    st.divider()
-    st.subheader(f"Session-close predictions — {selected_symbol} ({session_date})")
-    st.caption(
-        "One prediction per remaining 5-minute slot until the 15:30 IST close. "
-        "Each slot is a separate persisted cycle; P(up) and expected return are for the session close."
-    )
+    st.markdown(f"#### 5-Minute Session Slots · {selected_symbol} ({session_date})")
+    traj_chart = build_slot_trajectory_chart(slots)
+    if traj_chart is not None:
+        st.altair_chart(traj_chart, width="stretch")
 
     table_rows = []
     for slot in slots:
         pred = slot.get("prediction") or {}
         horizon = pred.get("horizon_minutes")
-        prob = pred.get("probability_up")
-        exp_ret = pred.get("expected_return")
-        ref_price = pred.get("actual_market_value")
+        prob = pd.to_numeric(pred.get("probability_up"), errors="coerce")
+        exp_ret = pd.to_numeric(pred.get("expected_return"), errors="coerce")
+        ref_price = pd.to_numeric(pred.get("actual_market_value"), errors="coerce")
         fc_price = (
             float(ref_price) * (1.0 + float(exp_ret))
             if pd.notna(ref_price) and pd.notna(exp_ret) else np.nan
         )
         table_rows.append({
             "Slot (IST)": slot.get("slot_label", "—"),
-            "Horizon (min)": int(horizon) if pd.notna(horizon) else "—",
+            "Horizon (min)": int(horizon) if pd.notna(horizon) else None,
             "Signal": str(pred.get("signal") or "—"),
-            "P(up)": f"{float(prob):.1%}" if pd.notna(prob) else "—",
-            "Exp. return": f"{float(exp_ret):+.2%}" if pd.notna(exp_ret) else "—",
-            "Forecast close": f"₹{float(fc_price):,.2f}" if pd.notna(fc_price) else "—",
+            "P(up)": float(prob) * 100.0 if pd.notna(prob) else None,
+            "Exp. return (%)": float(exp_ret) * 100.0 if pd.notna(exp_ret) else None,
+            "Target close": float(fc_price) if pd.notna(fc_price) else None,
             "Status": str(pred.get("prediction_status") or ("STORED" if slot.get("prediction_file_stored") else "PENDING")),
-            "Manifest": str(slot.get("manifest_status") or "—"),
         })
 
     st.dataframe(
         pd.DataFrame(table_rows),
         width="stretch",
         hide_index=True,
-        height=min(420, 40 + 32 * len(table_rows)),
-    )
-    st.caption(
-        f"{slot_predictions.get('total_slots', 0)} slot(s) for {session_date}. "
-        "PENDING = prediction file not yet persisted for that slot."
+        height=min(360, 42 + 34 * len(table_rows)),
+        column_config={
+            "P(up)": st.column_config.ProgressColumn("P(up)", format="%.1f%%", min_value=0, max_value=100),
+            "Exp. return (%)": st.column_config.NumberColumn(format="%+.2f%%"),
+            "Target close": st.column_config.NumberColumn(format="₹%.2f"),
+        },
     )
 
 
 if interface_mode == "Live Test":
-    # A single-stock workflow modelled on modern broker terminals: compact market
-    # status, searchable watchlist, and explicit Delivery/Intraday workspaces.
-    _inject_trading_terminal_css()
-    st.markdown(
-        """
-        <div class="trading-hero">
-          <div class="trading-eyebrow">NSE · Live 5-minute &amp; 7-session intelligence</div>
-          <div class="trading-title">Indian Market <span style="color:#5eead4">Trading Desk</span></div>
-          <div class="trading-subtitle">Single-stock inspection · seven-session Delivery outlook · 5-minute Intraday signals</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
     now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
     try:
         from production_data_freshness_gate import HOLIDAYS as _ui_holidays
@@ -1981,46 +1922,32 @@ if interface_mode == "Live Test":
         and pd.Timestamp("09:15").time() <= now_ist.time() < pd.Timestamp("15:30").time()
     )
     target_session = resolve_watch_target_session(now_ist.to_pydatetime(), known_holidays)
+    status_dot_cls = "status-dot-live" if market_open else "status-dot-closed"
+    status_label = "NSE LIVE" if market_open else "MARKET CLOSED"
 
-    refresh_col, market_col, session_col, time_col = st.columns([1.35, 1, 1.15, 1])
-    with refresh_col:
-        refresh_pressed = st.button(
-            "↻ Refresh market data",
-            type="primary",
-            width="stretch",
-            help="Refresh the shortlist and selected-stock inputs only. It does not clear unrelated application caches.",
-        )
-    if refresh_pressed:
-        st.session_state["trading_refresh_revision"] = (
-            int(st.session_state.get("trading_refresh_revision", 0)) + 1
-        )
-        for cache_owner in (
-            _today_stock_watchlist,
-            _cached_watch_delivery_prediction,
-            _cached_daily_ohlc_history,
-            _cached_7day_ohlc_forecast,
-            _live_5m_price_frame,
-            _cached_live_market_context,
-        ):
-            try:
-                cache_owner.clear()
-            except Exception:
-                pass
-        st.rerun()
+    st.markdown(
+        f"""
+        <div class="trading-hero">
+          <div>
+            <div class="trading-eyebrow">NSE · Live Market Desk</div>
+            <div class="trading-title">Indian Market <span style="color:#5eead4">Trading Desk</span></div>
+            <div class="trading-subtitle">7-session Delivery OHLC outlook · 5-minute Intraday signals</div>
+          </div>
+          <div style="display:flex;gap:.55rem;align-items:center;flex-wrap:wrap;">
+            <span class="hero-status-chip"><span class="{status_dot_cls}"></span>{status_label}</span>
+            <span class="hero-status-chip">Next Session: {target_session.strftime('%d %b %Y')}</span>
+            <span class="hero-status-chip">{now_ist.strftime('%H:%M IST')}</span>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     refresh_revision = int(st.session_state.get("trading_refresh_revision", 0))
     watch_data = _today_stock_watchlist()
     stocks = watch_data.get("stocks", []) or []
     sources = watch_data.get("sources", []) or []
-    with market_col:
-        st.metric("NSE market", "OPEN" if market_open else "CLOSED")
-    with session_col:
-        st.metric("Next watch session", target_session.strftime("%d %b %Y"))
-    with time_col:
-        st.metric("IST time", now_ist.strftime("%H:%M"))
 
-    # The universe and watchlist are cached, but no model is run while the user
-    # is only viewing the shortlist. Forecasts are computed for the chosen symbol.
     try:
         universe = _searchable_nse_universe()
     except Exception:
@@ -2038,9 +1965,7 @@ if interface_mode == "Live Test":
         root = str(stock.get("symbol") or "").strip().upper().replace(".NS", "")
         if root and root not in watch_symbols:
             watch_symbols.append(root)
-    all_symbols = list(dict.fromkeys(watch_symbols + list(company_by_symbol)))
-    if not all_symbols:
-        all_symbols = watch_symbols
+    all_symbols = list(dict.fromkeys(watch_symbols + list(company_by_symbol))) or watch_symbols
 
     def _stock_label(root: str) -> str:
         company = company_by_symbol.get(root, "")
@@ -2053,15 +1978,15 @@ if interface_mode == "Live Test":
     )
     default_label = _stock_label(default_root) if default_root in all_symbols else (labels[0] if labels else None)
 
-    left, right = st.columns([2.5, 1])
-    with left:
+    sel_col, ref_col = st.columns([4.2, 1.0])
+    with sel_col:
         if labels:
             selected_label = st.selectbox(
-                "Selected stock",
+                "Instrument",
                 labels,
                 index=labels.index(default_label) if default_label in labels else 0,
                 key="trading_stock_selector",
-                help="Type a symbol or company name to search. Only this stock is forecast in Delivery or Intraday.",
+                label_visibility="collapsed",
             )
             selected_root = selected_label.split(" — ", 1)[0].strip().upper()
             st.session_state["trading_selected_root"] = selected_root
@@ -2069,203 +1994,184 @@ if interface_mode == "Live Test":
         else:
             selected_root = ""
             selected_symbol = ""
-            st.warning("The NSE symbol list and source-backed watchlist are unavailable. Retry Refresh market data.")
-    with right:
-        st.caption(
-            f"News scan: {int(watch_data.get('article_count', 0))} articles · "
-            f"{sum(1 for item in sources if item.get('status') == 'PASS')}/{len(sources)} publishers healthy"
-        )
+            st.warning("NSE symbol list unavailable.")
+    with ref_col:
+        if st.button("↻ Refresh", type="primary", use_container_width=True):
+            st.session_state["trading_refresh_revision"] = (
+                int(st.session_state.get("trading_refresh_revision", 0)) + 1
+            )
+            for cache_owner in (
+                _today_stock_watchlist,
+                _cached_watch_delivery_prediction,
+                _cached_daily_ohlc_history,
+                _cached_7day_ohlc_forecast,
+                _live_5m_price_frame,
+                _cached_live_market_context,
+            ):
+                try:
+                    cache_owner.clear()
+                except Exception:
+                    pass
+            st.rerun()
 
-    workspace = st.radio(
+    workspace = st.segmented_control(
         "Workspace",
         ["Market overview", "5-minute NSE snapshots", "Delivery · 7 sessions", "Intraday · 5 minute"],
-        horizontal=True,
-        label_visibility="collapsed",
+        default="Intraday · 5 minute",
         key="trading_workspace",
-    )
+        label_visibility="collapsed",
+        width="stretch",
+    ) or "Intraday · 5 minute"
 
     if workspace == "Market overview":
-        st.subheader("Today's watchlist")
-        st.caption(
-            "News is used to discover stocks, not to create a buy/sell signal. "
-            "Select a row above, then open Delivery or Intraday when you need that stock's forecast."
-        )
         if stocks:
-            watch_rows = []
-            for item in stocks:
-                root = str(item.get("symbol") or "").strip().upper()
-                if not root:
-                    continue
-                watch_rows.append({
-                    "Stock": root,
-                    "Company": company_by_symbol.get(root, root),
-                    "Publishers": int(item.get("source_count", 0)),
-                    "Mentions": int(item.get("mention_count", 0)),
-                    "Coverage": "News watchlist",
-                })
-            st.dataframe(
-                pd.DataFrame(watch_rows),
-                width="stretch",
-                hide_index=True,
-                height=min(340, 46 + 38 * max(1, len(watch_rows))),
-            )
-            selected_watch = next(
-                (item for item in stocks if str(item.get("symbol") or "").strip().upper() == selected_root),
-                None,
-            )
-            headlines = (selected_watch or {}).get("headlines", []) or []
-            if headlines:
-                with st.expander(f"Recent headlines for {selected_root}", expanded=False):
-                    for article in headlines[:5]:
-                        title = str(article.get("title", "Market article")).replace("[", "(").replace("]", ")")
+            ov_left, ov_right = st.columns([1.25, 1.0], gap="large")
+            with ov_left:
+                st.markdown("#### Today's Active Radar")
+                buzz_chart = build_watchlist_buzz_chart(stocks)
+                if buzz_chart is not None:
+                    st.altair_chart(buzz_chart, width="stretch")
+                watch_rows = [
+                    {
+                        "Stock": str(item.get("symbol") or "").strip().upper(),
+                        "Company": company_by_symbol.get(str(item.get("symbol") or "").strip().upper(), "—"),
+                        "Publishers": int(item.get("source_count", 0)),
+                        "Mentions": int(item.get("mention_count", 0)),
+                    }
+                    for item in stocks
+                    if str(item.get("symbol") or "").strip()
+                ]
+                st.dataframe(
+                    pd.DataFrame(watch_rows),
+                    width="stretch",
+                    hide_index=True,
+                    height=min(300, 44 + 34 * max(1, len(watch_rows))),
+                )
+            with ov_right:
+                st.markdown(f"#### {selected_root or 'Selected Stock'} Headlines")
+                selected_watch = next(
+                    (item for item in stocks if str(item.get("symbol") or "").strip().upper() == selected_root),
+                    None,
+                )
+                headlines = (selected_watch or {}).get("headlines", []) or []
+                if headlines:
+                    for article in headlines[:6]:
+                        title = html.escape(str(article.get("title", "Market article")))
                         url = str(article.get("url", ""))
-                        publisher = str(article.get("publisher", article.get("domain", "Publisher")))
-                        published = str(article.get("published_utc", ""))[:16].replace("T", " ")
-                        if url.startswith(("https://", "http://")):
-                            st.markdown(f"[{title}]({url})")
-                        else:
-                            st.write(title)
-                        st.caption(f"{publisher} · {published} UTC")
+                        publisher = html.escape(str(article.get("publisher", article.get("domain", "News"))))
+                        published = html.escape(str(article.get("published_utc", ""))[:16].replace("T", " "))
+                        link_html = (
+                            f'<a href="{html.escape(url)}" target="_blank" style="color:#0f172a;text-decoration:none;font-weight:700;">{title}</a>'
+                            if url.startswith(("https://", "http://"))
+                            else f'<strong>{title}</strong>'
+                        )
+                        st.markdown(
+                            f'<div class="terminal-card" style="padding:.7rem .9rem;margin-bottom:.5rem;">'
+                            f'{link_html}<div class="terminal-sub">{publisher} · {published} UTC</div></div>',
+                            unsafe_allow_html=True,
+                        )
+                else:
+                    st.info("No recent news headlines for the selected ticker.")
         else:
-            st.info(
-                watch_data.get("message")
-                or "No recent source-backed stocks are available. No default picks will be substituted."
-            )
-        with st.expander("Data source health and methodology", expanded=False):
+            st.info(watch_data.get("message") or "No recent source-backed stocks available.")
+        with st.expander("Publisher feed health", expanded=False):
             st.dataframe(pd.DataFrame(sources), width="stretch", hide_index=True)
-            st.caption(
-                "Watchlist refreshes when requested and is cached for 15 minutes. "
-                "Model inference runs only in the selected Delivery or Intraday workspace."
-            )
 
     elif workspace == "5-minute NSE snapshots":
-        st.subheader("Full-NSE five-minute captures and predictions")
-        st.caption(
-            "Drive-backed, symbol-level records for the latest stored five-minute slot. "
-            "A complete symbol is evaluated independently; missing or incomplete symbols do not block others. "
-            "Outcome matching and learning run separately after the market session."
-        )
-        refresh_col, slot_col = st.columns([1, 4])
-        with refresh_col:
-            if st.button("Refresh stored data", key="refresh_all_nse_5m"):
-                _cached_latest_all_nse_5m_snapshot.clear()
-        with st.spinner("Reading the latest persisted five-minute snapshot and matching predictions from Google Drive..."):
+        h1, h2 = st.columns([4.2, 1.0])
+        h1.markdown("#### Full-NSE 5-Minute Screener")
+        if h2.button("↻ Refresh 5m", key="refresh_all_nse_5m", use_container_width=True):
+            _cached_latest_all_nse_5m_snapshot.clear()
+        with st.spinner("Loading latest 5-minute NSE snapshot..."):
             stored_view = _cached_latest_all_nse_5m_snapshot(refresh_revision)
         if stored_view.get("status") != "OK":
-            st.info(stored_view.get("reason") or "No five-minute persisted records are available.")
+            st.info(stored_view.get("reason") or "No 5-minute persisted records available.")
         else:
             rows_5m = stored_view["rows"].copy()
             capture_manifest = stored_view.get("capture_manifest") or {}
             prediction_manifest = stored_view.get("prediction_manifest") or {}
             cycle_minute = str(stored_view.get("cycle_minute_ist") or "Unknown")
             captured_count = int(rows_5m["capture_complete"].sum()) if "capture_complete" in rows_5m else 0
-            prediction_count = int(
-                pd.to_numeric(
-                    rows_5m.get("probability_up_session_close")
-                    if "probability_up_session_close" in rows_5m
-                    else rows_5m.get("probability_up_30m"),
-                    errors="coerce",
-                ).notna().sum()
-            ) if ("probability_up_session_close" in rows_5m or "probability_up_30m" in rows_5m) else 0
-            prediction_rows_stored = int(rows_5m["prediction_stored"].sum()) if "prediction_stored" in rows_5m else 0
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Stored symbol rows", f"{len(rows_5m):,}")
-            m2.metric("Complete quote rows", f"{captured_count:,}")
-            m3.metric("Prediction rows stored", f"{prediction_rows_stored:,}")
-            m4.metric("Model forecasts emitted", f"{prediction_count:,}")
-            st.caption(
-                f"Latest stored slot: {cycle_minute} · session: {stored_view.get('session_date')} · "
-                f"snapshot file stored: Yes · prediction file stored: {'Yes' if stored_view.get('prediction_file_stored') else 'No'}"
-            )
+            sig_series = rows_5m["signal"].astype(str).str.upper() if "signal" in rows_5m else pd.Series(dtype=str)
+            buy_count = int((sig_series == "BUY").sum())
+            sell_count = int((sig_series == "SELL").sum())
 
-            search_symbol = st.text_input("Find symbol", key="all_nse_5m_symbol_filter").strip().upper()
-            view_filter = st.selectbox(
-                "Rows",
-                ["All symbols", "Complete quote captured", "Prediction emitted", "Needs attention"],
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Universe Scanned", f"{len(rows_5m):,}")
+            k2.metric("Live Quotes", f"{captured_count:,}")
+            k3.metric("BUY Signals", f"{buy_count:,}")
+            k4.metric("SELL Signals", f"{sell_count:,}")
+
+            breadth = build_market_breadth_chart(rows_5m)
+            if breadth is not None:
+                st.altair_chart(breadth, width="stretch")
+            st.caption(f"Slot: {cycle_minute} · Session: {stored_view.get('session_date')}")
+
+            f1, f2 = st.columns([1.4, 2.2])
+            search_symbol = f1.text_input("Filter ticker", key="all_nse_5m_symbol_filter", placeholder="e.g. RELIANCE, TCS").strip().upper()
+            view_filter = f2.segmented_control(
+                "Signal filter",
+                ["All", "BUY", "SELL", "HOLD", "Flagged"],
+                default="All",
                 key="all_nse_5m_status_filter",
-            )
+                label_visibility="collapsed",
+                width="stretch",
+            ) or "All"
+
             filtered = rows_5m.copy()
             if search_symbol:
-                filtered = filtered.loc[
-                    filtered["symbol"].astype(str).str.upper().str.contains(search_symbol, regex=False)
-                ]
-            if view_filter == "Complete quote captured":
-                filtered = filtered.loc[filtered["capture_complete"]]
-            elif view_filter == "Prediction emitted":
-                prob_col = (
-                    "probability_up_session_close"
-                    if "probability_up_session_close" in filtered
-                    else ("probability_up_30m" if "probability_up_30m" in filtered else None)
-                )
-                if prob_col is not None:
-                    filtered = filtered.loc[
-                        pd.to_numeric(filtered[prob_col], errors="coerce").notna()
-                    ]
-                else:
-                    filtered = filtered.iloc[0:0]
-            elif view_filter == "Needs attention":
-                prob_col = (
-                    "probability_up_session_close"
-                    if "probability_up_session_close" in filtered
-                    else ("probability_up_30m" if "probability_up_30m" in filtered else None)
-                )
-                has_prediction = (
-                    pd.to_numeric(filtered[prob_col], errors="coerce").notna()
-                    if prob_col is not None
-                    else pd.Series(False, index=filtered.index)
-                )
-                filtered = filtered.loc[~filtered["capture_complete"] | ~has_prediction]
+                filtered = filtered.loc[filtered["symbol"].astype(str).str.upper().str.contains(search_symbol, regex=False)]
+            prob_col = "probability_up_session_close" if "probability_up_session_close" in filtered else ("probability_up_30m" if "probability_up_30m" in filtered else None)
+            exp_col = "expected_return_session_close" if "expected_return_session_close" in filtered else ("expected_return_30m" if "expected_return_30m" in filtered else None)
+            if view_filter in {"BUY", "SELL", "HOLD"} and "signal" in filtered:
+                filtered = filtered.loc[filtered["signal"].astype(str).str.upper() == view_filter]
+            elif view_filter == "Flagged":
+                has_pred = pd.to_numeric(filtered[prob_col], errors="coerce").notna() if prob_col else pd.Series(False, index=filtered.index)
+                filtered = filtered.loc[~filtered["capture_complete"] | ~has_pred]
 
-            display_columns = [
-                "symbol", "quote_status", "capture_complete", "actual_observed_price",
-                "quote_observed_at_ist", "snapshot_stored", "prediction_stored",
-                "prediction_status", "prediction_snapshot_link_status", "signal",
-                "actual_market_value", "actual_observed_at_utc",
-                "probability_up_session_close", "probability_up_30m",
-                "expected_return_session_close", "expected_return_30m",
-                "confidence", "data_readiness_score",
-                "forecast_target_timestamp_utc", "model_version", "error",
-            ]
-            display_columns = [column for column in display_columns if column in filtered.columns]
+            clean_df = pd.DataFrame({"Symbol": filtered["symbol"]})
+            ltp_src = filtered["actual_market_value"] if "actual_market_value" in filtered else filtered.get("actual_observed_price")
+            if ltp_src is not None:
+                clean_df["LTP (₹)"] = pd.to_numeric(ltp_src, errors="coerce")
+            if "signal" in filtered:
+                clean_df["Signal"] = filtered["signal"]
+            if prob_col:
+                clean_df["P(up)"] = pd.to_numeric(filtered[prob_col], errors="coerce") * 100.0
+            if exp_col:
+                clean_df["Exp. Move (%)"] = pd.to_numeric(filtered[exp_col], errors="coerce") * 100.0
+            if "data_readiness_score" in filtered:
+                clean_df["Readiness (%)"] = pd.to_numeric(filtered["data_readiness_score"], errors="coerce") * 100.0
+            if "prediction_status" in filtered:
+                clean_df["Status"] = filtered["prediction_status"]
+            if "model_version" in filtered:
+                clean_df["Model"] = filtered["model_version"]
+            if "Exp. Move (%)" in clean_df:
+                clean_df = clean_df.sort_values("Exp. Move (%)", ascending=False, na_position="last")
+
             st.dataframe(
-                filtered[display_columns],
+                clean_df,
                 width="stretch",
                 hide_index=True,
-                height=620,
+                height=540,
+                column_config={
+                    "LTP (₹)": st.column_config.NumberColumn(format="₹%.2f"),
+                    "P(up)": st.column_config.ProgressColumn("P(up)", format="%.1f%%", min_value=0, max_value=100),
+                    "Exp. Move (%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                    "Readiness (%)": st.column_config.ProgressColumn("Readiness", format="%.0f%%", min_value=0, max_value=100),
+                },
             )
-            with st.expander("Capture and prediction slot metadata", expanded=False):
-                st.json({
-                    "capture": {
-                        key: capture_manifest.get(key)
-                        for key in (
-                            "status", "cycle_minute_ist", "expected_symbol_count",
-                            "quoted_symbol_count", "missing_quote_count",
-                            "snapshot_persisted", "snapshot_drive_path",
-                        )
-                    },
-                    "prediction": {
-                        key: prediction_manifest.get(key)
-                        for key in (
-                            "status", "cycle_minute_ist", "eligible_symbol_count",
-                            "prediction_count", "prediction_status_counts",
-                            "model_failure_count", "model_artifact_verified",
-                            "prediction_drive_path",
-                        )
-                    },
-                })
+            with st.expander("Technical slot & manifest metadata", expanded=False):
+                st.json({"capture": capture_manifest, "prediction": prediction_manifest})
 
     elif workspace == "Delivery · 7 sessions":
-        st.subheader(f"{selected_root} · Daily OHLC outlook" if selected_root else "Daily OHLC outlook")
-        st.caption(
-            "Direct daily opening, high, low and closing estimates for eligible future NSE sessions. "
-            "The horizon-conditioned model is trained on completed historical daily bars and checked "
-            "against a chronological holdout. During market hours, the already-started +1-session target "
-            "is omitted rather than displayed as a forward forecast. Validation metrics are shown; a forecast is not a guarantee."
-        )
         if not selected_symbol:
             st.stop()
 
-        with st.spinner(f"Loading daily history and evaluating the seven-session OHLC model for {selected_root}..."):
+        with st.spinner(f"Loading 7-session outlook for {selected_root}..."):
+            try:
+                ohlc_history = _cached_daily_ohlc_history(selected_symbol, refresh_revision)
+            except Exception:
+                ohlc_history = pd.DataFrame()
             try:
                 ohlc_forecast = _cached_7day_ohlc_forecast(selected_symbol, refresh_revision)
             except Exception as exc:
@@ -2283,7 +2189,6 @@ if interface_mode == "Live Test":
                     "reason": f"{type(exc).__name__}: {exc}",
                 }
 
-        forecast_status = str(ohlc_forecast.get("status", "UNKNOWN")).upper()
         as_of = ohlc_forecast.get("as_of_date")
         expected_reference = latest_completed_nse_session(now_ist.to_pydatetime())
         candidate_target_dates = (
@@ -2308,358 +2213,219 @@ if interface_mode == "Live Test":
             or delivery.get("signal")
             or delivery.get("prediction_status")
             or "UNAVAILABLE"
-        )
-        p_up = pd.to_numeric(
-            delivery.get("prior_close_probability_up", delivery.get("p")),
-            errors="coerce",
-        )
-        active_coverage = pd.to_numeric(delivery.get("feature_coverage"), errors="coerce")
+        ).upper()
+        p_up = pd.to_numeric(delivery.get("prior_close_probability_up", delivery.get("p")), errors="coerce")
         predicted_delivery_close = pd.to_numeric(delivery.get("predicted_price"), errors="coerce")
-        delivery_return_status = str(delivery.get("price_forecast_status") or "RETRAIN_REQUIRED")
+        overall_skill = pd.to_numeric(ohlc_forecast.get("overall_mean_mae_skill_vs_median"), errors="coerce")
+        validation_status = str(ohlc_forecast.get("validation_status") or "NOT_EVALUATED")
+
+        latest_close = (
+            float(pd.to_numeric(ohlc_history["close"], errors="coerce").dropna().iloc[-1])
+            if isinstance(ohlc_history, pd.DataFrame) and not ohlc_history.empty and "close" in ohlc_history.columns
+            else None
+        )
+        d7_close = (
+            float(pd.to_numeric(ohlc_forecast["forecasts"][-1].get("close"), errors="coerce"))
+            if forecast_status == "CALCULATED" and (ohlc_forecast.get("forecasts") or [])
+            else None
+        )
+        d7_delta_pct = ((d7_close - latest_close) / latest_close * 100.0) if (d7_close and latest_close) else None
+
+        st.markdown(
+            f"""
+            <div class="terminal-card {'terminal-card-pos' if direction_signal == 'BUY' else ('terminal-card-neg' if direction_signal == 'SELL' else 'terminal-card-info')}" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.75rem;">
+              <div>
+                <div class="terminal-label">{html.escape(selected_root)} · Delivery 7-Session Outlook</div>
+                <div style="display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;">
+                  {signal_pill_html(direction_signal)}
+                  <span class="pill pill-closed">As of {html.escape(str(as_of or '—'))}</span>
+                  <span class="terminal-sub">{html.escape(validation_status.replace('_', ' ').title())}</span>
+                </div>
+              </div>
+              <div style="min-width:220px;">
+                {render_probability_gauge_html(float(p_up) if pd.notna(p_up) else None, "P(outperform median)")}
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Beta V2 direction", direction_signal)
-        m2.metric("P(outperform median)", f"{float(p_up):.1%}" if pd.notna(p_up) else "—")
-        m3.metric("Active-model coverage", f"{float(active_coverage):.1%}" if pd.notna(active_coverage) else "—")
-        m4.metric(
-            "Beta V2 next close",
-            f"₹{float(predicted_delivery_close):,.2f}" if pd.notna(predicted_delivery_close) else "Not available",
+        m1.metric("Last Close", f"₹{latest_close:,.2f}" if latest_close is not None else "—")
+        m2.metric("Next Close Est.", f"₹{float(predicted_delivery_close):,.2f}" if pd.notna(predicted_delivery_close) else "—")
+        m3.metric(
+            "7-Session Target",
+            f"₹{d7_close:,.2f}" if d7_close is not None else "—",
+            delta=f"{d7_delta_pct:+.2f}%" if d7_delta_pct is not None else None,
         )
-        st.caption(
-            f"Beta V2 status: {delivery.get('prediction_status', 'UNKNOWN')} · "
-            f"reference session: {delivery.get('date') or '—'} · "
-            f"return-head status: {delivery_return_status}"
-        )
-        st.caption(
-            "Beta V2's probability is for outperforming the cross-sectional median next-session return, "
-            "not simply for the stock's absolute price to rise. Numerical closing-price prediction uses a separate return head."
-        )
-        if delivery.get("signal_reason") or delivery.get("reason"):
-            st.caption(str(delivery.get("signal_reason") or delivery.get("reason")))
+        m4.metric("Holdout MAE Skill", f"{float(overall_skill):+.1%}" if pd.notna(overall_skill) else "—")
 
         if ohlc_forecast.get("active_session_target_omitted"):
-            omitted_date = str(ohlc_forecast.get("active_session_target_omitted"))
-            future_count = len(ohlc_forecast.get("forecasts", []) or [])
-            st.info(
-                f"The {omitted_date} session is already underway, so its +1-session OHLC target "
-                f"has been omitted. Showing {future_count} remaining forward session forecast(s), "
-                "using the last completed daily history. After today's completed EOD data is available, "
-                "refresh for a new seven-session outlook."
-            )
+            st.caption(f"Live session ({ohlc_forecast['active_session_target_omitted']}) omitted; showing remaining forward sessions.")
 
         if forecast_status != "CALCULATED":
-            st.error(
-                "Seven-session OHLC forecast is withheld or unavailable. "
-                + str(ohlc_forecast.get("reason") or f"Calculation/data status: {forecast_status}")
-            )
+            st.warning(str(ohlc_forecast.get("reason") or f"7-session OHLC outlook unavailable ({forecast_status})."))
         else:
-            validation = ohlc_forecast.get("validation", []) or []
-            overall_skill = pd.to_numeric(
-                ohlc_forecast.get("overall_mean_mae_skill_vs_median"),
-                errors="coerce",
-            )
-            validation_status = str(ohlc_forecast.get("validation_status") or "NOT_EVALUATED")
-            trade_eligibility = str(ohlc_forecast.get("trade_eligibility") or "NOT_ELIGIBLE")
-            v1, v2, v3, v4 = st.columns(4)
-            v1.metric("History through", str(as_of or "—"))
-            v2.metric("Chronological holdout", f"{ohlc_forecast.get('validation_start', '—')} → {ohlc_forecast.get('validation_end', '—')}")
-            v3.metric("Mean MAE skill vs baseline", f"{float(overall_skill):+.1%}" if pd.notna(overall_skill) else "Unavailable")
-            v4.metric("Validation status", validation_status.replace("_", " "))
-            st.caption(
-                f"Validation prediction dates: {ohlc_forecast.get('validation_start', '—')} → {ohlc_forecast.get('validation_end', '—')} · "
-                f"actual outcomes through: {ohlc_forecast.get('validation_outcome_end', '—')}"
-            )
-            st.caption(
-                f"Calculation: {ohlc_forecast.get('calculation_status', 'UNKNOWN')} · "
-                f"Data: {ohlc_forecast.get('data_status', 'UNKNOWN')} · "
-                f"Trade eligibility: {trade_eligibility.replace('_', ' ')}"
-            )
-            if validation_status != "BASELINE_EDGE_ON_CHRONOLOGICAL_HOLDOUT" or pd.isna(overall_skill) or float(overall_skill) <= 0:
-                st.warning(
-                    "LOW VALIDATION SKILL: the coherent OHLC forecasts did not beat the median-return baseline at every horizon. "
-                    "Values are research estimates only and are not qualified for trading."
-                )
-            else:
-                st.info(
-                    "The coherent OHLC estimates beat the median-return baseline in this single chronological holdout. "
-                    "That is limited historical evidence, not proof of future profitability."
-                )
-            st.warning(
-                "Trading eligibility is blocked pending forward paper-trading validation. "
-                "A successful calculation or one positive holdout is not sufficient for real-money use."
-            )
+            candle_chart = build_delivery_candlestick_forecast_chart(ohlc_history, ohlc_forecast)
+            if candle_chart is not None:
+                st.markdown("#### Price Action & 7-Session Forecast Range")
+                st.altair_chart(candle_chart, width="stretch")
 
             rows = []
-            chart_rows = []
             for index, prediction in enumerate(ohlc_forecast.get("forecasts", []) or []):
                 if index >= len(session_dates):
                     break
                 session_date = session_dates[index]
+                c_val = pd.to_numeric(prediction.get("close"), errors="coerce")
                 skill = pd.to_numeric(prediction.get("mean_mae_skill_vs_median"), errors="coerce")
-                row = {
-                    "Session": f"Day +{prediction.get('horizon', index + 1)}",
-                    "Date": session_date.strftime("%a, %d %b"),
-                    "Open forecast": f"₹{float(prediction['open']):,.2f}",
-                    "High forecast": f"₹{float(prediction['high']):,.2f}",
-                    "Low forecast": f"₹{float(prediction['low']):,.2f}",
-                    "Close forecast": f"₹{float(prediction['close']):,.2f}",
-                    "MAE skill vs baseline": f"{float(skill):+.1%}" if pd.notna(skill) else "—",
-                    "Validation": str(prediction.get("validation_status", "UNKNOWN")).replace("_", " "),
-                }
-                rows.append(row)
-                chart_rows.append({"Session": pd.Timestamp(session_date), "Predicted close": float(prediction["close"])})
+                delta_pct = ((float(c_val) - latest_close) / latest_close * 100.0) if (pd.notna(c_val) and latest_close) else None
+                rows.append({
+                    "Horizon": f"Day +{prediction.get('horizon', index + 1)}",
+                    "Session": session_date.strftime("%a, %d %b"),
+                    "Open": float(prediction["open"]),
+                    "High": float(prediction["high"]),
+                    "Low": float(prediction["low"]),
+                    "Close": float(prediction["close"]),
+                    "Move vs Spot": delta_pct,
+                    "Skill": float(skill) * 100.0 if pd.notna(skill) else None,
+                })
 
             st.dataframe(
                 pd.DataFrame(rows),
                 width="stretch",
                 hide_index=True,
-                height=330,
+                height=min(320, 44 + 35 * max(1, len(rows))),
+                column_config={
+                    "Open": st.column_config.NumberColumn(format="₹%.2f"),
+                    "High": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Low": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Close": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Move vs Spot": st.column_config.NumberColumn(format="%+.2f%%"),
+                    "Skill": st.column_config.NumberColumn(format="%+.1f%%"),
+                },
             )
-            if chart_rows:
-                chart = pd.DataFrame(chart_rows).set_index("Session")
-                st.line_chart(chart, height=220, y_label="Projected close (₹)")
-            st.caption(
-                f"Model: {ohlc_forecast.get('model', '—')} · "
-                f"training samples: {ohlc_forecast.get('training_samples', '—')} · "
-                f"holdout samples: {ohlc_forecast.get('validation_samples', '—')} · "
-                f"purge: {ohlc_forecast.get('purge_sessions', 7)} sessions."
-            )
-            with st.expander("How to read this forecast", expanded=False):
-                st.write(str(ohlc_forecast.get("note", "")))
-                st.write(
-                    "Opening, high, low and closing values are direct model estimates anchored on the latest observed close. "
-                    "Each session has a separate holdout skill check against a training-median baseline. "
-                    "The table is an OHLC forecast, not a broker signal and not a promise of a particular price."
-                )
 
-            st.divider()
-            st.subheader("Rolling-origin OHLC diagnostic")
-            st.caption(
-                "Runs a read-only expanding-window backtest on the selected stock using the NSE session calendar. "
-                "It reports raw versus coherent forecast errors, median-return and previous-close baselines, and "
-                "how often the OHLC correction forces High to equal Close. This audit does not change production."
-            )
-            if st.button("Run rolling-origin OHLC audit", key=f"run_rolling_ohlc_audit::{selected_root}"):
-                with st.spinner(f"Running rolling-origin audit for {selected_root} across historical NSE sessions..."):
-                    try:
-                        audit_history = _cached_daily_ohlc_history(selected_symbol, refresh_revision)
-                        from cross_sectional_daily_ohlc_audit import load_daily_history
-                        calendar_frame, calendar_source = load_daily_history("^NSEI", "900d")
-                        if calendar_frame is None or calendar_frame.empty:
-                            raise RuntimeError("Could not load the NIFTY/NSE session calendar.")
-                        calendar = pd.DatetimeIndex(calendar_frame.index).normalize().unique().sort_values()
-                        audit_report, audit_predictions, audit_metrics = run_rolling_origin_audit(
-                            audit_history, calendar, symbol=selected_root,
-                            min_train_origins=160, step_sessions=5, max_origins=24,
-                            min_evaluation_origins=10,
-                        )
-                        audit_report["calendar_source"] = calendar_source
-                        st.session_state["rolling_ohlc_audit_result"] = {
-                            "symbol": selected_root,
-                            "report": audit_report,
-                            "predictions": audit_predictions,
-                            "metrics": audit_metrics,
-                        }
-                    except Exception as exc:
-                        st.session_state["rolling_ohlc_audit_result"] = {
-                            "symbol": selected_root,
-                            "report": {
-                                "status": "AUDIT_ERROR",
-                                "reason": f"{type(exc).__name__}: {exc}",
-                                "safety": {"read_only": True, "production_model_changed": False, "orders_placed": False},
-                            },
-                            "predictions": pd.DataFrame(),
-                            "metrics": pd.DataFrame(),
-                        }
-
-            audit_state = st.session_state.get("rolling_ohlc_audit_result", {})
-            if isinstance(audit_state, dict) and audit_state.get("symbol") == selected_root:
-                rolling_report = audit_state.get("report", {}) or {}
-                rolling_predictions = audit_state.get("predictions", pd.DataFrame())
-                rolling_metrics = audit_state.get("metrics", pd.DataFrame())
-                st.markdown("**Rolling-origin results**")
-                if rolling_report.get("status") == "COMPLETE":
-                    summary = rolling_report.get("aggregate_close_metric", {}) or {}
-                    a1, a2, a3, a4 = st.columns(4)
-                    a1.metric("Out-of-sample origins", str(rolling_report.get("rolling_origin_count", 0)))
-                    a2.metric("Close MAE · model", f"{float(summary.get('coherent_mae_bps', float('nan'))):.1f} bps")
-                    a3.metric("Close MAE · median baseline", f"{float(summary.get('median_baseline_mae_bps', float('nan'))):.1f} bps")
-                    a4.metric("Close directional accuracy", f"{float(summary.get('coherent_directional_accuracy_pct', float('nan'))):.1f}%")
-                    st.caption(
-                        f"Latest forecast origin evaluated: {rolling_report.get('latest_forecast_origin_date', '—')} · "
-                        f"Latest actual target scored: {rolling_report.get('latest_evaluated_target_date', '—')}"
-                    )
-                elif rolling_report.get("status"):
-                    st.warning(
-                        f"Audit status: {str(rolling_report.get('status')).replace('_', ' ')}. "
-                        + str(rolling_report.get("reason", "More usable history/origins may be required."))
-                    )
-                correction = rolling_report.get("coherence_corrections", {}) or {}
-                if correction:
-                    st.caption(
-                        "OHLC coherence: "
-                        f"High=Close after correction in {float(correction.get('high_equals_close_after_coherence_pct', 0)):.1f}% of origin/horizon rows; "
-                        f"raw High below raw Close in {float(correction.get('raw_high_below_close_pct', 0)):.1f}%; "
-                        f"high corrected {correction.get('rows_high_corrected', 0)} times, "
-                        f"low corrected {correction.get('rows_low_corrected', 0)} times."
-                    )
-                if not rolling_metrics.empty:
-                    st.dataframe(rolling_metrics, width="stretch", hide_index=True, height=360)
-                    st.download_button(
-                        "Download rolling-origin metrics CSV",
-                        data=rolling_metrics.to_csv(index=False).encode("utf-8"),
-                        file_name=f"{selected_root.lower()}_rolling_ohlc_metrics.csv",
-                        mime="text/csv",
-                        key=f"download_rolling_ohlc_metrics::{selected_root}",
-                    )
-                if not rolling_predictions.empty:
-                    detail_columns = [
-                        "origin_date", "target_date", "horizon", "anchor_close",
-                        "actual_close_price", "raw_close_forecast_price", "coherent_close_forecast_price",
-                        "actual_high_price", "raw_high_forecast_price", "coherent_high_forecast_price",
-                        "high_corrected", "high_equals_close_after_coherence", "raw_high_below_close",
-                    ]
-                    st.dataframe(
-                        rolling_predictions[[col for col in detail_columns if col in rolling_predictions.columns]],
-                        width="stretch", hide_index=True, height=300,
-                    )
-                    st.download_button(
-                        "Download rolling-origin prediction details CSV",
-                        data=rolling_predictions.to_csv(index=False).encode("utf-8"),
-                        file_name=f"{selected_root.lower()}_rolling_ohlc_predictions.csv",
-                        mime="text/csv",
-                        key=f"download_rolling_ohlc_predictions::{selected_root}",
-                    )
+            with st.expander("Advanced model audit & rolling backtest", expanded=False):
                 st.caption(
-                    "Evaluation only: all issue dates are refit with a seven-session label purge. "
-                    "No production model, ledger, or trading eligibility setting is changed."
+                    f"Model: {ohlc_forecast.get('model', '—')} · "
+                    f"Holdout: {ohlc_forecast.get('validation_start', '—')} → {ohlc_forecast.get('validation_end', '—')} · "
+                    f"Eligibility: {str(ohlc_forecast.get('trade_eligibility') or 'NOT_ELIGIBLE').replace('_', ' ')}"
                 )
+                if st.button("Run rolling-origin OHLC audit", key=f"run_rolling_ohlc_audit::{selected_root}"):
+                    with st.spinner(f"Running rolling-origin audit for {selected_root}..."):
+                        try:
+                            audit_history = _cached_daily_ohlc_history(selected_symbol, refresh_revision)
+                            from cross_sectional_daily_ohlc_audit import load_daily_history
+                            calendar_frame, calendar_source = load_daily_history("^NSEI", "900d")
+                            if calendar_frame is None or calendar_frame.empty:
+                                raise RuntimeError("Could not load NIFTY session calendar.")
+                            calendar = pd.DatetimeIndex(calendar_frame.index).normalize().unique().sort_values()
+                            audit_report, audit_predictions, audit_metrics = run_rolling_origin_audit(
+                                audit_history, calendar, symbol=selected_root,
+                                min_train_origins=160, step_sessions=5, max_origins=24,
+                                min_evaluation_origins=10,
+                            )
+                            audit_report["calendar_source"] = calendar_source
+                            st.session_state["rolling_ohlc_audit_result"] = {
+                                "symbol": selected_root,
+                                "report": audit_report,
+                                "predictions": audit_predictions,
+                                "metrics": audit_metrics,
+                            }
+                        except Exception as exc:
+                            st.session_state["rolling_ohlc_audit_result"] = {
+                                "symbol": selected_root,
+                                "report": {"status": "AUDIT_ERROR", "reason": f"{type(exc).__name__}: {exc}"},
+                                "predictions": pd.DataFrame(),
+                                "metrics": pd.DataFrame(),
+                            }
+
+                audit_state = st.session_state.get("rolling_ohlc_audit_result", {})
+                if isinstance(audit_state, dict) and audit_state.get("symbol") == selected_root:
+                    rolling_report = audit_state.get("report", {}) or {}
+                    rolling_predictions = audit_state.get("predictions", pd.DataFrame())
+                    rolling_metrics = audit_state.get("metrics", pd.DataFrame())
+                    if rolling_report.get("status") == "COMPLETE":
+                        summary = rolling_report.get("aggregate_close_metric", {}) or {}
+                        a1, a2, a3, a4 = st.columns(4)
+                        a1.metric("Origins", str(rolling_report.get("rolling_origin_count", 0)))
+                        a2.metric("Model MAE", f"{float(summary.get('coherent_mae_bps', float('nan'))):.1f} bps")
+                        a3.metric("Baseline MAE", f"{float(summary.get('median_baseline_mae_bps', float('nan'))):.1f} bps")
+                        a4.metric("Dir Accuracy", f"{float(summary.get('coherent_directional_accuracy_pct', float('nan'))):.1f}%")
+                    elif rolling_report.get("status"):
+                        st.warning(f"Audit status: {rolling_report.get('status')} — {rolling_report.get('reason', '')}")
+                    if not rolling_metrics.empty:
+                        st.dataframe(rolling_metrics, width="stretch", hide_index=True, height=280)
+                    if not rolling_predictions.empty:
+                        st.download_button(
+                            "Download audit CSV",
+                            data=rolling_predictions.to_csv(index=False).encode("utf-8"),
+                            file_name=f"{selected_root.lower()}_rolling_ohlc_predictions.csv",
+                            mime="text/csv",
+                            key=f"download_rolling_ohlc_predictions::{selected_root}",
+                        )
 
     else:
-        st.subheader(f"{selected_root} · Intraday 5-minute signal desk" if selected_root else "Intraday 5-minute signal desk")
-        st.caption(
-            "Predictions are generated every 5 minutes by Cloud Run and persisted to Google Drive "
-            "(with GitHub post-close reconciliation). This dashboard reads stored forecasts without running on-demand intraday inference."
-        )
-
-
-        auto_refresh = st.checkbox(
-            "Auto-refresh this stock every 60 seconds",
-            value=True,
-            key=f"intraday_auto_refresh::{selected_root or 'none'}",
-            help="Refreshes the persisted Cloud Run / Google Drive 5-minute prediction record during regular NSE market hours.",
-        )
         if not selected_symbol:
             st.stop()
-        if not market_open:
-            st.info("NSE market is closed. The latest persisted 5-minute Cloud Run / Drive prediction remains shown below.")
+        top_l, top_r = st.columns([3.0, 1.2])
+        top_l.markdown(f"#### {selected_root} · Intraday 5-Minute Desk")
+        auto_refresh = top_r.toggle(
+            "Auto-refresh (60s)",
+            value=True,
+            key=f"intraday_auto_refresh::{selected_root or 'none'}",
+        )
+
         @st.fragment(run_every="60s" if auto_refresh and market_open else None, key="selected_intraday_prediction_panel")
         def _render_selected_intraday_panel():
             snapshot = _cached_latest_all_nse_5m_snapshot(refresh_revision)
-            slot_predictions = _cached_all_nse_session_close_predictions(
-                selected_root, refresh_revision
-            )
+            slot_predictions = _cached_all_nse_session_close_predictions(selected_root, refresh_revision)
+            try:
+                intraday_bars, _ = _live_5m_price_frame(selected_symbol, force_refresh=bool(refresh_revision))
+            except Exception:
+                intraday_bars = pd.DataFrame()
+
             if snapshot.get("status") != "OK":
-                st.warning(
-                    "No persisted five-minute snapshot is available from Cloud Run/Drive: "
-                    + str(snapshot.get("reason") or snapshot.get("status"))
-                )
-                # Still show per-slot predictions if any exist.
+                st.warning(str(snapshot.get("reason") or snapshot.get("status")))
                 if slot_predictions.get("status") == "OK" and slot_predictions.get("slots"):
                     _render_slot_predictions_table(slot_predictions, selected_root)
                 return
             rows = snapshot.get("rows")
             if not isinstance(rows, pd.DataFrame) or rows.empty:
-                st.warning("The latest persisted snapshot contains no symbol rows.")
+                st.warning("Latest 5-minute snapshot has no symbol rows.")
                 if slot_predictions.get("status") == "OK" and slot_predictions.get("slots"):
                     _render_slot_predictions_table(slot_predictions, selected_root)
                 return
-            symbol_rows = rows.loc[
-                rows["symbol"].astype(str).str.upper().eq(selected_root.upper())
-            ]
+            symbol_rows = rows.loc[rows["symbol"].astype(str).str.upper().eq(selected_root.upper())]
             if symbol_rows.empty:
-                st.warning(f"{selected_root} is not present in the latest persisted five-minute snapshot.")
+                st.info(f"{selected_root} is not in the latest 5-minute universe snapshot.")
                 if slot_predictions.get("status") == "OK" and slot_predictions.get("slots"):
                     _render_slot_predictions_table(slot_predictions, selected_root)
                 return
+
             row = symbol_rows.iloc[0]
-            cycle_value = snapshot.get("cycle_minute_ist")
-            cycle_ts = pd.to_datetime(cycle_value, errors="coerce")
+            cycle_ts = pd.to_datetime(snapshot.get("cycle_minute_ist"), errors="coerce")
             if pd.isna(cycle_ts):
-                st.warning("The prediction cycle timestamp is missing or invalid.")
-                if slot_predictions.get("status") == "OK" and slot_predictions.get("slots"):
-                    _render_slot_predictions_table(slot_predictions, selected_root)
+                st.warning("Prediction cycle timestamp missing.")
                 return
             cycle_ts = cycle_ts.tz_localize("Asia/Kolkata") if cycle_ts.tzinfo is None else cycle_ts.tz_convert("Asia/Kolkata")
-            age_seconds = max(0.0, (pd.Timestamp.now(tz="Asia/Kolkata") - cycle_ts).total_seconds())
-            prediction_manifest = snapshot.get("prediction_manifest") or {}
-            prediction_file_stored = snapshot.get("prediction_file_stored") is True
-            manifest_status = str(prediction_manifest.get("status") or "").upper()
-            link_status = str(row.get("prediction_snapshot_link_status") or "")
-            prediction_status = str(row.get("prediction_status") or "").upper()
-            prediction_ready = _stored_prediction_is_ready(row)
             slots_behind = int(snapshot.get("slots_behind") or 0)
             now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
-            freshness = classify_cycle_status(
-                now_ist,
-                cycle_ts,
-                slots_behind,
-                _last_completed_nse_session(now_ist),
-            )
-            cycle_caption = (
-                "Intraday prediction cycle · Cloud Run → Google Drive "
-                "(GitHub compiles the post-close audit) · "
-                f"{cycle_ts.strftime('%d %b %Y %H:%M:%S')} IST · "
-                f"age: {age_seconds / 60:.1f} min"
-            )
-            if slots_behind:
-                cycle_caption += (
-                    f" · {slots_behind} slot(s) behind the newest quote cycle"
-                    f" ({snapshot.get('newest_snapshot_cycle_minute') or 'unknown'})"
-                )
-            if freshness.is_final:
-                cycle_caption += " · Final cycle for the last completed session"
-            st.caption(cycle_caption)
-            if freshness.status == LIVE_STALE:
-                st.warning(
-                    "The intraday prediction pipeline is stalled: the newest fully persisted cycle is "
-                    f"{slots_behind} slot(s) behind the newest quote snapshot "
-                    f"(limit {PREDICTION_CYCLE_LOOKBACK_SLOTS}). No local inference fallback is used."
-                )
-                if slot_predictions.get("status") == "OK" and slot_predictions.get("slots"):
-                    _render_slot_predictions_table(slot_predictions, selected_root)
-                return
-            if freshness.status == NO_CYCLE_FOR_SESSION:
-                st.warning(
-                    "The last completed NSE session produced no complete prediction cycle "
-                    "(no snapshot with a stored prediction). No local inference fallback is used."
-                )
-                if slot_predictions.get("status") == "OK" and slot_predictions.get("slots"):
-                    _render_slot_predictions_table(slot_predictions, selected_root)
-                return
-            if freshness.status == LIVE_DELAYED:
-                st.caption(
-                    f"Note: the prediction pipeline is {slots_behind} slot(s) behind; "
-                    "showing the newest fully persisted prediction. No local inference fallback is used."
-                )
-            if not prediction_ready:
-                st.caption(
-                    "Note: the latest cycle row is not fully stored/linked; "
-                    "the per-slot table below is the authoritative view."
-                )
+            freshness = classify_cycle_status(now_ist, cycle_ts, slots_behind, _last_completed_nse_session(now_ist))
 
-            # ---- Latest cycle signal / P(up) / forecast price ----
+            if freshness.status in {LIVE_STALE, NO_CYCLE_FOR_SESSION}:
+                st.warning(f"Intraday pipeline status: {freshness.status.replace('_', ' ')}")
+                if slot_predictions.get("status") == "OK" and slot_predictions.get("slots"):
+                    _render_slot_predictions_table(slot_predictions, selected_root)
+                return
+
             signal = str(row.get("signal") or "HOLD").upper()
             probability = pd.to_numeric(
-                row.get("probability_up_session_close")
-                if row.get("probability_up_session_close") is not None
-                else row.get("probability_up_30m"),
+                row.get("probability_up_session_close") if row.get("probability_up_session_close") is not None else row.get("probability_up_30m"),
                 errors="coerce",
             )
             expected_return = pd.to_numeric(
-                row.get("expected_return_session_close")
-                if row.get("expected_return_session_close") is not None
-                else row.get("expected_return_30m"),
+                row.get("expected_return_session_close") if row.get("expected_return_session_close") is not None else row.get("expected_return_30m"),
                 errors="coerce",
             )
             reference_price = pd.to_numeric(row.get("actual_market_value"), errors="coerce")
@@ -2667,34 +2433,24 @@ if interface_mode == "Live Test":
                 float(reference_price) * (1.0 + float(expected_return))
                 if pd.notna(reference_price) and pd.notna(expected_return) else np.nan
             )
-            signal_pill_cls = (
-                "pill-buy" if signal == "BUY"
-                else ("pill-sell" if signal == "SELL" else "pill-hold")
-            )
-            card_accent_cls = (
-                "terminal-card-pos" if signal == "BUY"
-                else ("terminal-card-neg" if signal == "SELL" else "terminal-card-info")
-            )
             freshness_badge_cls = "pill-live" if market_open and not freshness.is_final else "pill-closed"
-            freshness_badge_text = (
-                "FINAL SESSION CYCLE" if freshness.is_final
-                else (str(freshness.status).replace("_", " "))
-            )
+            freshness_badge_text = "FINAL CYCLE" if freshness.is_final else str(freshness.status).replace("_", " ")
             exp_ret_str = f"{float(expected_return):+.2%}" if pd.notna(expected_return) else "—"
-            exp_ret_cls = (
-                "text-pos" if (pd.notna(expected_return) and float(expected_return) > 0)
-                else ("text-neg" if (pd.notna(expected_return) and float(expected_return) < 0) else "text-muted")
-            )
+            exp_ret_cls = "text-pos" if (pd.notna(expected_return) and float(expected_return) > 0) else ("text-neg" if (pd.notna(expected_return) and float(expected_return) < 0) else "text-muted")
+
             st.markdown(
                 f"""
-                <div class="terminal-card {card_accent_cls}" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.75rem;">
+                <div class="terminal-card {'terminal-card-pos' if signal == 'BUY' else ('terminal-card-neg' if signal == 'SELL' else 'terminal-card-info')}" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.75rem;">
                   <div>
-                    <div class="terminal-label">{selected_root} · 5-Minute Session-Close Model</div>
-                    <div style="display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;">
-                      <span class="pill {signal_pill_cls}">{signal}</span>
+                    <div class="terminal-label">{html.escape(selected_root)} · 5-Minute Session-Close Signal</div>
+                    <div style="display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;">
+                      {signal_pill_html(signal)}
                       <span class="pill {freshness_badge_cls}">{freshness_badge_text}</span>
-                      <span class="terminal-sub">Cycle: {cycle_ts.strftime('%d %b %Y %H:%M IST')}</span>
+                      <span class="terminal-sub">{cycle_ts.strftime('%d %b %Y %H:%M IST')} · {html.escape(str(row.get('model_version') or 'champion'))}</span>
                     </div>
+                  </div>
+                  <div style="min-width:210px;">
+                    {render_probability_gauge_html(float(probability) if pd.notna(probability) else None, "P(up) to 15:30 Close")}
                   </div>
                   <div style="text-align:right;">
                     <div class="terminal-label">Expected Close Move</div>
@@ -2704,31 +2460,24 @@ if interface_mode == "Live Test":
                 """,
                 unsafe_allow_html=True,
             )
+
             p1, p2, p3, p4 = st.columns(4)
             p1.metric("Snapshot LTP", f"₹{float(reference_price):,.2f}" if pd.notna(reference_price) else "—")
-            p2.metric("Signal · session close", signal)
-            p3.metric("P(up) · close", f"{float(probability):.1%}" if pd.notna(probability) else "—")
-            p4.metric(
-                "Target close",
-                f"₹{predicted_price:,.2f}" if pd.notna(predicted_price) else "Unavailable",
-                delta=f"{float(expected_return):+.2%}" if pd.notna(expected_return) else None,
-            )
-            target_ts = pd.to_datetime(row.get("forecast_target_timestamp_utc"), errors="coerce", utc=True)
-            details = {
-                "Prediction cycle (IST)": cycle_ts.strftime("%Y-%m-%d %H:%M:%S"),
-                "Forecast target (IST)": target_ts.tz_convert("Asia/Kolkata").strftime("%Y-%m-%d %H:%M:%S") if pd.notna(target_ts) else "—",
-                "Signal": signal,
-                "Prediction status": str(row.get("prediction_status") or "—"),
-                "Expected return": f"{float(expected_return):+.2%}" if pd.notna(expected_return) else "—",
-                "Model version": str(row.get("model_version") or "—"),
-                "Data readiness": row.get("data_readiness_score"),
-                "Snapshot link": str(row.get("prediction_snapshot_link_status") or "—"),
-            }
-            st.dataframe(pd.DataFrame([details]), width="stretch", hide_index=True)
+            p2.metric("Target Close", f"₹{predicted_price:,.2f}" if pd.notna(predicted_price) else "—", delta=exp_ret_str if pd.notna(expected_return) else None)
+            p3.metric("P(up) · Close", f"{float(probability):.1%}" if pd.notna(probability) else "—")
+            readiness_v = pd.to_numeric(row.get("data_readiness_score"), errors="coerce")
+            p4.metric("Data Readiness", f"{float(readiness_v):.0%}" if pd.notna(readiness_v) else "—")
 
-            # ---- Accuracy: compare latest persisted prediction to actual session close ----
+            px_chart = build_intraday_price_chart(
+                intraday_bars,
+                target_close=float(predicted_price) if pd.notna(predicted_price) else None,
+                signal=signal,
+            )
+            if px_chart is not None:
+                st.markdown("#### Live Price Action vs Session Target")
+                st.altair_chart(px_chart, width="stretch")
+
             target_ts = pd.to_datetime(row.get("forecast_target_timestamp_utc"), errors="coerce", utc=True)
-            now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
             target_reached = pd.notna(target_ts) and target_ts.tz_convert("Asia/Kolkata") < now_ist
             if target_reached and pd.notna(reference_price) and reference_price > 0:
                 target_date = target_ts.tz_convert("Asia/Kolkata").date()
@@ -2747,44 +2496,22 @@ if interface_mode == "Live Test":
                             actual_close = float(on_or_before["close"].iloc[-1])
                             actual_return = (actual_close - reference_price) / reference_price
                             pred_return = float(expected_return) if pd.notna(expected_return) else np.nan
-                            pred_price = float(predicted_price) if pd.notna(predicted_price) else np.nan
                             abs_error = (actual_return - pred_return) if pd.notna(pred_return) else np.nan
-                            direction_correct = (
-                                (actual_return > 0) == (pred_return > 0)
-                            ) if pd.notna(pred_return) else None
+                            direction_correct = ((actual_return > 0) == (pred_return > 0)) if pd.notna(pred_return) else None
+                            st.markdown("#### Completed Session Accuracy")
                             a1, a2, a3, a4 = st.columns(4)
-                            a1.metric("Actual close", f"₹{actual_close:,.2f}")
-                            a2.metric("Actual return", f"{actual_return:+.2%}")
-                            a3.metric("Return error", f"{abs_error:+.2%}" if pd.notna(abs_error) else "—")
-                            a4.metric("Direction", "✓" if direction_correct else ("✗" if direction_correct is False else "—"))
-                            st.caption(
-                                f"Accuracy vs {target_date}: predicted {pred_return:+.2%} → actual {actual_return:+.2%} "
-                                f"(error {abs_error:+.2%}, reference ₹{reference_price:,.2f}, close ₹{actual_close:,.2f})."
-                            )
-                        else:
-                            st.caption(f"Accuracy: no close data on/before {target_date} for {selected_root}.")
-                    else:
-                        st.caption(f"Accuracy: no history returned for {selected_root}.")
-                except Exception as exc:
-                    st.caption(f"Accuracy check unavailable: {type(exc).__name__}: {exc}")
-            elif target_reached:
-                st.caption("Accuracy: reference price unavailable; cannot compute actual return.")
-            else:
-                target_label = (
-                    target_ts.tz_convert("Asia/Kolkata").strftime("%d %b %Y %H:%M IST")
-                    if pd.notna(target_ts)
-                    else "—"
-                )
-                st.caption(f"Accuracy pending — session-close target {target_label} not yet reached.")
+                            a1.metric("Actual Close", f"₹{actual_close:,.2f}")
+                            a2.metric("Actual Return", f"{actual_return:+.2%}")
+                            a3.metric("Return Error", f"{abs_error:+.2%}" if pd.notna(abs_error) else "—")
+                            a4.metric("Direction", "✓ Hit" if direction_correct else ("✗ Miss" if direction_correct is False else "—"))
+                except Exception:
+                    pass
 
-            # ---- Per-slot session-close predictions (all remaining 5-min slots) ----
-            _render_slot_predictions_table(slot_predictions, selected_root)
+            if slot_predictions.get("status") == "OK" and slot_predictions.get("slots"):
+                _render_slot_predictions_table(slot_predictions, selected_root)
 
         _render_selected_intraday_panel()
 
-    st.caption(
-        "Decision-support only · no orders are placed · the model may abstain when data or validation is inadequate."
-    )
     st.stop()
 
 

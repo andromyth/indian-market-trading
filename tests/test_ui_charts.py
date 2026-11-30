@@ -1,0 +1,89 @@
+"""Tests for interactive Altair chart builders and trading-desk UI components."""
+from __future__ import annotations
+
+import pandas as pd
+
+import ui_charts
+
+
+def test_delivery_candlestick_forecast_chart_builds_valid_spec():
+    dates = pd.date_range("2026-10-01", periods=20, freq="B", tz="Asia/Kolkata")
+    hist = pd.DataFrame(
+        {
+            "open": [100.0 + i for i in range(20)],
+            "high": [103.0 + i for i in range(20)],
+            "low": [98.5 + i for i in range(20)],
+            "close": [101.2 + i for i in range(20)],
+        },
+        index=dates,
+    )
+    forecast = {
+        "status": "CALCULATED",
+        "target_sessions": ["2026-10-29", "2026-10-30"],
+        "forecasts": [
+            {"horizon": 1, "open": 121.0, "high": 124.0, "low": 119.5, "close": 122.5},
+            {"horizon": 2, "open": 122.5, "high": 125.0, "low": 121.0, "close": 124.0},
+        ],
+    }
+
+    chart = ui_charts.build_delivery_candlestick_forecast_chart(hist, forecast)
+    assert chart is not None
+    spec = chart.to_dict()
+    assert "layer" in spec
+    assert len(spec["layer"]) == 5
+
+
+def test_intraday_price_and_slot_charts_handle_valid_and_empty_inputs():
+    assert ui_charts.build_intraday_price_chart(pd.DataFrame()) is None
+    assert ui_charts.build_slot_trajectory_chart([]) is None
+
+    times = pd.date_range("2026-11-27 09:15", periods=15, freq="5min", tz="Asia/Kolkata")
+    bars = pd.DataFrame({"close": [820.0 + i * 0.5 for i in range(15)]}, index=times)
+    px_chart = ui_charts.build_intraday_price_chart(bars, target_close=835.0, signal="BUY")
+    assert px_chart is not None
+    assert len(px_chart.to_dict()["layer"]) == 2
+
+    slots = [
+        {"slot_label": "09:20 IST", "prediction": {"expected_return": 0.012, "probability_up": 0.61, "signal": "BUY"}},
+        {"slot_label": "09:25 IST", "prediction": {"expected_return": -0.004, "probability_up": 0.46, "signal": "HOLD"}},
+    ]
+    slot_chart = ui_charts.build_slot_trajectory_chart(slots)
+    assert slot_chart is not None
+    assert len(slot_chart.to_dict()["layer"]) == 2
+
+
+def test_breadth_buzz_and_portfolio_charts_serialize_cleanly():
+    breadth = ui_charts.build_market_breadth_chart(
+        pd.DataFrame({"signal": ["BUY", "BUY", "HOLD", "SELL"]})
+    )
+    assert breadth is not None and "mark" in breadth.to_dict()
+
+    buzz = ui_charts.build_watchlist_buzz_chart(
+        [{"symbol": "RELIANCE.NS", "mention_count": 8, "source_count": 4}]
+    )
+    assert buzz is not None and "mark" in buzz.to_dict()
+
+    pos = pd.DataFrame(
+        [
+            {"Symbol": "SBIN", "Position": "LONG", "Long market value": 15000.0, "Short liability": 0.0},
+            {"Symbol": "TCS", "Position": "SHORT", "Long market value": 0.0, "Short liability": 12000.0},
+        ]
+    )
+    alloc = ui_charts.build_portfolio_allocation_chart(pos)
+    assert alloc is not None and "mark" in alloc.to_dict()
+
+    curve = ui_charts.build_realised_equity_curve_chart(
+        [{"id": 1, "symbol": "SBIN", "side": "BUY", "gross": 8200.0, "charges": 12.5, "timestamp_ist": "2026-11-27T10:00:00+05:30"}],
+        100_000.0,
+    )
+    assert curve is not None and "mark" in curve.to_dict()
+
+
+def test_app_has_no_clutter_or_1m_regressions():
+    from pathlib import Path
+
+    app_text = Path(__file__).resolve().parents[1].joinpath("app.py").read_text(encoding="utf-8")
+    assert "Intraday · 5 minute" in app_text
+    assert "5-minute Intraday signals" in app_text
+    assert "How to read this forecast" not in app_text
+    assert "Intraday · 1 minute" not in app_text

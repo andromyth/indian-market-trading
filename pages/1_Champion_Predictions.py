@@ -16,6 +16,7 @@ import streamlit as st
 
 from persistent_store import GoogleDriveStore
 from prediction_universe import authoritative_roster
+from ui_charts import build_market_breadth_chart, inject_terminal_theme_css, signal_pill_html
 
 GITHUB_REPO = os.getenv("GITHUB_REPO", "andromyth/indian-market-trading")
 RETRAIN_WORKFLOW = "retrain_to_close.yml"
@@ -181,47 +182,39 @@ def _dispatch_github_workflow(workflow_file: str, inputs: dict[str, str]) -> tup
     return False, f"HTTP {resp.status_code}: {resp.text[:300]}"
 
 
-st.set_page_config(page_title="Champion predictions", layout="wide")
-st.title("To-close champion · predictions")
-st.caption(
-    "Nightly-trained to-close model applied to the authoritative 500-symbol roster. "
-    "Signals are emitted only when expected return clears the configured cost edge."
+st.set_page_config(page_title="Champion Screener · NSE", page_icon="⚡", layout="wide")
+inject_terminal_theme_css()
+st.markdown(
+    """
+    <div class="trading-hero">
+      <div>
+        <div class="trading-eyebrow">ALL-NSE 500-Symbol Screener</div>
+        <div class="trading-title">To-Close <span style="color:#5eead4">Champion Signals</span></div>
+        <div class="trading-subtitle">Nightly champion predictions ranked by expected session-close move</div>
+      </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
 
 refresh_col, slots_col = st.columns([1, 3])
 with refresh_col:
-    if st.button("Refresh", key="champion_prediction_refresh"):
+    if st.button("↻ Refresh", key="champion_prediction_refresh", type="primary", use_container_width=True):
         _load_predictions.clear()
         _load_champion.clear()
         st.rerun()
 with slots_col:
-    slots = st.slider("Five-minute slots to load", 1, 24, 6)
+    slots = st.slider("5-minute slots", 1, 24, 6)
 
-st.divider()
-with st.expander("Manual model operations", expanded=False):
-    st.caption(
-        "Nightly retraining runs on a schedule (20:15 IST weekdays) and promotion is manual. "
-        "Use these buttons to trigger them on demand. Retraining builds a Docker image and runs "
-        "on Cloud Run; it can take 20–60 minutes."
-    )
-    op_col1, op_col2, op_col3 = st.columns([1, 1, 3])
+with st.expander("Admin: Retrain & Promote", expanded=False):
+    op_col1, op_col2 = st.columns([1, 1])
     with op_col1:
-        retrain_pressed = st.button("Run manual retrain", key="champion_manual_retrain")
+        retrain_pressed = st.button("Run manual retrain", key="champion_manual_retrain", use_container_width=True)
     with op_col2:
-        promote_pressed = st.button("Promote latest candidate", key="champion_manual_promote")
-    with op_col3:
-        st.caption("Retrain publishes a candidate; promotion moves it to the live champion.")
+        promote_pressed = st.button("Promote latest candidate", key="champion_manual_promote", use_container_width=True)
 
-    drive_only = st.checkbox(
-        "Drive-only retrain (skip same-day provider backfill, keep Cloud Run free)",
-        value=True,
-        key="champion_retrain_drive_only",
-    )
-    allow_stale = st.checkbox(
-        "Train even if a 5-minute slot is missing (use stored archive as-is)",
-        value=True,
-        key="champion_retrain_allow_stale",
-    )
+    drive_only = st.checkbox("Drive-only retrain", value=True, key="champion_retrain_drive_only")
+    allow_stale = st.checkbox("Allow incomplete 5m archive", value=True, key="champion_retrain_allow_stale")
 
     if retrain_pressed or promote_pressed:
         workflow = PROMOTE_WORKFLOW if promote_pressed else RETRAIN_WORKFLOW
@@ -242,79 +235,83 @@ with st.expander("Manual model operations", expanded=False):
         )
         ok, info = _dispatch_github_workflow(workflow, inputs)
         if ok:
-            st.success(f"{label} workflow dispatched. Watch progress at: {info}")
+            st.success(f"{label} dispatched: {info}")
         else:
             st.error(f"{label} failed: {info}")
 
 champion = _load_champion()
 if champion:
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Version", str(champion.get("version") or "—"))
-    c2.metric("Trained through", str(champion.get("trained_through") or "—"))
-    c3.metric("Pass streak", str(champion.get("pass_streak") or "—"))
+    c1.metric("Champion Version", str(champion.get("version") or "—"))
+    c2.metric("Trained Through", str(champion.get("trained_through") or "—"))
+    c3.metric("Pass Streak", str(champion.get("pass_streak") or "—"))
     c4.metric("Serving", "ACTIVE" if champion.get("active") else "HOLD")
-    with st.expander("Champion metadata", expanded=False):
-        st.json(champion)
 else:
     st.info("No champion pointer found in Drive yet.")
 
-with st.spinner("Reading the latest predictions from Drive…"):
+with st.spinner("Loading predictions..."):
     predictions = _load_predictions(slots)
 
 if predictions.empty:
-    st.info("No to-close prediction rows are available in Drive yet.")
+    st.info("No to-close prediction rows available in Drive yet.")
     st.stop()
 
 latest_slot = sorted(predictions["slot"].astype(str).unique())[-1]
 latest = predictions.loc[predictions["slot"] == latest_slot].copy()
 
 m1, m2, m3, m4 = st.columns(4)
-m1.metric("Latest slot", latest_slot)
-m2.metric("Symbols predicted", f"{len(latest):,}")
-m3.metric("BUY signals", int((latest.get("signal", pd.Series(dtype=str)) == "BUY").sum()))
-m4.metric("SELL signals", int((latest.get("signal", pd.Series(dtype=str)) == "SELL").sum()))
+m1.metric("Latest Slot", latest_slot)
+m2.metric("Symbols Scanned", f"{len(latest):,}")
+m3.metric("BUY Signals", int((latest.get("signal", pd.Series(dtype=str)) == "BUY").sum()))
+m4.metric("SELL Signals", int((latest.get("signal", pd.Series(dtype=str)) == "SELL").sum()))
 
-roster_count = len(authoritative_roster())
-if roster_count and len(latest) < roster_count:
-    st.warning(f"{roster_count - len(latest):,} of {roster_count:,} roster symbols have no row in this slot.")
+breadth = build_market_breadth_chart(latest)
+if breadth is not None:
+    st.altair_chart(breadth, width="stretch")
 
-search = st.text_input("Find symbol", key="champion_pred_search").strip().upper()
-signal_filter = st.selectbox(
-    "Signal", ["All", "BUY", "SELL", "HOLD"], key="champion_signal_filter"
-)
-serving_filter = st.selectbox(
-    "Serving mode", ["All"] + sorted(predictions["model_serving_mode"].dropna().astype(str).unique().tolist())
-    if "model_serving_mode" in predictions else ["All"],
-    key="champion_serving_filter",
-)
+f1, f2 = st.columns([1.4, 2.0])
+search = f1.text_input("Search symbol", key="champion_pred_search", placeholder="e.g. RELIANCE, SBIN").strip().upper()
+signal_filter = f2.segmented_control(
+    "Signal filter", ["All", "BUY", "SELL", "HOLD"], default="All", key="champion_signal_filter", label_visibility="collapsed", width="stretch"
+) or "All"
+
 view = latest.copy()
 if search:
     view = view.loc[view["symbol"].astype(str).str.contains(search, regex=False)]
 if signal_filter != "All" and "signal" in view:
     view = view.loc[view["signal"] == signal_filter]
-if serving_filter != "All" and "model_serving_mode" in view:
-    view = view.loc[view["model_serving_mode"] == serving_filter]
 
-columns = [
-    "symbol", "signal", "probability_up_session_close", "expected_return_session_close",
-    "confidence", "prediction_status", "model_serving_mode", "model_target",
-    "model_coverage_symbols", "data_readiness_score", "signal_min_edge",
-    "forecast_target_timestamp_utc", "model_version",
-]
-# Filter to columns that exist in the frame and de-duplicate while preserving
-# order. A duplicated name here used to produce a duplicate-column frame that
-# pyarrow rejected with ``Duplicate column names found`` when rendering the
-# dataframe.
-columns = list(dict.fromkeys(c for c in columns if c in view.columns))
-if "expected_return_session_close" in columns:
-    view = view.sort_values("expected_return_session_close", ascending=False)
-st.dataframe(view[columns], width="stretch", hide_index=True, height=640)
+screener = pd.DataFrame({"Symbol": view["symbol"]})
+if "signal" in view:
+    screener["Signal"] = view["signal"]
+if "probability_up_session_close" in view:
+    screener["P(up)"] = pd.to_numeric(view["probability_up_session_close"], errors="coerce") * 100.0
+if "expected_return_session_close" in view:
+    screener["Exp. Move (%)"] = pd.to_numeric(view["expected_return_session_close"], errors="coerce") * 100.0
+if "data_readiness_score" in view:
+    screener["Readiness (%)"] = pd.to_numeric(view["data_readiness_score"], errors="coerce") * 100.0
+if "prediction_status" in view:
+    screener["Status"] = view["prediction_status"]
+if "Exp. Move (%)" in screener:
+    screener = screener.sort_values("Exp. Move (%)", ascending=False, na_position="last")
+
+st.dataframe(
+    screener,
+    width="stretch",
+    hide_index=True,
+    height=560,
+    column_config={
+        "P(up)": st.column_config.ProgressColumn("P(up)", format="%.1f%%", min_value=0, max_value=100),
+        "Exp. Move (%)": st.column_config.NumberColumn(format="%+.2f%%"),
+        "Readiness (%)": st.column_config.ProgressColumn("Readiness", format="%.0f%%", min_value=0, max_value=100),
+    },
+)
 
 if "expected_return_session_close" in predictions and "symbol" in predictions:
-    st.subheader("Expected return by slot")
+    st.markdown("#### Multi-Slot Expected Move (%)")
     chart_symbols = sorted(predictions["symbol"].unique().tolist())
     default_symbols = [s for s in ["RELIANCE", "INFY", "TATASTEEL", "SBIN"] if s in chart_symbols]
-    selected = st.multiselect("Symbols", chart_symbols, default=default_symbols, key="champion_chart_symbols")
+    selected = st.multiselect("Compare tickers", chart_symbols, default=default_symbols, key="champion_chart_symbols")
     if selected:
         chart = (
             predictions.loc[predictions["symbol"].isin(selected)]
@@ -322,13 +319,12 @@ if "expected_return_session_close" in predictions and "symbol" in predictions:
             .pivot_table(index="slot", columns="symbol", values="expected_return_session_close")
         )
         st.line_chart(chart * 100)
-        st.caption("Expected to-close return in percent, by five-minute decision slot.")
 
-with st.expander("Prediction slot metadata", expanded=False):
+with st.expander("Technical metadata", expanded=False):
     st.json({
+        "champion": champion,
         "slot": latest_slot,
         "rows": int(len(latest)),
         "status_counts": latest.get("prediction_status", pd.Series(dtype=str)).value_counts().to_dict(),
         "signal_counts": latest.get("signal", pd.Series(dtype=str)).value_counts().to_dict(),
-        "serving_modes": latest.get("model_serving_mode", pd.Series(dtype=str)).value_counts().to_dict(),
     })
