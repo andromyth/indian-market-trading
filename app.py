@@ -671,6 +671,19 @@ def _cached_all_nse_session_close_predictions(
         })
         slot += pd.Timedelta(minutes=5)
 
+    # Every forecast targets the same 15:30 close, so the newest stored cycle
+    # is the desk's current best estimate for the rest of the session. Carry it
+    # forward explicitly (never silently) so later slots show the live forecast
+    # instead of blank rows, while `prediction` stays None for slots that have
+    # not been captured yet.
+    stored_slots = [item for item in slots if item.get("prediction")]
+    latest_stored = stored_slots[-1] if stored_slots else None
+    if latest_stored is not None:
+        for item in slots:
+            if item["slot_ist"] > latest_stored["slot_ist"]:
+                item["carried_prediction"] = latest_stored["prediction"]
+                item["carried_from_label"] = latest_stored["slot_label"]
+
     # Never lead with placeholders: start at the oldest stored cycle in the
     # window (or the current slot when nothing was persisted yet).
     slots = trim_leading_empty_slots(slots)
@@ -1952,13 +1965,14 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
     st.markdown(f"#### 5-Minute Session Slots · {selected_symbol} ({session_date})")
 
     stored_slots = [slot for slot in slots if slot.get("prediction")]
-    pending_count = len(slots) - len(stored_slots)
+    carried_count = sum(1 for slot in slots if slot.get("carried_prediction"))
     if stored_slots:
         latest_label = stored_slots[-1].get("slot_label", "—")
         st.caption(
             f"{len(stored_slots)} stored cycle(s) · latest {latest_label} · "
-            f"{pending_count} later slot(s) remain and fill in as each "
-            "5-minute capture is persisted."
+            f"{carried_count} later slot(s) show that live forecast "
+            f"(status LATEST · {latest_label}) until their own 5-minute "
+            "capture is persisted."
         )
     else:
         st.info(

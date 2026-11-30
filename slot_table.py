@@ -26,8 +26,11 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
     """One display row per 5-minute slot for the intraday desk table.
 
     Stored cycles carry the persisted signal, P(up), expected return and
-    session-close target. Slots without a stored prediction stay in the table
-    with an explicit status instead of silently disappearing:
+    session-close target. Every forecast targets the same session close, so a
+    slot that has not been captured yet may instead carry the newest stored
+    forecast forward (``carried_prediction``); those rows are labelled
+    ``LATEST · HH:MM`` so they are never mistaken for a fresh per-slot
+    prediction. Slots with neither stay in the table with an explicit status:
 
     ``PENDING``   upcoming or recently elapsed slot still being inferred,
     ``MISSING``   older elapsed slot with no persisted prediction (gap),
@@ -39,7 +42,16 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
     rows: list[dict[str, Any]] = []
     for slot in slots or []:
         pred = slot.get("prediction") or {}
-        horizon = pd.to_numeric(pred.get("horizon_minutes"), errors="coerce")
+        carried_from = None
+        if not pred and slot.get("carried_prediction"):
+            pred = slot["carried_prediction"]
+            carried_from = str(slot.get("carried_from_label") or "").strip() or "latest"
+        if carried_from:
+            # The carried forecast was made at an earlier slot; the row's own
+            # horizon (time left from this slot) belongs in the Horizon column.
+            horizon = np.nan
+        else:
+            horizon = pd.to_numeric(pred.get("horizon_minutes"), errors="coerce")
         if pd.isna(horizon):
             horizon = pd.to_numeric(slot.get("horizon_minutes"), errors="coerce")
         prob = pd.to_numeric(pred.get("probability_up"), errors="coerce")
@@ -50,7 +62,9 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
             if pd.notna(ref_price) and pd.notna(exp_ret) else np.nan
         )
         status = str(pred.get("prediction_status") or "").strip().upper()
-        if not status:
+        if carried_from:
+            status = f"LATEST · {carried_from}"
+        elif not status:
             if pred:
                 status = "STORED"
             elif slot.get("prediction_file_stored"):

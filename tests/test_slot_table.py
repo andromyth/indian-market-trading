@@ -91,6 +91,29 @@ def test_slot_table_never_emits_the_none_literal():
     assert table.loc[2, "Signal"] == "BUY"
 
 
+def test_slot_table_carries_the_latest_forecast_with_an_explicit_label():
+    latest = {"prediction_status": "PREDICTED", "signal": "HOLD",
+              "probability_up": 0.476, "expected_return": 0.0003,
+              "actual_market_value": 308.80, "horizon_minutes": 176}
+    slots = [
+        {"slot_label": "12:30 IST", "horizon_minutes": 180, "prediction": dict(latest)},
+        {"slot_label": "12:35 IST", "horizon_minutes": 175, "is_upcoming": True,
+         "carried_prediction": dict(latest), "carried_from_label": "12:30 IST"},
+    ]
+
+    table = build_slot_table_rows(slots)
+
+    # The carried row shows real stored numbers instead of blanks ...
+    assert table.loc[1, "P(up)"] == pytest.approx(47.6)
+    assert table.loc[1, "Exp. return (%)"] == "+0.03%"
+    assert table.loc[1, "Target close"] == "₹308.89"
+    # ... attributes them to the cycle that produced them ...
+    assert table.loc[1, "Status"] == "LATEST · 12:30 IST"
+    # ... and keeps its own horizon, not the source cycle's.
+    assert table.loc[1, "Horizon (min)"] == 175.0
+    assert table.loc[0, "Status"] == "PREDICTED"
+
+
 def test_slot_table_uses_slot_horizon_when_prediction_lacks_one():
     table = build_slot_table_rows(
         [{"slot_label": "11:20 IST", "horizon_minutes": 250, "prediction": {"signal": "HOLD"}}]
