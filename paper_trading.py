@@ -18,6 +18,14 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
 
+from ui_charts import (
+    build_delivery_candlestick_forecast_chart,
+    build_intraday_price_chart,
+    build_portfolio_allocation_chart,
+    build_realised_equity_curve_chart,
+    render_probability_gauge_html,
+)
+
 IST = ZoneInfo("Asia/Kolkata")
 DEFAULT_CAPITAL = 100_000.0
 DEFAULT_FEE_BPS = 10.0
@@ -1145,16 +1153,21 @@ def render_paper_trading(
     snapshot_loader,
     delivery_prediction_loader=None,
     available_symbols: list[str] | None = None,
+    intraday_chart_loader=None,
+    daily_history_loader=None,
 ) -> None:
     """Render a broker-style two-column NSE cash-equity paper trading terminal."""
     init_db()
     st.markdown(
         """
         <div class="trading-hero">
-          <div class="trading-eyebrow">NSE Cash Equity · Simulated Execution Terminal</div>
-          <div class="trading-title">Paper Trading <span style="color:#5eead4">Desk</span></div>
-          <div class="trading-subtitle">
-            Manual simulated fills · Real-time NSE/Broker/Dhan/Yahoo fallback quotes · Isolated Intraday &amp; Delivery books
+          <div>
+            <div class="trading-eyebrow">NSE Cash Equity · Simulated Terminal</div>
+            <div class="trading-title">Paper Trading <span style="color:#5eead4">Desk</span></div>
+            <div class="trading-subtitle">Real-time fallback quotes · Isolated Intraday &amp; Delivery books</div>
+          </div>
+          <div>
+            <span class="hero-status-chip">SIMULATION ONLY · NO REAL ORDERS</span>
           </div>
         </div>
         """,
@@ -1163,47 +1176,47 @@ def render_paper_trading(
 
     account = get_account()
     if account is None:
-        st.info("Create a virtual trading account to launch the Paper Trading terminal. Zero real money is involved.")
+        st.info("Create a virtual trading account to start. No real money is involved.")
         with st.form("paper_create_account"):
             capital = st.number_input("Starting virtual capital (₹)", min_value=1_000.0, value=DEFAULT_CAPITAL, step=10_000.0)
             c1, c2 = st.columns(2)
-            fee = c1.number_input("Brokerage estimate (bps of turnover)", min_value=0.0, max_value=500.0, value=DEFAULT_FEE_BPS, step=1.0)
-            slippage = c2.number_input("Simulated slippage (bps)", min_value=0.0, max_value=500.0, value=DEFAULT_SLIPPAGE_BPS, step=1.0)
-            submitted = st.form_submit_button("Open paper trading account", type="primary")
+            fee = c1.number_input("Brokerage (bps)", min_value=0.0, max_value=500.0, value=DEFAULT_FEE_BPS, step=1.0)
+            slippage = c2.number_input("Slippage (bps)", min_value=0.0, max_value=500.0, value=DEFAULT_SLIPPAGE_BPS, step=1.0)
+            submitted = st.form_submit_button("Open Paper Account", type="primary")
         if submitted:
             try:
                 create_account(capital, fee, slippage)
-                st.success("Paper trading account opened.")
+                st.success("Paper account opened.")
                 st.rerun()
             except Exception as exc:
                 st.error(f"Could not create paper account: {type(exc).__name__}: {exc}")
         return
 
-    # Initialise persistent ticket widget defaults once.
     if "paper_symbol_input" not in st.session_state:
         st.session_state["paper_symbol_input"] = "SBIN"
-    if "paper_order_side" not in st.session_state:
+    if "paper_order_side" not in st.session_state or st.session_state["paper_order_side"] not in {"BUY", "SELL"}:
         st.session_state["paper_order_side"] = "BUY"
     if "paper_order_qty" not in st.session_state:
         st.session_state["paper_order_qty"] = 1
     if "paper_manual_price" not in st.session_state:
         st.session_state["paper_manual_price"] = 0.0
 
-    # Top track selector + refresh control
+    # Top track switcher + refresh control
     track_col, refresh_col = st.columns([3.4, 1.0])
     with track_col:
-        segment = st.radio(
+        segment = st.segmented_control(
             "Trading track",
             ["INTRADAY", "DELIVERY"],
-            horizontal=True,
+            default="INTRADAY",
             key="paper_trading_segment",
             label_visibility="collapsed",
+            width="stretch",
             format_func=lambda value: (
                 "⚡ Intraday · 5m Session-Close"
                 if value == "INTRADAY"
                 else "📦 Delivery · 7-Session OHLC"
             ),
-        )
+        ) or "INTRADAY"
     with refresh_col:
         refresh_pressed = st.button("↻ Refresh Quotes", type="primary", use_container_width=True)
     if refresh_pressed:
@@ -1426,7 +1439,7 @@ def render_paper_trading(
         elif snapshot and (price is None or price <= 0):
             st.warning("No market quote currently available. Enter a manual limit/reference price in the Order Ticket.")
 
-        # Model Forecast Panel
+        # Model Forecast Panel + Interactive Price Chart
         if segment == "INTRADAY":
             signal = str(selected_prediction.get("signal") or "HOLD").upper()
             minutes_to_close = _finite_or_none(selected_prediction.get("minutes_to_close"))
@@ -1441,9 +1454,14 @@ def render_paper_trading(
             st.markdown(
                 f"""
                 <div class="terminal-card {'terminal-card-pos' if signal == 'BUY' else ('terminal-card-neg' if signal == 'SELL' else 'terminal-card-info')}">
-                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.45rem;">
-                    <span class="terminal-label" style="margin:0;">Intraday 5m Model Forecast · {html.escape(horizon_label)}</span>
-                    {_signal_pill_html(signal)}
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:.65rem;flex-wrap:wrap;margin-bottom:.45rem;">
+                    <div>
+                      <span class="terminal-label" style="margin:0;">Intraday 5m Model · {html.escape(horizon_label)}</span>
+                      <div style="margin-top:.2rem;">{_signal_pill_html(signal)}</div>
+                    </div>
+                    <div style="min-width:200px;flex:1;max-width:260px;">
+                      {render_probability_gauge_html(probability, "P(up to close)")}
+                    </div>
                   </div>
                 </div>
                 """,
@@ -1452,74 +1470,58 @@ def render_paper_trading(
             mc1, mc2, mc3, mc4 = st.columns(4)
             mc1.metric("Signal", signal)
             mc2.metric("P(up to close)", f"{probability:.1%}" if probability is not None else "—")
-            mc3.metric("Exp. return", f"{expected_return:+.2%}" if expected_return is not None else "—")
-            mc4.metric("Target close", f"₹{target_px:,.2f}" if target_px is not None else "—")
+            mc3.metric("Exp. Move", f"{expected_return:+.2%}" if expected_return is not None else "—")
+            mc4.metric("Target Close", f"₹{target_px:,.2f}" if target_px is not None else "—")
 
-            if selected_prediction:
-                data_readiness = _finite_or_none(selected_prediction.get("data_readiness_score"))
-                model_version = selected_prediction.get("model_version") or "unknown"
-                serving_mode = str(selected_prediction.get("model_serving_mode") or "").upper()
-                decision_ts = selected_prediction.get("decision_timestamp") or ""
-                readiness_text = f"{float(data_readiness):.0%}" if data_readiness is not None else "—"
-                st.caption(
-                    f"Model `{model_version}` · Readiness: {readiness_text}"
-                    + (f" · Mode: {serving_mode}" if serving_mode else "")
-                    + f" · Decision: {_format_timestamp(decision_ts)}"
-                )
-                if serving_mode == "HOLD":
-                    st.info(
-                        "Champion model is in HOLD fail-safe mode. Session-close probabilities are displayed for analysis; "
-                        "signals stay gated until retrain clears readiness checks."
-                    )
-            if prediction_status != "READY":
-                st.warning(
-                    prediction_unavailable_reason
-                    or "No stored ALL-NSE session-close prediction is available for this symbol."
-                )
+            if intraday_chart_loader is not None and symbol:
+                try:
+                    bars = intraday_chart_loader(f"{symbol}.NS", revision)
+                except Exception:
+                    bars = pd.DataFrame()
+                intraday_fig = build_intraday_price_chart(bars, target_close=target_px, signal=signal)
+                if intraday_fig is not None:
+                    st.altair_chart(intraday_fig, width="stretch")
+
+            if prediction_status != "READY" and prediction_unavailable_reason:
+                st.caption(f"Model gate: {prediction_unavailable_reason}")
         else:
-            st.markdown("#### 7-Session Delivery OHLC Outlook")
             forecasts = delivery_forecast.get("forecasts", []) or []
             target_dates = delivery_forecast.get("target_sessions", []) or []
             if prediction_status == "CALCULATED" and forecasts:
+                if daily_history_loader is not None and symbol:
+                    try:
+                        daily_hist = daily_history_loader(f"{symbol}.NS", revision)
+                    except Exception:
+                        daily_hist = pd.DataFrame()
+                    candle_fig = build_delivery_candlestick_forecast_chart(daily_hist, delivery_forecast)
+                    if candle_fig is not None:
+                        st.altair_chart(candle_fig, width="stretch")
                 rows = []
                 for index, item in enumerate(forecasts):
                     skill = _finite_or_none(item.get("mean_mae_skill_vs_median"))
                     rows.append({
                         "Horizon": f"+{int(item.get('horizon', index + 1))}d",
                         "Session": target_dates[index] if index < len(target_dates) else "—",
-                        "Open (₹)": _finite_or_none(item.get("open")),
-                        "High (₹)": _finite_or_none(item.get("high")),
-                        "Low (₹)": _finite_or_none(item.get("low")),
-                        "Close (₹)": _finite_or_none(item.get("close")),
-                        "Skill vs med": f"{skill:.1%}" if skill is not None else "—",
-                        "Status": item.get("validation_status") or "NOT_EVALUATED",
+                        "Open": _finite_or_none(item.get("open")),
+                        "High": _finite_or_none(item.get("high")),
+                        "Low": _finite_or_none(item.get("low")),
+                        "Close": _finite_or_none(item.get("close")),
+                        "Skill (%)": float(skill) * 100.0 if skill is not None else None,
                     })
                 st.dataframe(
                     pd.DataFrame(rows),
                     use_container_width=True,
                     hide_index=True,
                     column_config={
-                        "Open (₹)": st.column_config.NumberColumn(format="₹%.2f"),
-                        "High (₹)": st.column_config.NumberColumn(format="₹%.2f"),
-                        "Low (₹)": st.column_config.NumberColumn(format="₹%.2f"),
-                        "Close (₹)": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Open": st.column_config.NumberColumn(format="₹%.2f"),
+                        "High": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Low": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Close": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Skill (%)": st.column_config.NumberColumn(format="%+.1f%%"),
                     },
                 )
-                skill = _finite_or_none(delivery_forecast.get("overall_mean_mae_skill_vs_median"))
-                st.caption(
-                    f"As of: {delivery_forecast.get('as_of_date') or '—'} · "
-                    + (f"Holdout skill: {skill:.1%} · " if skill is not None else "")
-                    + f"Validation: {delivery_forecast.get('validation_status') or 'NOT_EVALUATED'} · "
-                    + f"Eligibility: {delivery_forecast.get('trade_eligibility') or 'NOT_ELIGIBLE'}"
-                )
-                if delivery_forecast.get("active_session_target_omitted"):
-                    st.info(
-                        f"The {delivery_forecast['active_session_target_omitted']} session is underway; +1 session omitted."
-                    )
-                if delivery_forecast.get("reason"):
-                    st.warning(str(delivery_forecast["reason"]))
             else:
-                st.warning(f"7-session Delivery forecast withheld: {prediction_unavailable_reason}")
+                st.warning(f"7-session outlook unavailable: {prediction_unavailable_reason}")
 
         # Open Position Strip for Selected Symbol (with 1-click Square Off / Reverse)
         sym_pos = selected_book_state["positions"].get(symbol) if symbol else None
@@ -1757,6 +1759,7 @@ def render_paper_trading(
         selected_positions_df, _ = _open_positions_with_marks(
             selected_book_state, snapshot, snapshot_loader, revision
         )
+        book_fills_only = [row for row in fills if str(row.get("segment") or "LEGACY").upper() == segment]
         if not selected_positions_df.empty:
             st.markdown(f"**{segment.title()} Open Positions**")
             st.dataframe(
@@ -1772,7 +1775,6 @@ def render_paper_trading(
                     "Unrealised return %": st.column_config.NumberColumn(format="%.2f%%"),
                 },
             )
-            st.caption("Quick exit: load any position into the Order Ticket to square off.")
             action_cols = st.columns(min(4, len(selected_positions_df)))
             for idx, (_, pos_row) in enumerate(selected_positions_df.iterrows()):
                 psym = str(pos_row["Symbol"])
@@ -1788,6 +1790,19 @@ def render_paper_trading(
                     )
         else:
             st.info(f"No open positions in the {segment.title()} track.")
+
+        alloc_fig = build_portfolio_allocation_chart(selected_positions_df)
+        turn_fig = build_realised_equity_curve_chart(book_fills_only, selected_book_capital)
+        if alloc_fig is not None or turn_fig is not None:
+            g1, g2 = st.columns(2, gap="large")
+            with g1:
+                if alloc_fig is not None:
+                    st.markdown("**Portfolio Exposure Split**")
+                    st.altair_chart(alloc_fig, width="stretch")
+            with g2:
+                if turn_fig is not None:
+                    st.markdown("**Cumulative Execution Activity**")
+                    st.altair_chart(turn_fig, width="stretch")
 
         with st.expander("Combined Account & Cross-Book Comparison", expanded=False):
             c1, c2, c3, c4, c5, c6 = st.columns(6)
