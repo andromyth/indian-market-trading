@@ -36,6 +36,11 @@ from all_nse_intraday_model import (
 IST = ZoneInfo("Asia/Kolkata")
 REMOTE_ROOT = "production_data/all_nse_minute_predictions"
 FNO_DAILY_REMOTE = "production_data/nse_official/fno/fno_daily_features_2026.parquet"
+FNO_DAILY_FALLBACK_REMOTE = "production_data/nse_official/fno/fno_daily_features_2024_2026.parquet"
+NIFTY_MERGED_REMOTE = (
+    "production_data/nse_official/intraday_seed/olo_5m_archive/"
+    "symbols/symbol=__NIFTY50__/nifty50_5m_merged_close_only.parquet"
+)
 FNO_CONTEXT_MAX_AGE_DAYS = 7
 FNO_CONTEXT_RETRY_SECONDS = 900
 HISTORY_LOOKBACK_BARS = 300
@@ -955,7 +960,7 @@ class AllNSEMinutePredictor:
                 frame = try_source(
                     "yfinance_ticker_history",
                     lambda: ticker_history(
-                        period="1d",
+                        period="5d",
                         interval="5m",
                         auto_adjust=False,
                         actions=False,
@@ -995,7 +1000,7 @@ class AllNSEMinutePredictor:
                 "yfinance_download",
                 lambda: yf.download(
                     "^NSEI",
-                    period="1d",
+                    period="5d",
                     interval="5m",
                     auto_adjust=False,
                     progress=False,
@@ -1272,6 +1277,10 @@ class AllNSEMinutePredictor:
                             status="UNAVAILABLE",
                             error_type=type(nifty_exc).__name__,
                         )
+                with self._lock:
+                    needs_drive_market_seed = self._market_history.empty
+                if needs_drive_market_seed:
+                    self._seed_market_history_from_drive(market_cutoff)
 
                 if not configured():
                     raise RuntimeError("INDstocks credentials are not configured")
@@ -1738,12 +1747,72 @@ class AllNSEMinutePredictor:
             return
         raise RuntimeError("No usable ALL-NSE model API: " + " | ".join(errors))
 
+    def _seed_market_history_from_drive(self, cutoff: pd.Timestamp) -> bool:
+        """Seed baseline NIFTY 5m candles from Drive when live Yahoo history is empty."""
+        try:
+            from persistent_store import gdrive_config
+
+            if not gdrive_config().get("configured"):
+                return False
+            import all_nse_intraday_model as model
+
+            staging = self.root / "nifty50_5m_merged_close_only.parquet.download"
+            cache_path = self.root / "nifty50_5m_merged_close_only.parquet"
+            staging.unlink(missing_ok=True)
+            model._drive_download(NIFTY_MERGED_REMOTE, staging)
+            if not staging.is_file() or staging.stat().st_size == 0:
+                return False
+            staging.replace(cache_path)
+            raw = pd.read_parquet(cache_path)
+            if raw.empty:
+                return False
+            if "Timestamp" in raw.columns:
+                idx = pd.to_datetime(raw.pop("Timestamp"), errors="coerce")
+            elif "Datetime" in raw.columns:
+                idx = pd.to_datetime(raw.pop("Datetime"), errors="coerce")
+            else:
+                idx = pd.to_datetime(raw.index, errors="coerce")
+            idx = pd.DatetimeIndex(idx, name="Datetime")
+            idx = idx.tz_localize(IST) if idx.tz is None else idx.tz_convert(IST)
+            frame = pd.DataFrame(index=idx)
+            for col in ("Open", "High", "Low", "Close", "Volume"):
+                frame[col] = (
+                    pd.to_numeric(raw[col], errors="coerce").to_numpy()
+                    if col in raw.columns
+                    else np.nan
+                )
+            bound = _as_ist_timestamp(cutoff).floor("5min")
+            frame = frame.loc[~frame.index.isna() & frame["Close"].notna() & (frame["Close"] > 0) & (frame.index <= bound)]
+            frame = frame.sort_index()
+            frame = frame.loc[~frame.index.duplicated(keep="last")].tail(HISTORY_LOOKBACK_BARS)
+            if frame.empty:
+                return False
+            with self._lock:
+                combined = pd.concat([frame, self._market_history]).sort_index()
+                combined = combined.loc[~combined.index.duplicated(keep="last")].tail(HISTORY_LOOKBACK_BARS)
+                self._market_history = combined
+            self._log(
+                "all_nse_nifty_drive_seed",
+                status="OK",
+                rows=int(len(frame)),
+                latest_candle_ist=frame.index.max().isoformat(),
+            )
+            return True
+        except Exception as exc:
+            self._log(
+                "all_nse_nifty_drive_seed",
+                status="UNAVAILABLE",
+                error_type=type(exc).__name__,
+            )
+            return False
+
     def _load_completed_fno_context(
         self,
         decision_minute: pd.Timestamp,
     ) -> tuple[dict[str, dict[str, Any]], str, str | None]:
         """Load daily F&O data once per decision date, using only prior-date rows."""
         decision_date = decision_minute.date()
+        prev_trading_iso = self._previous_trading_date(decision_date).isoformat()
         now_mono = time.monotonic()
         with self._lock:
             raw = (
@@ -1763,7 +1832,8 @@ class AllNSEMinutePredictor:
                 if self._fno_context_status == "STALE_CACHE_FALLBACK"
                 else "OK"
             )
-            return cached_context, cached_status, latest_source_date
+            if (latest_source_date is not None and latest_source_date >= prev_trading_iso) or now_mono < retry_after:
+                return cached_context, cached_status, latest_source_date
         if cached_date == decision_date and now_mono < retry_after:
             status = "STALE_CACHE_FALLBACK" if cached_context else self._fno_context_status
             source_dates = [row["source_date"] for row in cached_context.values() if row.get("source_date")]
@@ -1775,23 +1845,42 @@ class AllNSEMinutePredictor:
         try:
             import all_nse_intraday_model as model
 
-            # Refresh once on a new decision date or after an empty/stale result.
-            # Use a staging file so a failed read cannot corrupt the last good cache.
-            staging_path.unlink(missing_ok=True)
-            model._drive_download(FNO_DAILY_REMOTE, staging_path)
-            if not staging_path.is_file() or staging_path.stat().st_size == 0:
-                raise RuntimeError("Drive F&O feature download was empty")
-            downloaded = pd.read_parquet(staging_path)
-            if downloaded.empty or not {"symbol", "date"}.issubset(
-                {str(c).strip().lower() for c in downloaded.columns}
-            ):
-                raise RuntimeError("Daily F&O feature parquet has no usable symbol/date rows")
-            staging_path.replace(cache_path)
-            raw = downloaded
-            context = _latest_completed_fno_context(raw, decision_date)
+            last_exc: Exception | None = None
+            raw = None
+            context: dict[str, dict[str, Any]] = {}
+            used_remote = FNO_DAILY_REMOTE
+            for remote_candidate in (FNO_DAILY_REMOTE, FNO_DAILY_FALLBACK_REMOTE):
+                try:
+                    staging_path.unlink(missing_ok=True)
+                    model._drive_download(remote_candidate, staging_path)
+                    if not staging_path.is_file() or staging_path.stat().st_size == 0:
+                        raise RuntimeError("Drive F&O feature download was empty")
+                    downloaded = pd.read_parquet(staging_path)
+                    if downloaded.empty or not {"symbol", "date"}.issubset(
+                        {str(c).strip().lower() for c in downloaded.columns}
+                    ):
+                        raise RuntimeError("Daily F&O feature parquet has no usable symbol/date rows")
+                    candidate_context = _latest_completed_fno_context(downloaded, decision_date)
+                    if candidate_context or raw is None:
+                        staging_path.replace(cache_path)
+                        raw = downloaded
+                        context = candidate_context
+                        used_remote = remote_candidate
+                    if context:
+                        break
+                except Exception as exc:
+                    staging_path.unlink(missing_ok=True)
+                    last_exc = exc
+                    continue
+
+            if raw is None:
+                assert last_exc is not None
+                raise last_exc
+
             source_dates = [row["source_date"] for row in context.values() if row.get("source_date")]
             latest_source_date = max(source_dates) if source_dates else None
             status = "OK" if context else "NO_FRESH_PRIOR_SESSION_ROWS"
+            is_stale_day = bool(context and latest_source_date and latest_source_date < prev_trading_iso)
             with self._lock:
                 self._fno_context_raw = raw.copy()
                 self._fno_context_loaded = True
@@ -1802,12 +1891,14 @@ class AllNSEMinutePredictor:
                     "No F&O feature rows from the previous seven calendar days before decision date"
                 )
                 self._fno_context_retry_after = (
-                    0.0 if context else time.monotonic() + FNO_CONTEXT_RETRY_SECONDS
+                    0.0
+                    if (context and not is_stale_day)
+                    else time.monotonic() + FNO_CONTEXT_RETRY_SECONDS
                 )
             self._log(
                 "all_nse_fno_context_ready",
                 status=status,
-                remote_path=FNO_DAILY_REMOTE,
+                remote_path=used_remote,
                 decision_date=decision_date.isoformat(),
                 source_max_date=latest_source_date,
                 symbols_with_context=len(context),

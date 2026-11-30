@@ -162,3 +162,34 @@ def test_merge_and_persist_downloads_existing_drive_history_before_merging(tmp_p
 
     out_range = pd.read_parquet(range_derived)
     assert out_range["date"].dt.strftime("%Y-%m-%d").tolist() == ["2024-11-01", "2026-11-23", "2026-11-25"]
+
+
+def test_rebuild_derived_2026_also_updates_range_derived(tmp_path, monkeypatch):
+    derived = tmp_path / "fno_daily_features_2026.parquet"
+    meta = tmp_path / "fno_daily_features_2026.meta.json"
+    range_derived = tmp_path / "fno_daily_features_2024_2026.parquet"
+    range_meta = tmp_path / "fno_daily_features_2024_2026.meta.json"
+
+    monkeypatch.setattr(fno, "BASE", tmp_path)
+    monkeypatch.setattr(fno, "DERIVED", derived)
+    monkeypatch.setattr(fno, "DERIVED_META", meta)
+    monkeypatch.setattr(fno, "RANGE_DERIVED", range_derived)
+    monkeypatch.setattr(fno, "RANGE_DERIVED_META", range_meta)
+
+    pd.DataFrame(
+        {"symbol": ["SBIN"], "date": [pd.Timestamp("2024-11-01")], "fno_fut_close": [700.0], "fno_atm_iv": [0.18]}
+    ).to_parquet(range_derived, index=False)
+
+    rebuilt_2026 = pd.DataFrame(
+        {"symbol": ["SBIN"], "date": [pd.Timestamp("2026-11-27")], "fno_fut_close": [815.0], "fno_atm_iv": [0.22]}
+    )
+    monkeypatch.setattr(fno, "_rebuild_derived_range", lambda start, end, **kwargs: rebuilt_2026)
+    uploaded = []
+    monkeypatch.setattr(
+        fno,
+        "_merge_into_target",
+        lambda rows, **kwargs: uploaded.append((kwargs["derived"].name, len(rows), kwargs["upload"])) or True,
+    )
+
+    fno._rebuild_derived_2026()
+    assert uploaded == [("fno_daily_features_2024_2026.parquet", 1, True)]

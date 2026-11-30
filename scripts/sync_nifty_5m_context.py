@@ -256,6 +256,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         print("UPLOAD_PARQUET:", res_pq)
         print("UPLOAD_MANIFEST:", res_mf)
+        if str((res_pq or {}).get("status") or "").upper() != "OK":
+            raise RuntimeError(f"Drive parquet upload not confirmed: {res_pq}")
+        if str((res_mf or {}).get("status") or "").upper() != "OK":
+            raise RuntimeError(f"Drive manifest upload not confirmed: {res_mf}")
     return 0
 
 

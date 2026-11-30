@@ -211,7 +211,7 @@ def _latest_features(price_df: pd.DataFrame, market_df: pd.DataFrame | None = No
     if fno:                                                  # capture supplies the point-in-time daily F&O context as a dict
         for name, keys in (("fno_pcr", ("pcr", "fno_pcr")), ("fno_oi_change", ("oi_change", "fno_oi_change")),
                            ("fno_fut_return", ("fut_return", "fno_fut_return")), ("fno_fut_oi", ("fut_oi", "fno_fut_oi")),
-                           ("fno_basis", ("basis", "fno_basis"))):
+                           ("fno_basis", ("basis", "fno_basis", "fno_fut_basis"))):
             v = next((fno[k] for k in keys if k in fno and fno[k] is not None), np.nan)
             row[name] = pd.to_numeric(v, errors="coerce")
         row["fno_available"] = float(any(np.isfinite(row[c]) for c in FNO_COLS))

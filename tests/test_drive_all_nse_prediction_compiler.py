@@ -676,6 +676,52 @@ def test_load_drive_history_downloads_seed_symbols_in_parallel(monkeypatch, tmp_
     assert (tmp_path / "history_cache" / "index.json").is_file()
 
 
+def test_load_drive_history_prefers_merged_nifty_5m_file(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import drive_all_nse_prediction_compiler as compiler
+
+    minute = pd.Timestamp("2026-11-27 14:40:00", tz=IST)
+    stamps = pd.date_range("2026-11-27 09:20", "2026-11-27 14:40", freq="5min", tz=IST)
+    merged_df = pd.DataFrame(
+        {
+            "Timestamp": stamps.tz_localize(None),
+            "Open": 25000.0,
+            "High": 25010.0,
+            "Low": 24990.0,
+            "Close": 25005.0,
+            "Volume": 0.0,
+        }
+    )
+
+    def find_remote(store, remote):
+        return {"id": "archive"} if remote == compiler.HISTORY_ROOT else None
+
+    def list_children(store, parent_id):
+        if parent_id == "archive":
+            return [{"id": "folder_nifty", "name": "symbol=__NIFTY50__", "mimeType": compiler.FOLDER_MIME}]
+        if parent_id == "folder_nifty":
+            return [
+                {"id": "file_kaggle", "name": "nifty50_kaggle_5m_close_only.parquet", "modifiedTime": "2026-05-01T00:00:00Z", "size": 10},
+                {"id": "file_merged", "name": "nifty50_5m_merged_close_only.parquet", "modifiedTime": "2026-11-29T18:00:00Z", "size": 20},
+            ]
+        return []
+
+    downloaded = []
+
+    def download(service, file_id, destination):
+        downloaded.append(file_id)
+        merged_df.to_parquet(destination, index=False)
+
+    monkeypatch.setattr(compiler, "_find_remote", find_remote)
+    monkeypatch.setattr(compiler, "_list_children", list_children)
+    monkeypatch.setattr(compiler, "_download", download)
+
+    history = compiler._load_drive_history(SimpleNamespace(credentials=None, service=None), set(), minute, tmp_path, 300)
+    assert downloaded == ["file_merged"]
+    assert "__NIFTY50__" in history
+    assert history["__NIFTY50__"].index.max() == minute
+
+
 def test_download_accepts_store_or_raw_per_thread_service(monkeypatch, tmp_path):
     from types import SimpleNamespace
 

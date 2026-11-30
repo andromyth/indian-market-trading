@@ -8,9 +8,9 @@ on:
         required: false
         default: "2024-11-01"
       end_date:
-        description: "Rebuild end (YYYY-MM-DD); default last trading day"
+        description: "Rebuild end (YYYY-MM-DD; blank = today IST)"
         required: false
-        default: "2026-11-20"
+        default: ""
 
 permissions:
   contents: read
@@ -30,7 +30,7 @@ jobs:
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
       GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
       START_DATE: ${{ github.event.inputs.start_date || '2024-11-01' }}
-      END_DATE: ${{ github.event.inputs.end_date || '2026-11-20' }}
+      END_DATE: ${{ github.event.inputs.end_date || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -41,10 +41,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          EFFECTIVE_END="${END_DATE:-$(TZ=Asia/Kolkata date +%Y-%m-%d)}"
           python -u nse_fno_udiff_ingest.py \
             --rebuild-derived-start "$START_DATE" \
-            --rebuild-derived-end "$END_DATE" \
-            --derived-out "fno_daily_features_${START_DATE:0:4}_${END_DATE:0:4}.parquet"
+            --rebuild-derived-end "$EFFECTIVE_END" \
+            --derived-out "fno_daily_features_${START_DATE:0:4}_${EFFECTIVE_END:0:4}.parquet"
           python - <<'PY'
           import pandas as pd
           from pathlib import Path

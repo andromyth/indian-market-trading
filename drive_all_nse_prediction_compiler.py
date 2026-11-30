@@ -664,12 +664,19 @@ def _load_symbol_history(
     lookback: int,
 ) -> tuple[str, pd.DataFrame | None, dict | None]:
     files = _list_children(service, folder_id)
-    item = next((entry for entry in files if entry.get("name") == f"{symbol}.parquet"), None)
+    by_name = {str(entry.get("name") or ""): entry for entry in files}
+    candidates = (
+        ("nifty50_5m_merged_close_only.parquet", f"{symbol}.parquet", "nifty50_kaggle_5m_close_only.parquet")
+        if symbol == MARKET_CONTEXT_SYMBOL
+        else (f"{symbol}.parquet",)
+    )
+    item = next((by_name[name] for name in candidates if name in by_name), None)
     if not item:
         return symbol, None, None
     local = cache_dir / f"{symbol}.parquet"
     if (
         not local.is_file()
+        or (cached.get("name") is not None and cached.get("name") != item.get("name"))
         or cached.get("modifiedTime") != item.get("modifiedTime")
         or str(cached.get("size") or "") != str(item.get("size") or "")
     ):
@@ -680,7 +687,11 @@ def _load_symbol_history(
         _download(service, item["id"], local)
         frame = _read_history(local)
     frame = frame.loc[frame.index <= minute].tail(lookback)
-    meta = {"modifiedTime": item.get("modifiedTime"), "size": item.get("size")}
+    meta = {
+        "name": item.get("name"),
+        "modifiedTime": item.get("modifiedTime"),
+        "size": item.get("size"),
+    }
     return symbol, (frame if not frame.empty else None), meta
 
 
