@@ -824,7 +824,9 @@ def test_backlog_drain_predicts_missing_slots(monkeypatch):
     monkeypatch.setattr(service, "ALL_NSE_BACKLOG_DRAIN", True)
     monkeypatch.setattr(service, "ALL_NSE_BACKLOG_MAX_SLOTS", 5)
     monkeypatch.setattr(service, "ALL_NSE_BACKLOG_DEADLINE_SECONDS", 30.0)
-    monkeypatch.setattr(compiler, "_recovery_capture", lambda store, target: selections.pop(0))
+    monkeypatch.setattr(
+        compiler, "_recovery_capture", lambda store, target, **kwargs: selections.pop(0)
+    )
     monkeypatch.setattr(
         compiler,
         "_find_remote",
@@ -864,7 +866,9 @@ def test_backlog_drain_skips_scan_when_nothing_missing(monkeypatch):
     scans = []
     monkeypatch.setattr(service, "ALL_NSE_IN_WORKER_PREDICTION", True)
     monkeypatch.setattr(service, "ALL_NSE_BACKLOG_DRAIN", True)
-    monkeypatch.setattr(compiler, "_recovery_capture", lambda store, target: scans.append(target))
+    monkeypatch.setattr(
+        compiler, "_recovery_capture", lambda store, target, **kwargs: scans.append(target)
+    )
     monkeypatch.setattr(
         compiler,
         "_find_remote",

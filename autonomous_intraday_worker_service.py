@@ -747,7 +747,9 @@ def _drain_missing_prediction_slots(
         return report
     while len(results) < limit and (time.monotonic() - started) < budget:
         try:
-            selection = _recovery_capture(store, target)
+            # The live worker prioritizes the freshest missing slot so a
+            # just-timed-out prediction is repaired before older backlog.
+            selection = _recovery_capture(store, target, order="newest")
         except RuntimeError as exc:
             if "No quote snapshot folder" in str(exc):
                 break

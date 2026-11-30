@@ -530,12 +530,15 @@ def _latest_capture(store, now: pd.Timestamp | None = None) -> tuple[dict, pd.Da
     )
 
 
-def _recovery_capture(store, target: pd.Timestamp):
-    """Oldest snapshot for ``target`` date whose prediction is not yet STORED.
+def _recovery_capture(store, target: pd.Timestamp, *, order: str = "oldest"):
+    """Snapshot for ``target`` date whose prediction is not yet STORED.
 
     Live runs compile only the newest fresh slot, so a missed slot is never
-    revisited. Recovery scans the day oldest-first and returns the first
-    unprocessed, fully assembled snapshot.
+    revisited. Recovery scans the day and returns the first unprocessed, fully
+    assembled snapshot. ``order="oldest"`` (default) drains the backlog
+    chronologically for the repair lane; ``order="newest"`` surfaces the most
+    recent missing slot first for the live worker so the freshest prediction
+    becomes visible as soon as possible.
     """
     day_folder = _find_remote(store, f"{QUOTE_ROOT}/{target:%Y/%m/%d}")
     if not day_folder:
@@ -545,7 +548,10 @@ def _recovery_capture(store, target: pd.Timestamp):
         for item in _list_children(store, day_folder["id"])
         if re.fullmatch(r"manifest_\d{8}_\d{4}\.json", str(item.get("name") or ""))
     ]
-    items.sort(key=lambda item: str(item.get("name") or ""))
+    items.sort(
+        key=lambda item: str(item.get("name") or ""),
+        reverse=str(order).strip().lower() == "newest",
+    )
     skip_keys = _recover_skip_minutes()
     skipped: list[str] = []
     for index, item in enumerate(items):

@@ -129,9 +129,39 @@ from market_watchlist import (
 )
 
 
+def _count_ready_prediction_rows(view: pd.DataFrame) -> int:
+    """Count rows that satisfy the shared prediction-readiness contract."""
+    if view is None or not isinstance(view, pd.DataFrame) or view.empty:
+        return 0
+    try:
+        return int(view.apply(_stored_prediction_is_ready, axis=1).sum())
+    except Exception:
+        return 0
+
+
+def _prediction_status_counts(view: pd.DataFrame) -> dict[str, int]:
+    """Per-status row counts for the selected cycle (e.g. WARMING_HISTORY)."""
+    if view is None or not isinstance(view, pd.DataFrame) or view.empty:
+        return {}
+    if "prediction_status" not in view.columns:
+        return {}
+    counts = view["prediction_status"].astype(str).value_counts().to_dict()
+    return {str(key): int(value) for key, value in counts.items()}
+
+
 @st.cache_data(ttl=60, show_spinner=False)
-def _cached_latest_all_nse_5m_snapshot(refresh_revision: int = 0) -> dict:
-    """Read the newest durable five-minute quote snapshot and its matching predictions."""
+def _cached_latest_all_nse_5m_snapshot(
+    refresh_revision: int = 0,
+    prefer_ready_cycles: bool = True,
+) -> dict:
+    """Read the newest durable five-minute quote snapshot and its matching predictions.
+
+    When ``prefer_ready_cycles`` is true, the newest cycle that actually carries
+    at least one ready prediction row is returned, falling back to the newest
+    complete cycle when every cycle is still warming. This keeps the live desk
+    from showing an empty prediction panel while a newer, warming-only cycle is
+    selected purely because its prediction file exists.
+    """
     try:
         drive = persistent_drive_status()
         if not drive.get("configured") or drive.get("reachable") is False:
@@ -277,6 +307,7 @@ def _cached_latest_all_nse_5m_snapshot(refresh_revision: int = 0) -> dict:
             chosen_cycles = complete_cycles + [
                 candidate for candidate in candidates if candidate not in complete_cycles
             ]
+            fallback_payload: dict | None = None
             for candidate in chosen_cycles:
                 capture_manifest = candidate["capture_manifest"]
                 minute_key = candidate["minute_key"]
@@ -405,7 +436,8 @@ def _cached_latest_all_nse_5m_snapshot(refresh_revision: int = 0) -> dict:
                     ["capture_complete", "symbol"], ascending=[False, True]
                 ).reset_index(drop=True)
                 newest_candidate = candidates[0] if candidates else None
-                return {
+                ready_prediction_count = _count_ready_prediction_rows(view)
+                payload = {
                     "status": "OK",
                     "cycle_minute_ist": capture_manifest.get("cycle_minute_ist") or str(cycle_minute),
                     "session_date": session.isoformat(),
@@ -426,8 +458,23 @@ def _cached_latest_all_nse_5m_snapshot(refresh_revision: int = 0) -> dict:
                         minute_key,
                     ),
                     "missing_prediction_minutes": skipped_prediction_minutes,
+                    "ready_prediction_count": ready_prediction_count,
+                    "prediction_status_counts": _prediction_status_counts(view),
+                    "selected_cycle_reason": (
+                        "NEWEST_CYCLE_WITH_READY_PREDICTIONS"
+                        if ready_prediction_count > 0
+                        else "NO_READY_PREDICTIONS_IN_THIS_CYCLE"
+                    ),
                     "rows": view,
                 }
+                if ready_prediction_count > 0 or not prefer_ready_cycles:
+                    return payload
+                # Keep the newest complete cycle as a fallback, but keep looking
+                # for an older cycle that actually has ready prediction rows.
+                if fallback_payload is None:
+                    fallback_payload = payload
+            if fallback_payload is not None:
+                return fallback_payload
 
         return {
             "status": "NO_STORED_SNAPSHOT",
@@ -2147,7 +2194,9 @@ if interface_mode == "Live Test":
         if h2.button("↻ Refresh 5m", key="refresh_all_nse_5m", use_container_width=True):
             _cached_latest_all_nse_5m_snapshot.clear()
         with st.spinner("Loading latest 5-minute NSE snapshot..."):
-            stored_view = _cached_latest_all_nse_5m_snapshot(refresh_revision)
+            stored_view = _cached_latest_all_nse_5m_snapshot(
+                refresh_revision, prefer_ready_cycles=False
+            )
         if stored_view.get("status") != "OK":
             st.info(stored_view.get("reason") or "No 5-minute persisted records available.")
         else:
@@ -2491,6 +2540,23 @@ if interface_mode == "Live Test":
                 if slot_predictions.get("status") == "OK" and slot_predictions.get("slots"):
                     _render_slot_predictions_table(slot_predictions, selected_root)
                 return
+
+            newest_cycle = str(snapshot.get("newest_snapshot_cycle_minute") or "")
+            if slots_behind > 0:
+                newest_label = newest_cycle[11:16] if len(newest_cycle) >= 16 else newest_cycle
+                st.caption(
+                    f"Showing the {cycle_ts:%H:%M} cycle — {slots_behind} slot(s) behind "
+                    f"the newest {newest_label or 'stored'} snapshot while newer slots "
+                    "finish warming/draining."
+                )
+            if int(snapshot.get("ready_prediction_count") or 0) == 0:
+                status_counts = snapshot.get("prediction_status_counts") or {}
+                detail = ", ".join(f"{k}: {v}" for k, v in status_counts.items())
+                st.caption(
+                    "No ready prediction rows in this cycle yet"
+                    + (f" ({detail})" if detail else "")
+                    + ". The first predictions normally appear after the model warmup (~09:35 IST)."
+                )
 
             signal = str(row.get("signal") or "HOLD").upper()
             probability = pd.to_numeric(

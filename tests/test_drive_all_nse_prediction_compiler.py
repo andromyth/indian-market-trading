@@ -984,3 +984,56 @@ def test_recovery_capture_honors_skip_minutes(monkeypatch):
     )
 
     assert compiler._recovery_capture(SimpleNamespace(), target) is None
+
+
+def test_recovery_capture_order_controls_which_manifest_is_scanned_first(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import drive_all_nse_prediction_compiler as compiler
+
+    target = pd.Timestamp("2026-11-23 12:00:00", tz=IST)
+    day_path = "production_data/all_universe_minute_snapshots/2026/11/23"
+    manifests = {
+        "manifest_20261123_1210.json": "2026-11-23T12:10:00+05:30",
+        "manifest_20261123_1230.json": "2026-11-23T12:30:00+05:30",
+    }
+    downloaded: list[str] = []
+
+    monkeypatch.setattr(
+        compiler, "_find_remote",
+        lambda store, remote: {"id": "day"} if remote == day_path else None,
+    )
+    monkeypatch.setattr(
+        compiler, "_list_children",
+        lambda store, parent: (
+            [{"id": name, "name": name} for name in manifests]
+            if parent == "day" else []
+        ),
+    )
+
+    def fake_download(store, file_id, destination):
+        downloaded.append(file_id)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(
+            json.dumps({
+                "cycle_minute_ist": manifests[file_id],
+                "status": "STORED",
+                "snapshot_persisted": True,
+                "worker_count": 1,
+                # Empty path makes the scan skip to the next manifest, which is
+                # all this ordering test needs.
+                "snapshot_drive_path": "",
+            }),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(compiler, "_download", fake_download)
+    monkeypatch.setattr(compiler, "_recover_skip_minutes", lambda: set())
+    monkeypatch.setattr(compiler, "_prediction_already_stored", lambda store, minute: False)
+
+    assert compiler._recovery_capture(SimpleNamespace(), target, order="newest") is None
+    assert downloaded[0] == "manifest_20261123_1230.json"
+
+    downloaded.clear()
+    assert compiler._recovery_capture(SimpleNamespace(), target, order="oldest") is None
+    assert downloaded[0] == "manifest_20261123_1210.json"
