@@ -63,6 +63,8 @@ def test_desk_uses_the_shared_readiness_contract():
         in source
     )
     # The Live desk must base readiness on the shared contract, not the old
-    # inline manifest/link re-implementation.
-    assert "prediction_ready = _stored_prediction_is_ready(row)" in source
+    # inline manifest/link re-implementation. #237 renamed the local variables,
+    # so assert the actual call sites instead of a single assignment.
+    assert "view.apply(_stored_prediction_is_ready, axis=1)" in source
+    assert "stored_ready = _stored_prediction_is_ready(row)" in source
     assert "This GitHub prediction cycle is stale" not in source

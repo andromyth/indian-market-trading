@@ -21,6 +21,7 @@ from ui_charts import (
     build_delivery_candlestick_forecast_chart,
     build_intraday_price_chart,
     build_market_breadth_chart,
+    build_slot_table_rows,
     build_slot_trajectory_chart,
     build_watchlist_buzz_chart,
     inject_terminal_theme_css,
@@ -39,7 +40,9 @@ from intraday_prediction_cycle import (
     SESSION_FINAL,
     classify_cycle_status,
     select_prediction_complete_cycles,
+    session_slot_window,
     slots_between,
+    trim_leading_empty_slots,
 )
 from prediction_readiness import stored_prediction_is_ready as _stored_prediction_is_ready
 from data_fetcher import (
@@ -494,11 +497,14 @@ def _cached_all_nse_session_close_predictions(
     selected_symbol: str, refresh_revision: int = 0
 ) -> dict[str, Any]:
     """Return per-slot session-close predictions for the selected symbol
-    across all remaining 5-minute slots of today's NSE session.
+    across the recently persisted 5-minute cycles and the remaining slots of
+    today's NSE session.
 
-    Each slot is a separate persisted prediction cycle (e.g. 14:45, 14:50,
-    � 15:30). The desk shows every slot so the user can track how the
-    forecast evolves as the session close approaches.
+    Each slot is a separate persisted prediction cycle (e.g. 11:20, 11:25,
+    ... 15:30). The desk shows stored cycles before the current slot as well
+    as the remaining ones, because prediction persistence always trails the
+    clock by at least part of a slot. A forward-only window would therefore
+    render an all-PENDING table even though stored forecasts exist.
     """
     drive = persistent_drive_status()
     if not drive.get("configured") or drive.get("reachable") is False:
@@ -558,7 +564,6 @@ def _cached_all_nse_session_close_predictions(
     today = pd.Timestamp.now(tz="Asia/Kolkata").date()
     now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
 
-    market_open_time = pd.Timestamp("09:15").time()
     market_close_time = pd.Timestamp("15:30").time()
 
     if now_ist.time() >= market_close_time:
@@ -569,11 +574,10 @@ def _cached_all_nse_session_close_predictions(
             "reason": "NSE session is closed.",
         }
 
-    # Start from the current 5-minute slot (or 09:15 if before market open).
-    current = now_ist.floor("5min")
-    if current.time() < market_open_time:
-        current = pd.Timestamp.combine(today, market_open_time).tz_localize("Asia/Kolkata")
-    close_ts = pd.Timestamp.combine(today, market_close_time).tz_localize("Asia/Kolkata")
+    # Include the most recently persisted cycles before the current slot so
+    # stored predictions stay visible while the current slot is inferred, and
+    # stop a few slots ahead because every forecast targets the 15:30 close.
+    window_start, window_end, current, close_ts = session_slot_window(now_ist)
 
     prediction_folder = folder_id([
         "production_data", "all_nse_minute_predictions",
@@ -589,14 +593,17 @@ def _cached_all_nse_session_close_predictions(
     canonical = canonical.replace(".NS", "").replace(".BO", "")
 
     slots: list[dict[str, Any]] = []
-    slot = current
-    while slot <= close_ts:
+    slot = window_start
+    while slot <= window_end:
         minute_key = slot.strftime("%Y%m%d_%H%M")
         prediction_file = prediction_files.get(f"predictions_{minute_key}.parquet")
         prediction_manifest_file = prediction_files.get(f"manifest_{minute_key}.json")
 
+        # Only read the manifest for slots that actually stored a prediction
+        # file; the manifest cannot exist without it and every extra Drive
+        # read slows the 60s refresh down.
         manifest_status = None
-        if prediction_manifest_file:
+        if prediction_file and prediction_manifest_file:
             try:
                 manifest_status = json.loads(
                     read_bytes(prediction_manifest_file["id"]).decode("utf-8")
@@ -653,11 +660,16 @@ def _cached_all_nse_session_close_predictions(
             "minute_key": minute_key,
             "slot_label": slot.strftime("%H:%M IST"),
             "horizon_minutes": int((close_ts - slot).total_seconds() // 60),
+            "is_upcoming": bool(slot >= current),
             "prediction": row_data,
             "manifest_status": manifest_status,
             "prediction_file_stored": file_stored,
         })
         slot += pd.Timedelta(minutes=5)
+
+    # Never lead with placeholders: start at the oldest stored cycle in the
+    # window (or the current slot when nothing was persisted yet).
+    slots = trim_leading_empty_slots(slots)
 
     return {
         "status": "OK",
@@ -1934,37 +1946,35 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
 
     session_date = slot_predictions.get("session_date", "today")
     st.markdown(f"#### 5-Minute Session Slots · {selected_symbol} ({session_date})")
+
+    stored_slots = [slot for slot in slots if slot.get("prediction")]
+    upcoming_count = sum(1 for slot in slots if slot.get("is_upcoming"))
+    if stored_slots:
+        latest_label = stored_slots[-1].get("slot_label", "—")
+        st.caption(
+            f"{len(stored_slots)} stored cycle(s) · latest {latest_label} · "
+            f"{upcoming_count} upcoming slot(s) fill in as each 5-minute capture is persisted."
+        )
+    else:
+        st.info(
+            "No stored 5-minute prediction is available for this symbol in the "
+            "displayed window yet. The desk never fabricates a forecast: slots "
+            "stay PENDING until the capture worker persists them."
+        )
+
     traj_chart = build_slot_trajectory_chart(slots)
     if traj_chart is not None:
         st.altair_chart(traj_chart, width="stretch")
 
-    table_rows = []
-    for slot in slots:
-        pred = slot.get("prediction") or {}
-        horizon = pred.get("horizon_minutes")
-        prob = pd.to_numeric(pred.get("probability_up"), errors="coerce")
-        exp_ret = pd.to_numeric(pred.get("expected_return"), errors="coerce")
-        ref_price = pd.to_numeric(pred.get("actual_market_value"), errors="coerce")
-        fc_price = (
-            float(ref_price) * (1.0 + float(exp_ret))
-            if pd.notna(ref_price) and pd.notna(exp_ret) else np.nan
-        )
-        table_rows.append({
-            "Slot (IST)": slot.get("slot_label", "—"),
-            "Horizon (min)": int(horizon) if pd.notna(horizon) else None,
-            "Signal": str(pred.get("signal") or "—"),
-            "P(up)": float(prob) * 100.0 if pd.notna(prob) else None,
-            "Exp. return (%)": float(exp_ret) * 100.0 if pd.notna(exp_ret) else None,
-            "Target close": float(fc_price) if pd.notna(fc_price) else None,
-            "Status": str(pred.get("prediction_status") or ("STORED" if slot.get("prediction_file_stored") else "PENDING")),
-        })
+    table_rows = build_slot_table_rows(slots)
 
     st.dataframe(
-        pd.DataFrame(table_rows),
+        table_rows,
         width="stretch",
         hide_index=True,
         height=min(360, 42 + 34 * len(table_rows)),
         column_config={
+            "Horizon (min)": st.column_config.NumberColumn(format="%d"),
             "P(up)": st.column_config.ProgressColumn("P(up)", format="%.1f%%", min_value=0, max_value=100),
             "Exp. return (%)": st.column_config.NumberColumn(format="%+.2f%%"),
             "Target close": st.column_config.NumberColumn(format="₹%.2f"),
