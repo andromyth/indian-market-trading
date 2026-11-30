@@ -26,6 +26,11 @@ DEFAULT_SLOT_HISTORY = 12
 # Show only the next few so the table stays focused on persisted results.
 DEFAULT_SLOT_UPCOMING = 6
 
+# Prediction persistence trails quote capture by a slot or two (the capture
+# worker drains the newest cycles first, and inference is time-capped). An
+# elapsed slot inside this grace window is still expected to arrive.
+DEFAULT_INFERENCE_LAG_SLOTS = 2
+
 SLOT_MINUTES = 5
 
 
@@ -71,6 +76,25 @@ def session_slot_window(
     window_start = max(open_ts, current - timedelta(minutes=history_minutes))
     window_end = min(close_ts, current + timedelta(minutes=upcoming_minutes))
     return window_start, window_end, current, close_ts
+
+
+def is_slot_lagging(
+    slot: Any,
+    current: Any,
+    *,
+    lag_slots: int = DEFAULT_INFERENCE_LAG_SLOTS,
+) -> bool:
+    """True when an elapsed slot is recent enough to still be in flight.
+
+    Prediction persistence trails quote capture, so the last few elapsed slots
+    routinely have no prediction file yet. Those are pending, not gaps; calling
+    them ``MISSING`` would report a pipeline failure every refresh. Only slots
+    older than the grace window count as genuine holes.
+    """
+    if slot >= current:
+        return False
+    grace = timedelta(minutes=max(0, int(lag_slots)) * SLOT_MINUTES)
+    return (current - slot) <= grace
 
 
 def trim_leading_empty_slots(

@@ -6,19 +6,21 @@ import pytest
 from slot_table import SLOT_TABLE_COLUMNS, build_slot_table_rows
 
 
+def _stored(label: str, **prediction) -> dict:
+    row = {
+        "prediction_status": "PREDICTED",
+        "signal": "BUY",
+        "probability_up": 0.61,
+        "expected_return": 0.012,
+        "actual_market_value": 100.0,
+        **prediction,
+    }
+    return {"slot_label": label, "horizon_minutes": 250, "prediction": row}
+
+
 def test_slot_table_keeps_stored_rows_and_explains_empty_slots():
     slots = [
-        {
-            "slot_label": "11:20 IST",
-            "horizon_minutes": 250,
-            "prediction": {
-                "prediction_status": "PREDICTED",
-                "signal": "BUY",
-                "probability_up": 0.61,
-                "expected_return": 0.012,
-                "actual_market_value": 100.0,
-            },
-        },
+        _stored("11:20 IST"),
         {"slot_label": "11:25 IST", "horizon_minutes": 245, "is_upcoming": False},
         {"slot_label": "11:30 IST", "horizon_minutes": 240, "is_upcoming": True},
         {
@@ -36,8 +38,8 @@ def test_slot_table_keeps_stored_rows_and_explains_empty_slots():
     assert table.loc[0, "Status"] == "PREDICTED"
     assert table.loc[0, "Signal"] == "BUY"
     assert table.loc[0, "P(up)"] == 61.0
-    assert table.loc[0, "Exp. return (%)"] == 1.2
-    assert table.loc[0, "Target close"] == 101.2
+    assert table.loc[0, "Exp. return (%)"] == "+1.20%"
+    assert table.loc[0, "Target close"] == "₹101.20"
     assert table.loc[0, "Horizon (min)"] == 250.0
 
     # Elapsed slot without a stored prediction is a pipeline gap, an upcoming
@@ -46,12 +48,47 @@ def test_slot_table_keeps_stored_rows_and_explains_empty_slots():
     assert table.loc[2, "Status"] == "PENDING"
     assert table.loc[3, "Status"] == "NO_ROW"
 
-    # Empty slots must render blank, never the literal string "None". The
-    # horizon is a property of the slot, so it stays populated.
-    for column in ("P(up)", "Exp. return (%)", "Target close"):
-        assert table[column].dtype == float
-        assert table.loc[[1, 2, 3], column].isna().all()
-    assert table["Horizon (min)"].tolist() == [250.0, 245.0, 240.0, 235.0]
+    # Exp. return and Target close are pre-formatted strings so no grid can
+    # print the literal "None" for a missing value.
+    for column in ("Exp. return (%)", "Target close"):
+        assert table.loc[[1, 2, 3], column].tolist() == ["—", "—", "—"]
+
+    # P(up) stays numeric so it renders as a progress bar; NaN is blank there.
+    assert table["P(up)"].dtype == float
+    assert table.loc[[1, 2, 3], "P(up)"].isna().all()
+
+    # Horizon is a property of the slot, so it stays populated.
+    assert table["Horizon (min)"].notna().all()
+
+
+def test_slot_table_marks_recently_elapsed_slots_pending_not_missing():
+    slots = [
+        {"slot_label": "12:05 IST", "horizon_minutes": 205},
+        {"slot_label": "12:10 IST", "horizon_minutes": 200, "is_lagging": True},
+        {"slot_label": "12:15 IST", "horizon_minutes": 195, "is_lagging": True},
+        {"slot_label": "12:35 IST", "horizon_minutes": 175, "is_upcoming": True},
+    ]
+
+    table = build_slot_table_rows(slots)
+
+    # Inference trails capture: the newest elapsed slots are pending.
+    assert table["Status"].tolist() == ["MISSING", "PENDING", "PENDING", "PENDING"]
+
+
+def test_slot_table_never_emits_the_none_literal():
+    table = build_slot_table_rows(
+        [
+            {"slot_label": "12:05 IST", "horizon_minutes": 205},
+            {"slot_label": "12:10 IST", "horizon_minutes": 200, "is_upcoming": True},
+            _stored("12:15 IST", probability_up=None, expected_return=None,
+                    actual_market_value=None),
+        ]
+    )
+
+    assert table.astype(str).apply(lambda col: col.eq("None")).to_numpy().sum() == 0
+    assert table.loc[2, "Exp. return (%)"] == "—"
+    assert table.loc[2, "Target close"] == "—"
+    assert table.loc[2, "Signal"] == "BUY"
 
 
 def test_slot_table_uses_slot_horizon_when_prediction_lacks_one():

@@ -42,7 +42,11 @@ from intraday_prediction_cycle import (
     select_prediction_complete_cycles,
     slots_between,
 )
-from slot_window import session_slot_window, trim_leading_empty_slots
+from slot_window import (
+    is_slot_lagging,
+    session_slot_window,
+    trim_leading_empty_slots,
+)
 from prediction_readiness import stored_prediction_is_ready as _stored_prediction_is_ready
 from data_fetcher import (
     INDEX_TICKER_MAP,
@@ -660,6 +664,7 @@ def _cached_all_nse_session_close_predictions(
             "slot_label": slot.strftime("%H:%M IST"),
             "horizon_minutes": int((close_ts - slot).total_seconds() // 60),
             "is_upcoming": bool(slot >= current),
+            "is_lagging": is_slot_lagging(slot, current),
             "prediction": row_data,
             "manifest_status": manifest_status,
             "prediction_file_stored": file_stored,
@@ -1974,9 +1979,11 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
         height=min(360, 42 + 34 * len(table_rows)),
         column_config={
             "Horizon (min)": st.column_config.NumberColumn(format="%d"),
-            "P(up)": st.column_config.ProgressColumn("P(up)", format="%.1f%%", min_value=0, max_value=100),
-            "Exp. return (%)": st.column_config.NumberColumn(format="%+.2f%%"),
-            "Target close": st.column_config.NumberColumn(format="₹%.2f"),
+            "P(up)": st.column_config.ProgressColumn(
+                "P(up)", format="%.1f%%", min_value=0, max_value=100
+            ),
+            # Exp. return and Target close are pre-formatted strings: a
+            # formatted NumberColumn prints null cells as the literal "None".
         },
     )
 

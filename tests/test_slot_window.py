@@ -6,7 +6,11 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from slot_window import session_slot_window, trim_leading_empty_slots
+from slot_window import (
+    is_slot_lagging,
+    session_slot_window,
+    trim_leading_empty_slots,
+)
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -62,6 +66,28 @@ def test_slot_window_never_ends_after_the_session_close():
 def test_slot_window_rejects_values_that_are_not_datetimes():
     with pytest.raises(TypeError):
         session_slot_window("2026-11-30T11:31:00")
+
+
+def test_is_slot_lagging_marks_the_last_two_elapsed_slots():
+    current = _ist(12, 20)
+
+    assert is_slot_lagging(_ist(12, 15), current)
+    assert is_slot_lagging(_ist(12, 10), current)
+    # Three slots behind is a genuine pipeline hole.
+    assert not is_slot_lagging(_ist(12, 5), current)
+
+
+def test_is_slot_lagging_never_marks_the_current_or_future_slot():
+    current = _ist(12, 20)
+
+    assert not is_slot_lagging(_ist(12, 20), current)
+    assert not is_slot_lagging(_ist(12, 25), current)
+
+
+def test_is_slot_lagging_honours_a_zero_grace_window():
+    current = _ist(12, 20)
+
+    assert not is_slot_lagging(_ist(12, 15), current, lag_slots=0)
 
 
 def _slot(label: str, *, stored: bool = False, upcoming: bool = False) -> dict:
