@@ -21,13 +21,13 @@ from ui_charts import (
     build_delivery_candlestick_forecast_chart,
     build_intraday_price_chart,
     build_market_breadth_chart,
-    build_slot_table_rows,
     build_slot_trajectory_chart,
     build_watchlist_buzz_chart,
     inject_terminal_theme_css,
     render_probability_gauge_html,
     signal_pill_html,
 )
+from slot_table import build_slot_table_rows
 
 # INDstocks credentials and API access are reserved for the singleton Cloud Run worker.
 os.environ["INDSTOCKS_AUTH_MODE"] = "disabled"
