@@ -96,3 +96,30 @@ def test_target_session_respects_weekends_and_exchange_holidays():
 
     monday_preopen = datetime(2026, 10, 12, 1, 0, tzinfo=timezone.utc)
     assert target_session_date(monday_preopen).isoformat() == "2026-10-12"
+
+
+def test_alias_map_matches_exchange_context_and_smallcap_names():
+    small_universe = pd.DataFrame({
+        "SYMBOL": ["BEL", "FOCUS", "KTKBANK"],
+        "NAME OF COMPANY": [
+            "Bharat Electronics Limited",
+            "Focus Lighting and Fixtures Limited",
+            "Karnataka Bank Limited",
+        ],
+    })
+    aliases = build_alias_map(small_universe)
+    assert extract_mentions("NSE: BEL bags defence order reported by regional portal", aliases) == ["BEL"]
+    assert extract_mentions("BEL shares gain 4% after work order announcement", aliases) == ["BEL"]
+    assert extract_mentions("Focus Lighting and Fixtures wins retail contract", aliases) == ["FOCUS"]
+    # Generic 3-letter words without exchange/share context do not trigger false positives.
+    assert extract_mentions("Markets are open for business today", aliases) == []
+
+
+def test_watchlist_includes_regional_and_open_web_sources():
+    from market_watchlist import WATCHLIST_SOURCES
+
+    domains = {src[1] for src in WATCHLIST_SOURCES}
+    assert "*" in domains
+    assert "tradebrains.in" in domains
+    assert "goodreturns.in" in domains
+    assert "thehindubusinessline.com" in domains

@@ -767,7 +767,19 @@ def _today_stock_watchlist() -> dict:
     except Exception:
         universe = pd.DataFrame()
     sources = fetch_watchlist_articles()
-    return build_stock_watchlist(universe, sources, max_stocks=5)
+    return build_stock_watchlist(universe, sources, max_stocks=25)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_symbol_news(symbol: str, company: str, refresh_revision: int = 0) -> list[dict]:
+    """Fetch broad & local-portal news stories specifically mentioning the selected stock."""
+    del refresh_revision
+    try:
+        from market_watchlist import fetch_symbol_news_articles
+
+        return fetch_symbol_news_articles(symbol, company=company, max_items=8)
+    except Exception:
+        return []
 
 
 if "watchlist_revision" not in st.session_state:
@@ -2047,10 +2059,10 @@ if interface_mode == "Live Test":
     ) or "Intraday · 5 minute"
 
     if workspace == "Market overview":
-        if stocks:
-            ov_left, ov_right = st.columns([1.25, 1.0], gap="large")
-            with ov_left:
-                st.markdown("#### Today's Active Radar")
+        ov_left, ov_right = st.columns([1.25, 1.0], gap="large")
+        with ov_left:
+            st.markdown("#### Today's Active Radar")
+            if stocks:
                 buzz_chart = build_watchlist_buzz_chart(stocks)
                 if buzz_chart is not None:
                     st.altair_chart(buzz_chart, width="stretch")
@@ -2068,35 +2080,64 @@ if interface_mode == "Live Test":
                     pd.DataFrame(watch_rows),
                     width="stretch",
                     hide_index=True,
-                    height=min(300, 44 + 34 * max(1, len(watch_rows))),
+                    height=min(360, 44 + 34 * max(1, len(watch_rows))),
                 )
-            with ov_right:
-                st.markdown(f"#### {selected_root or 'Selected Stock'} Headlines")
-                selected_watch = next(
-                    (item for item in stocks if str(item.get("symbol") or "").strip().upper() == selected_root),
-                    None,
+            else:
+                st.info(watch_data.get("message") or "No broad radar matches yet.")
+        with ov_right:
+            st.markdown(f"#### {selected_root or 'Selected Stock'} News & Exchange Filings")
+            selected_watch = next(
+                (item for item in stocks if str(item.get("symbol") or "").strip().upper() == selected_root),
+                None,
+            )
+            headlines = list((selected_watch or {}).get("headlines", []) or [])
+            seen_urls = {str(h.get("url") or "") for h in headlines if h.get("url")}
+            if selected_root:
+                direct_news = _cached_symbol_news(
+                    selected_root,
+                    company_by_symbol.get(selected_root, ""),
+                    refresh_revision,
                 )
-                headlines = (selected_watch or {}).get("headlines", []) or []
-                if headlines:
-                    for article in headlines[:6]:
-                        title = html.escape(str(article.get("title", "Market article")))
-                        url = str(article.get("url", ""))
-                        publisher = html.escape(str(article.get("publisher", article.get("domain", "News"))))
-                        published = html.escape(str(article.get("published_utc", ""))[:16].replace("T", " "))
-                        link_html = (
-                            f'<a href="{html.escape(url)}" target="_blank" style="color:#0f172a;text-decoration:none;font-weight:700;">{title}</a>'
-                            if url.startswith(("https://", "http://"))
-                            else f'<strong>{title}</strong>'
-                        )
+                for item in direct_news:
+                    u = str(item.get("url") or "")
+                    if u and u not in seen_urls:
+                        headlines.append(item)
+                        seen_urls.add(u)
+            if headlines:
+                for article in headlines[:8]:
+                    title = html.escape(str(article.get("title", "Market article")))
+                    url = str(article.get("url", ""))
+                    publisher = html.escape(str(article.get("publisher", article.get("domain", "News"))))
+                    published = html.escape(str(article.get("published_utc", ""))[:16].replace("T", " "))
+                    link_html = (
+                        f'<a href="{html.escape(url)}" target="_blank" style="color:#0f172a;text-decoration:none;font-weight:700;">{title}</a>'
+                        if url.startswith(("https://", "http://"))
+                        else f'<strong>{title}</strong>'
+                    )
+                    st.markdown(
+                        f'<div class="terminal-card" style="padding:.7rem .9rem;margin-bottom:.5rem;">'
+                        f'{link_html}<div class="terminal-sub">{publisher} · {published} UTC</div></div>',
+                        unsafe_allow_html=True,
+                    )
+            else:
+                st.info("No recent local or portal news found for the selected ticker.")
+
+            if selected_root:
+                try:
+                    filings = _cached_live_announcements(selected_root)[:4]
+                except Exception:
+                    filings = []
+                if filings:
+                    st.markdown("**Official NSE Announcements**")
+                    for filing in filings:
+                        subj = html.escape(str(filing.get("desc") or filing.get("attchmntText") or "Corporate filing")[:180])
+                        dt_str = html.escape(str(filing.get("an_dt") or filing.get("exchdisstime") or ""))
                         st.markdown(
-                            f'<div class="terminal-card" style="padding:.7rem .9rem;margin-bottom:.5rem;">'
-                            f'{link_html}<div class="terminal-sub">{publisher} · {published} UTC</div></div>',
+                            f'<div class="terminal-card" style="padding:.55rem .85rem;margin-bottom:.4rem;border-left:3px solid #0f766e;">'
+                            f'<div style="font-weight:650;font-size:.88rem;">{subj}</div>'
+                            f'<div class="terminal-sub">NSE Filing · {dt_str}</div></div>',
                             unsafe_allow_html=True,
                         )
-                else:
-                    st.info("No recent news headlines for the selected ticker.")
-        else:
-            st.info(watch_data.get("message") or "No recent source-backed stocks available.")
         with st.expander("Publisher feed health", expanded=False):
             st.dataframe(pd.DataFrame(sources), width="stretch", hide_index=True)
 

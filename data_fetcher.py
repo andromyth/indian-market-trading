@@ -47,8 +47,9 @@ except Exception:
 
 NEWS_FEEDS = [
     "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms",
-    "https://www.moneycontrol.com/rss/marketreports.xml",
-    "https://www.moneycontrol.com/rss/business.xml",
+    "https://www.livemint.com/rss/markets",
+    "https://www.business-standard.com/rss/markets-106.rss",
+    "https://news.google.com/rss/search?q=(NSE+OR+BSE)+(shares+OR+order+OR+results+OR+dividend+OR+smallcap+OR+midcap)+India+when:4d&hl=en-IN&gl=IN&ceid=IN:en",
 ]
 
 IST = ZoneInfo("Asia/Kolkata")
