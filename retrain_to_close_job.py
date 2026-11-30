@@ -19,14 +19,14 @@ import subprocess
 import sys
 import tempfile
 import traceback
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from market_session_guard import latest_completed_nse_session
+from market_session_guard import is_nse_trading_day, latest_completed_nse_session
 
 ARCHIVE_REL = "production_data/nse_official/intraday_seed/olo_5m_archive/symbols"
 FNO_REL = "production_data/nse_official/fno"
@@ -67,6 +67,58 @@ def archive_freshness(last_session: object, expected_session: object) -> tuple[b
     if last < expected:
         return False, f"archive is stale: last session {last}, expected {expected}"
     return True, ""
+
+
+def previous_nse_session(session_iso: object) -> str:
+    """Return the NSE trading session immediately preceding ``session_iso``."""
+    raw = str(session_iso or "")[:10]
+    if not raw:
+        return ""
+    d = date.fromisoformat(raw) - timedelta(days=1)
+    for _ in range(30):
+        if is_nse_trading_day(d):
+            return d.isoformat()
+        d -= timedelta(days=1)
+    return (date.fromisoformat(raw) - timedelta(days=1)).isoformat()
+
+
+def context_freshness(
+    equity_last: object,
+    nifty_last: object,
+    fno_last: object,
+    expected_session: object,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Verify equity 5m, NIFTY 5m, and PIT F&O inputs are all fresh for ``expected_session``.
+
+    Training on session D reads F&O rows strictly prior to D (``date < D``),
+    so the minimum F&O date required to cover 100% of ``expected_session`` is
+    ``previous_nse_session(expected_session)``.
+    """
+    expected = str(expected_session or "")[:10]
+    expected_fno = previous_nse_session(expected)
+    eq_ok, eq_reason = archive_freshness(equity_last, expected)
+    nifty_ok, nifty_reason = archive_freshness(nifty_last, expected)
+    fno_ok, fno_reason = archive_freshness(fno_last, expected_fno)
+    reasons = []
+    if not eq_ok:
+        reasons.append(f"equity: {eq_reason}")
+    if not nifty_ok:
+        reasons.append(f"nifty_5m: {nifty_reason}")
+    if not fno_ok:
+        reasons.append(f"fno: {fno_reason}")
+    fno_str = str(fno_last or "")[:10]
+    details = {
+        "expected_latest_session": expected,
+        "expected_fno_session": expected_fno,
+        "archive_last_session": str(equity_last or "")[:10] or None,
+        "nifty_last_session": str(nifty_last or "")[:10] or None,
+        "fno_last_date": fno_str or None,
+        "equity_fresh": eq_ok,
+        "nifty_fresh": nifty_ok,
+        "fno_fresh": fno_ok,
+        "fno_up_to_target_session": bool(fno_str and expected and fno_str >= expected),
+    }
+    return (not reasons), "; ".join(reasons), details
 
 
 def _norm_symbol(value: object) -> str:
@@ -284,6 +336,22 @@ def _download_inputs(root: Path, args: argparse.Namespace) -> tuple[Path, Path, 
             "No multi-year F&O parquet found in Drive. Run "
             "nse_fno_udiff_ingest.py --rebuild-derived-start 2024-11-01 first."
         )
+    if fno_path.name != "fno_daily_features_2026.parquet":
+        current_fno_path = _remote_first(store, FNO_REL, ("fno_daily_features_2026.parquet",))
+        if current_fno_path is not None and current_fno_path != fno_path:
+            base_fno = pd.read_parquet(fno_path)
+            cur_fno = pd.read_parquet(current_fno_path)
+            if not cur_fno.empty and {"symbol", "date"}.issubset(cur_fno.columns):
+                merged_fno = pd.concat([base_fno, cur_fno], ignore_index=True, sort=False)
+                merged_fno["symbol"] = merged_fno["symbol"].astype(str).str.upper()
+                merged_fno["date"] = pd.to_datetime(merged_fno["date"], errors="coerce").dt.normalize()
+                merged_fno = (
+                    merged_fno.dropna(subset=["symbol", "date"])
+                    .drop_duplicates(["symbol", "date"], keep="last")
+                    .sort_values(["symbol", "date"])
+                    .reset_index(drop=True)
+                )
+                merged_fno.to_parquet(fno_path, index=False)
     nifty_path = _remote_first(
         store, f"{ARCHIVE_REL}/symbol={NIFTY_SYMBOL}", NIFTY_FILES
     )
@@ -554,14 +622,18 @@ def main(argv: list[str] | None = None) -> int:
                 else latest_completed_nse_session(datetime.now(IST)).isoformat()
             )
             equity_last = (report.get("equity") or {}).get("last_session")
-            fresh, freshness_reason = archive_freshness(equity_last, expected)
+            nifty_last = (report.get("nifty") or {}).get("max_date")
+            fno_last = (report.get("fno") or {}).get("max_date")
+            fresh, freshness_reason, freshness_details = context_freshness(
+                equity_last, nifty_last, fno_last, expected
+            )
             status.update(
                 {
-                    "expected_latest_session": expected,
-                    "archive_last_session": equity_last,
+                    **freshness_details,
                     "archive_fresh": fresh,
                 }
             )
+            print("RETRAIN_CONTEXT_FRESHNESS=" + json.dumps(freshness_details, sort_keys=True), flush=True)
             if not fresh and not args.allow_stale_archive:
                 write_status(
                     status="DATA_NOT_READY",
@@ -664,12 +736,16 @@ def main(argv: list[str] | None = None) -> int:
         artifacts.extend([training_report, bundle, log_path])
         if not bundle.is_file() or not training_report.is_file():
             raise RuntimeError("trainer did not write the candidate bundle and report")
-        result = json.loads(training_report.read_text(encoding="utf-8")).get("result", {})
+        report_doc = json.loads(training_report.read_text(encoding="utf-8"))
+        result = report_doc.get("result", {})
+        training_coverage = report_doc.get("coverage")
+        print("COVERAGE_REPORT=" + json.dumps(training_coverage, sort_keys=True), flush=True)
         gate = result.get("gate") or {}
         status.update(
             {
                 "status": "COMPLETED_PASS" if result.get("verdict") == "PASS" else "COMPLETED_FAIL",
                 "training_verdict": result.get("verdict"),
+                "training_coverage": training_coverage,
                 "gate": gate,
                 "holdout_auc": result.get("holdout_auc"),
                 "holdout_trading": result.get("holdout_trading"),

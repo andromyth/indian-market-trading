@@ -791,7 +791,7 @@ def _rebuild_derived_range(
     derived: Path | None = None,
     meta_path: Path | None = None,
     upload: bool = True,
-) -> None:
+) -> pd.DataFrame:
     if start > end:
         raise ValueError("F&O rebuild start must be on or before end")
     frames = []
@@ -871,13 +871,22 @@ def _rebuild_derived_range(
         f"symbols={combined['symbol'].nunique():,}",
         flush=True,
     )
+    return combined
 
 
 def _rebuild_derived_2026() -> None:
-    _rebuild_derived_range(
+    combined = _rebuild_derived_range(
         date(2026, 1, 1),
         min(date.today(), date(2026, 12, 31)),
     )
+    if not combined.empty:
+        _merge_into_target(
+            combined,
+            derived=RANGE_DERIVED,
+            meta_path=RANGE_DERIVED_META,
+            require_existing=True,
+            upload=True,
+        )
 
 
 def main() -> None:

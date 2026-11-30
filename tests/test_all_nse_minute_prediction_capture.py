@@ -1177,6 +1177,55 @@ def test_fno_drive_failure_keeps_cached_context_status_visible(tmp_path, monkeyp
     assert first["RELIANCE"]["pcr"] == pytest.approx(1.2)
     assert second["RELIANCE"]["pcr"] == pytest.approx(1.2)
 
+
+def test_fno_context_falls_back_to_range_file_and_seeds_nifty_from_drive(tmp_path, monkeypatch):
+    import all_nse_intraday_model as model
+
+    predictor = capture.AllNSEMinutePredictor(tmp_path)
+    range_df = pd.DataFrame([{
+        "symbol": "RELIANCE",
+        "date": "2026-11-27",
+        "fno_pcr": 1.15,
+        "fno_oi_change": 50.0,
+        "fno_fut_return": 0.005,
+        "fno_fut_oi": 5000.0,
+        "fno_fut_basis": 0.001,
+    }])
+    nifty_df = pd.DataFrame({
+        "Timestamp": pd.date_range("2026-11-27 09:20", periods=3, freq="5min"),
+        "Close": [25000.0, 25010.0, 25020.0],
+    })
+
+    calls = []
+
+    def fake_download(remote, local):
+        calls.append(remote)
+        local.parent.mkdir(parents=True, exist_ok=True)
+        if remote == capture.FNO_DAILY_REMOTE:
+            raise RuntimeError("primary missing")
+        if remote == capture.FNO_DAILY_FALLBACK_REMOTE:
+            range_df.to_parquet(local, index=False)
+            return
+        if remote == capture.NIFTY_MERGED_REMOTE:
+            nifty_df.to_parquet(local, index=False)
+            return
+        raise RuntimeError(f"unexpected remote: {remote}")
+
+    monkeypatch.setattr(model, "_drive_download", fake_download)
+    monkeypatch.setattr("persistent_store.gdrive_config", lambda: {"configured": True})
+
+    minute = pd.Timestamp("2026-11-30 09:25:00", tz=IST)
+    context, status, source_date = predictor._load_completed_fno_context(minute)
+    assert status == "OK"
+    assert source_date == "2026-11-27"
+    assert context["RELIANCE"]["pcr"] == pytest.approx(1.15)
+    assert calls == [capture.FNO_DAILY_REMOTE, capture.FNO_DAILY_FALLBACK_REMOTE]
+
+    seeded = predictor._seed_market_history_from_drive(minute)
+    assert seeded is True
+    assert len(predictor._market_history) == 3
+    assert predictor._market_history["Close"].iloc[-1] == pytest.approx(25020.0)
+
 def test_history_seed_progress_is_published_before_universe_seed_finishes(tmp_path):
     predictor = capture.AllNSEMinutePredictor(tmp_path)
     predictor._symbols = ["AAA", "BBB", "CCC"]

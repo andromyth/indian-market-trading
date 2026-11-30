@@ -530,7 +530,7 @@ def _run_all_nse_prediction_in_worker(
         if deadline_seconds is None
         else max(0.0, float(deadline_seconds))
     )
-    if budget < 15.0:
+    if deadline_seconds is not None and budget < 15.0:
         fallback["reason"] = (
             f"Remaining tick budget ({budget:.1f}s) is too small to run prediction "
             "before the next 5-minute capture; queued for backlog drain."

@@ -782,6 +782,22 @@ def test_all_nse_in_worker_prediction_falls_back_on_deadline(monkeypatch):
     assert result["prediction_latency_seconds"] >= 0.05
 
 
+def test_all_nse_in_worker_prediction_defers_when_tick_budget_too_small(monkeypatch):
+    import autonomous_intraday_worker_service as service
+
+    class NeverCalledPredictor:
+        def run_for_capture(self, *args, **kwargs):
+            raise AssertionError("predictor must not run when remaining tick budget < 15s")
+
+    monkeypatch.setattr(service, "ALL_NSE_MINUTE_PREDICTOR", NeverCalledPredictor())
+    monkeypatch.setattr(service, "ALL_NSE_IN_WORKER_PREDICTION", True)
+    capture = {"status": "STORED", "cycle_minute_ist": "2026-11-27T09:20:00+05:30"}
+
+    result = service._run_all_nse_prediction_in_worker(capture, deadline_seconds=5.0)
+    assert result["status"] == "PREDICTION_PENDING"
+    assert "Remaining tick budget" in result["reason"]
+
+
 def test_backlog_drain_predicts_missing_slots(monkeypatch):
     import autonomous_intraday_worker_service as service
     import drive_all_nse_prediction_compiler as compiler

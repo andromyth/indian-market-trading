@@ -32,7 +32,7 @@ on:
       session_date:
         description: "Optional NSE session to backfill and train through (YYYY-MM-DD; blank = latest completed session)"
         required: false
-        default: "2026-11-27"
+        default: ""
       skip_gap_backfill:
         description: "Skip the same-day provider gap backfill step (no Cloud Run invocation)"
         required: false
@@ -73,7 +73,7 @@ jobs:
       COST: ${{ inputs.cost || '0.0011' }}
       WARMUP_BARS: ${{ inputs.warmup_bars || '3' }}
       CONSOLIDATE_LIVE_DAYS: ${{ inputs.consolidate_live_days || '5' }}
-      SESSION_DATE: ${{ inputs.session_date || '2026-11-27' }}
+      SESSION_DATE: ${{ inputs.session_date || '' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -114,6 +114,41 @@ jobs:
             args+=(--date "$SESSION_DATE")
           fi
           python -u scripts/same_day_gap_backfill.py "${args[@]}"
+
+      # Guarantee NIFTY 5m and F&O context on Drive are up to date even if earlier
+      # scheduled sync workflows were delayed or throttled before retrain fires.
+      - name: Sync NIFTY 5m context to Google Drive
+        continue-on-error: true
+        shell: bash
+        env:
+          GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+        run: |
+          set -euo pipefail
+          args=(--range "1mo")
+          if [ -n "${SESSION_DATE:-}" ]; then
+            args+=(--end "$SESSION_DATE")
+          fi
+          python -u scripts/sync_nifty_5m_context.py "${args[@]}"
+
+      - name: Sync F&O UDiFF context to Google Drive
+        continue-on-error: true
+        shell: bash
+        env:
+          INDIAN_MARKET_RESEARCH_ROOT: ${{ github.workspace }}/.market_data
+          GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SESSION_DATE:-}" ]; then
+            python -u nse_fno_udiff_ingest.py --date "$SESSION_DATE"
+          else
+            python -u nse_fno_udiff_ingest.py --days-back 5
+          fi
 
       - name: Build training image
         shell: bash
@@ -176,4 +211,4 @@ jobs:
             "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$JOB\"" \
             --project="$PROJECT_ID" --limit=120 --order=desc \
             --format='value(timestamp,textPayload)' 2>/dev/null \
-            | grep -aE "RETRAIN_STATUS|RETRAIN_CONSOLIDATION|CONSOLIDATE_INCOMPLETE_SESSION|TRAIN_UNIVERSE|DATA_NOT_READY|TRAIN_FAILED|Traceback|COMPLETED_|UPLOAD_FAILED" || true
+            | grep -aE "RETRAIN_STATUS|RETRAIN_CONSOLIDATION|RETRAIN_CONTEXT_FRESHNESS|COVERAGE_REPORT|CONSOLIDATE_INCOMPLETE_SESSION|TRAIN_UNIVERSE|DATA_NOT_READY|TRAIN_FAILED|Traceback|COMPLETED_|UPLOAD_FAILED" || true

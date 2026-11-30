@@ -30,6 +30,32 @@ def test_archive_freshness_compares_sessions():
     assert job.archive_freshness(None, "2026-11-23")[0] is False
 
 
+def test_context_freshness_requires_fresh_equity_nifty_and_prior_session_fno():
+    # For expected session 2026-11-27 (Fri), previous trading day is 2026-11-26 (Thu).
+    assert job.previous_nse_session("2026-11-27") == "2026-11-26"
+    assert job.previous_nse_session("2026-11-25") == "2026-11-23"  # 2026-11-24 is a holiday
+
+    ok, reason, details = job.context_freshness(
+        "2026-11-27", "2026-11-27", "2026-11-26", "2026-11-27"
+    )
+    assert ok is True
+    assert reason == ""
+    assert details["nifty_fresh"] is True
+    assert details["fno_fresh"] is True
+
+    ok_stale_nifty, reason_nifty, _ = job.context_freshness(
+        "2026-11-27", "2026-11-20", "2026-11-26", "2026-11-27"
+    )
+    assert ok_stale_nifty is False
+    assert "nifty_5m" in reason_nifty
+
+    ok_stale_fno, reason_fno, _ = job.context_freshness(
+        "2026-11-27", "2026-11-27", "2026-11-20", "2026-11-27"
+    )
+    assert ok_stale_fno is False
+    assert "fno" in reason_fno
+
+
 def test_choose_universe_prefers_fno_liquidity_and_drops_index():
     fno = pd.DataFrame(
         {
