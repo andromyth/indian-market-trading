@@ -22,11 +22,17 @@ on:
         required: false
         default: ""
   schedule:
-    # 22:00 IST = 16:30 UTC
+    # Primary 22:00 IST = 16:30 UTC.
     - cron: "30 16 * * 1-5"
+    # Fallback 23:30 IST = 18:00 UTC. GitHub Actions cron is frequently
+    # delayed or dropped for this repository, so retry the idempotent
+    # learning/retrain pass on the same trading day. The dedupe gate below
+    # skips the fallback when the primary already succeeded.
+    - cron: "0 18 * * 1-5"
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: daily-model-retraining
@@ -35,8 +41,68 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  dedupe:
+    name: Skip duplicate same-day scheduled run
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: Check for an earlier successful run today (IST)
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW_FILE: model_retraining_pipeline.yml
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "NON_SCHEDULE_RUN — duplicate guard bypassed"
+            exit 0
+          fi
+          python - <<'PY'
+          import json
+          import os
+          import urllib.request
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          IST = ZoneInfo("Asia/Kolkata")
+          now = datetime.now(IST)
+          cutoff = now.replace(hour=15, minute=30, second=0, microsecond=0)
+          repo = os.environ["GITHUB_REPOSITORY"]
+          workflow = os.environ["WORKFLOW_FILE"]
+          current = int(os.environ["GITHUB_RUN_ID"])
+          request = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/actions/workflows/{workflow}/runs?per_page=50",
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              },
+          )
+          skip = False
+          try:
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  runs = json.loads(response.read() or b"{}").get("workflow_runs", [])
+              skip = any(
+                  run.get("id") != current
+                  and run.get("conclusion") == "success"
+                  and datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")).astimezone(IST) >= cutoff
+                  for run in runs
+              )
+          except Exception as exc:  # never let the guard block a real run
+              print(f"DUPLICATE_RUN_CHECK_ERROR {type(exc).__name__}: {exc}; defaulting skip=false")
+              skip = False
+          print(f"DUPLICATE_RUN_CHECK skip={skip} cutoff_ist={cutoff.isoformat()}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"skip={'true' if skip else 'false'}\n")
+          PY
+
   retrain:
     name: Prediction learning and model retraining (22:00 IST)
+    needs: dedupe
+    if: needs.dedupe.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:

@@ -2,8 +2,8 @@ name: Deploy daily-snapshot-backfill Cloud Run Job
 
 # Builds a fresh image and redeploys the Cloud Run Job definition.
 # Run this once after merging, or whenever the job code / image spec changes.
-# It does NOT trigger an execution; that is done by the Cloud Scheduler job
-# (or by daily_snapshot_backfill_schedule.yml).
+# It does NOT trigger an execution; execution is triggered by the schedule in
+# daily_snapshot_backfill_pipeline.yml (or by workflow_dispatch on that file).
 
 on:
   workflow_dispatch:
@@ -70,6 +70,26 @@ jobs:
               --project="$PROJECT_ID" --region="$REGION" --quiet || true
           done
 
+      - name: Resolve Drive secret bindings
+        id: secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          SECRETS="GOOGLE_DRIVE_ROOT_ID=google-drive-root-id:latest,GDRIVE_ROOT_FOLDER_ID=google-drive-root-id:latest,GOOGLE_OAUTH_TOKEN_JSON=google-oauth-token-json:latest"
+          # google-service-account-json is optional (OAuth alone supports Drive
+          # read/write). Only bind it when it exists and is a valid key, matching
+          # deploy_autonomous_intraday_cloud_run.sh. Binding a missing/invalid
+          # secret makes `gcloud run jobs deploy` fail.
+          if gcloud secrets describe google-service-account-json --project="$PROJECT_ID" >/dev/null 2>&1 \
+             && gcloud secrets versions access latest --secret google-service-account-json --project="$PROJECT_ID" 2>/dev/null \
+             | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if isinstance(d,dict) and d.get("type")=="service_account" and d.get("client_email") and d.get("private_key") else 1)' >/dev/null 2>&1; then
+            SECRETS="$SECRETS,GOOGLE_SERVICE_ACCOUNT_JSON=google-service-account-json:latest"
+          else
+            echo "::warning::google-service-account-json is missing or invalid; deploying with OAuth-only Drive access."
+          fi
+          echo "secrets=$SECRETS" >> "$GITHUB_OUTPUT"
+          echo "RESOLVED_SECRETS=$SECRETS"
+
       - name: Build snapshot-backfill image
         shell: bash
         run: |
@@ -102,7 +122,7 @@ jobs:
             --max-retries 1 \
             --command python --args="-u,snapshot_backfill_job.py" \
             --set-env-vars "BACKFILL_LOOKBACK_DAYS=30,BACKFILL_MAX_PER_RUN=10,BACKFILL_STOP_HOUR=8,BACKFILL_STOP_MIN=30,BACKFILL_SMOKE=${{ github.event.inputs.smoke || 'false' }}" \
-            --set-secrets "GOOGLE_DRIVE_ROOT_ID=google-drive-root-id:latest,GDRIVE_ROOT_FOLDER_ID=google-drive-root-id:latest,GOOGLE_OAUTH_TOKEN_JSON=google-oauth-token-json:latest,GOOGLE_SERVICE_ACCOUNT_JSON=google-service-account-json:latest"
+            --set-secrets "${{ steps.secrets.outputs.secrets }}"
           gcloud run jobs describe "$JOB" \
             --project="$PROJECT_ID" --region="$REGION" \
             --format='yaml(name,spec.template.spec.template.spec.containers[0].image,spec.template.spec.template.spec.timeoutSeconds,spec.template.spec.template.spec.maxRetries)'
