@@ -4,6 +4,7 @@ The ledger records simulated fills in SQLite. It never submits broker orders.
 """
 from __future__ import annotations
 
+import html
 import math
 import os
 import re
@@ -1000,157 +1001,240 @@ def _render_live_market_overview(
         )
 
 
-def render_paper_trading(snapshot_loader, delivery_prediction_loader=None) -> None:
-    """Render separate Intraday and Delivery books using existing project models."""
+POPULAR_NSE_CHIPS = (
+    "SBIN",
+    "RELIANCE",
+    "TCS",
+    "HDFCBANK",
+    "INFY",
+    "ICICIBANK",
+    "BHARTIARTL",
+    "ITC",
+)
+
+
+def build_square_off_order(symbol: str, position_qty: int) -> dict[str, int | str] | None:
+    """Return closing side and quantity for an open position, or None if flat."""
+    qty = int(position_qty or 0)
+    if qty == 0:
+        return None
+    return {
+        "symbol": normalize_symbol(symbol),
+        "side": "SELL" if qty > 0 else "BUY",
+        "quantity": abs(qty),
+    }
+
+
+def calculate_margin_utilization(book_state: dict) -> dict[str, float]:
+    """Summarize gross exposure, margin reserve, and utilization percentage for a book."""
+    equity = max(0.0, float(book_state.get("equity") or 0.0))
+    long_val = max(0.0, float(book_state.get("long_market_value") or 0.0))
+    short_val = max(0.0, float(book_state.get("short_liability") or 0.0))
+    initial_margin = max(0.0, float(book_state.get("initial_margin_required") or 0.0))
+    available_cash = float(book_state.get("available_cash") or 0.0)
+    gross_exposure = long_val + short_val
+    used_capital = long_val + initial_margin
+    denominator = max(equity, used_capital + max(0.0, available_cash), 1.0)
+    utilization_pct = min(100.0, max(0.0, (used_capital / denominator) * 100.0)) if used_capital > 0 else 0.0
+    return {
+        "gross_exposure": gross_exposure,
+        "used_capital": used_capital,
+        "utilization_pct": utilization_pct,
+    }
+
+
+def estimate_max_affordable_quantity(
+    side: str,
+    available_cash: float,
+    execution_price: float | None,
+    segment: str,
+    fee_bps: float,
+    slippage_bps: float,
+    current_qty: int = 0,
+    cash_fraction: float = 1.0,
+) -> int:
+    """Estimate maximum integer shares affordable within the active book's cash/margin."""
+    price = _finite_or_none(execution_price)
+    if price is None or price <= 0 or available_cash <= 0:
+        return 0
+    fraction = min(1.0, max(0.0, float(cash_fraction)))
+    budget = float(available_cash) * fraction
+    direction = str(side or "BUY").strip().upper()
+    slip = max(0.0, float(slippage_bps)) / 10_000.0
+    fill_price = price * (1.0 + slip) if direction == "BUY" else price * (1.0 - slip)
+    if fill_price <= 0:
+        return 0
+
+    if direction == "BUY":
+        if int(current_qty) < 0 and fraction >= 0.999:
+            cover_qty = abs(int(current_qty))
+            approx_charges = float(
+                calculate_trade_charges(segment, "BUY", cover_qty * fill_price, fee_bps)["total_charges"]
+            )
+            if cover_qty * fill_price + approx_charges <= float(available_cash) + 0.01:
+                # Covering a short releases short margin; allow covering + additional long capacity.
+                released_margin = cover_qty * fill_price * (INITIAL_SHORT_MARGIN_RATE - 1.0)
+                budget = max(budget, float(available_cash) + released_margin)
+        upper = max(1, int(budget / fill_price))
+        low, high = 0, upper
+        while low < high:
+            mid = (low + high + 1) // 2
+            turnover = round(mid * fill_price, 2)
+            charges = float(calculate_trade_charges(segment, "BUY", turnover, fee_bps)["total_charges"])
+            if turnover + charges <= budget + 0.01:
+                low = mid
+            else:
+                high = mid - 1
+        return max(0, low)
+
+    # SELL: closing an existing long frees cash; opening/adding short reserves (1.5 - 1.0) * turnover + charges.
+    closable_long = max(0, int(current_qty))
+    if fraction >= 0.999 and closable_long > 0:
+        return closable_long
+    net_short_drain_rate = max(0.01, INITIAL_SHORT_MARGIN_RATE - 1.0)
+    upper = max(1, int(budget / max(0.01, fill_price * net_short_drain_rate)))
+    low, high = 0, upper
+    while low < high:
+        mid = (low + high + 1) // 2
+        turnover = round(mid * fill_price, 2)
+        charges = float(calculate_trade_charges(segment, "SELL", turnover, fee_bps)["total_charges"])
+        required_reserve = turnover * net_short_drain_rate + charges
+        if required_reserve <= budget + 0.01:
+            low = mid
+        else:
+            high = mid - 1
+    return max(0, low)
+
+
+def _set_symbol_input(symbol: str) -> None:
+    st.session_state["paper_symbol_input"] = normalize_symbol(symbol)
+
+
+def _on_symbol_picker_change() -> None:
+    chosen = str(st.session_state.get("paper_symbol_picker") or "").strip().upper()
+    if chosen and chosen != "— Choose NSE symbol —":
+        st.session_state["paper_symbol_input"] = chosen
+
+
+def _set_order_qty(qty: int) -> None:
+    st.session_state["paper_order_qty"] = max(1, int(qty))
+
+
+def _prefill_order_ticket(symbol: str, side: str, quantity: int) -> None:
+    st.session_state["paper_symbol_input"] = normalize_symbol(symbol)
+    st.session_state["paper_order_side"] = "BUY" if str(side).upper() == "BUY" else "SELL"
+    st.session_state["paper_order_qty"] = max(1, int(quantity))
+    st.session_state["paper_manual_price"] = 0.0
+
+
+def _signal_pill_html(signal: str) -> str:
+    clean = str(signal or "HOLD").strip().upper()
+    cls = "pill-buy" if clean == "BUY" else ("pill-sell" if clean == "SELL" else "pill-hold")
+    return f'<span class="pill {cls}">{html.escape(clean)}</span>'
+
+
+def _pnl_color_class(value: float) -> str:
+    if value > 0.005:
+        return "text-pos"
+    if value < -0.005:
+        return "text-neg"
+    return "text-muted"
+
+
+def render_paper_trading(
+    snapshot_loader,
+    delivery_prediction_loader=None,
+    available_symbols: list[str] | None = None,
+) -> None:
+    """Render a broker-style two-column NSE cash-equity paper trading terminal."""
     init_db()
-    st.title("Paper Trading")
-    st.caption(
-        "Simulated NSE cash-equity trading. Every fill is manual, simulated and stored separately from production data. "
-        "Live quotes use the project's NSE → authenticated broker → Dhan → Yahoo fallback chain."
+    st.markdown(
+        """
+        <div class="trading-hero">
+          <div class="trading-eyebrow">NSE Cash Equity · Simulated Execution Terminal</div>
+          <div class="trading-title">Paper Trading <span style="color:#5eead4">Desk</span></div>
+          <div class="trading-subtitle">
+            Manual simulated fills · Real-time NSE/Broker/Dhan/Yahoo fallback quotes · Isolated Intraday &amp; Delivery books
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
 
     account = get_account()
     if account is None:
-        st.info("Create a virtual account. No broker account or real money is involved.")
+        st.info("Create a virtual trading account to launch the Paper Trading terminal. Zero real money is involved.")
         with st.form("paper_create_account"):
             capital = st.number_input("Starting virtual capital (₹)", min_value=1_000.0, value=DEFAULT_CAPITAL, step=10_000.0)
-            fee = st.number_input("Brokerage estimate (bps of turnover)", min_value=0.0, max_value=500.0, value=DEFAULT_FEE_BPS, step=1.0)
-            slippage = st.number_input("Simulated slippage (bps)", min_value=0.0, max_value=500.0, value=DEFAULT_SLIPPAGE_BPS, step=1.0)
-            submitted = st.form_submit_button("Create paper account", type="primary")
+            c1, c2 = st.columns(2)
+            fee = c1.number_input("Brokerage estimate (bps of turnover)", min_value=0.0, max_value=500.0, value=DEFAULT_FEE_BPS, step=1.0)
+            slippage = c2.number_input("Simulated slippage (bps)", min_value=0.0, max_value=500.0, value=DEFAULT_SLIPPAGE_BPS, step=1.0)
+            submitted = st.form_submit_button("Open paper trading account", type="primary")
         if submitted:
             try:
                 create_account(capital, fee, slippage)
-                st.success("Paper account created.")
+                st.success("Paper trading account opened.")
                 st.rerun()
             except Exception as exc:
                 st.error(f"Could not create paper account: {type(exc).__name__}: {exc}")
         return
 
-    with st.expander("Account settings and reset", expanded=False):
-        left, right = st.columns(2)
-        with left:
-            with st.form("paper_cost_settings"):
-                fee_value = st.number_input(
-                    "Brokerage estimate (bps of turnover)", min_value=0.0, max_value=500.0,
-                    value=float(account["fee_bps"]), step=1.0,
-                )
-                slippage_value = st.number_input(
-                    "Simulated slippage (bps)", min_value=0.0, max_value=500.0,
-                    value=float(account["slippage_bps"]), step=1.0,
-                )
-                save_costs = st.form_submit_button("Save cost settings")
-            if save_costs:
-                try:
-                    update_cost_settings(fee_value, slippage_value)
-                    st.success("Cost settings saved.")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Could not save settings: {type(exc).__name__}: {exc}")
-        with right:
-            with st.form("paper_reset_account"):
-                reset_capital = st.number_input(
-                    "New starting capital (₹)", min_value=1_000.0,
-                    value=float(account["initial_cash"]), step=10_000.0,
-                )
-                confirm_reset = st.checkbox("I understand that reset permanently clears Intraday, Delivery and Legacy paper fills.")
-                reset = st.form_submit_button("Reset paper account")
-            if reset:
-                if not confirm_reset:
-                    st.error("Tick the confirmation box before resetting.")
-                else:
-                    try:
-                        reset_account(reset_capital)
-                        st.success("All paper-trading tracks reset.")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"Could not reset account: {type(exc).__name__}: {exc}")
+    # Initialise persistent ticket widget defaults once.
+    if "paper_symbol_input" not in st.session_state:
+        st.session_state["paper_symbol_input"] = "SBIN"
+    if "paper_order_side" not in st.session_state:
+        st.session_state["paper_order_side"] = "BUY"
+    if "paper_order_qty" not in st.session_state:
+        st.session_state["paper_order_qty"] = 1
+    if "paper_manual_price" not in st.session_state:
+        st.session_state["paper_manual_price"] = 0.0
 
-    segment_capitals = _segment_capitals_from_account(account)
-    with st.expander("Strategy cash allocations", expanded=False):
-        st.caption(
-            f"Allocate the total starting capital of ₹{float(account['initial_cash']):,.2f} "
-            "across Intraday, Delivery and Legacy. The three values must add up to the "
-            "account starting capital. This changes book allocations only; it does not "
-            "delete or rewrite previous fills."
+    # Top track selector + refresh control
+    track_col, refresh_col = st.columns([3.4, 1.0])
+    with track_col:
+        segment = st.radio(
+            "Trading track",
+            ["INTRADAY", "DELIVERY"],
+            horizontal=True,
+            key="paper_trading_segment",
+            label_visibility="collapsed",
+            format_func=lambda value: (
+                "⚡ Intraday · 5m Session-Close"
+                if value == "INTRADAY"
+                else "📦 Delivery · 7-Session OHLC"
+            ),
         )
-        with st.form("paper_capital_allocations"):
-            alloc1, alloc2, alloc3 = st.columns(3)
-            intraday_allocation = alloc1.number_input(
-                "Intraday starting cash (₹)", min_value=0.0,
-                value=float(segment_capitals["INTRADAY"]), step=500.0,
-            )
-            delivery_allocation = alloc2.number_input(
-                "Delivery starting cash (₹)", min_value=0.0,
-                value=float(segment_capitals["DELIVERY"]), step=1_000.0,
-            )
-            legacy_allocation = alloc3.number_input(
-                "Legacy starting cash (₹)", min_value=0.0,
-                value=float(segment_capitals["LEGACY"]), step=500.0,
-            )
-            save_allocations = st.form_submit_button("Save cash allocations")
-        if save_allocations:
-            try:
-                update_segment_capital_allocations(
-                    intraday_allocation, delivery_allocation, legacy_allocation
-                )
-                st.success("Strategy cash allocations saved.")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Could not save cash allocations: {type(exc).__name__}: {exc}")
-
-    segment = st.radio(
-        "Trading track",
-        ["INTRADAY", "DELIVERY"],
-        horizontal=True,
-        key="paper_trading_segment",
-        format_func=lambda value: "Intraday · session-close forecast" if value == "INTRADAY" else "Delivery · 7-session OHLC forecast",
-    )
-    st.caption(
-        "Intraday, Delivery and Legacy use separately allocated cash and margin. "
-        "The combined account adds the three books without duplicating starting capital."
-    )
-
-    symbol_text = st.text_input("NSE cash symbol", value="SBIN", key="paper_symbol_input")
-    try:
-        symbol = normalize_symbol(symbol_text)
-        symbol_error = ""
-    except ValueError as exc:
-        symbol, symbol_error = "", str(exc)
-    refresh_col, status_col = st.columns([1, 3])
     with refresh_col:
-        refresh = st.button("Refresh quote and model", type="primary")
-    if refresh:
+        refresh_pressed = st.button("↻ Refresh Quotes", type="primary", use_container_width=True)
+    if refresh_pressed:
         st.session_state["paper_refresh_revision"] = int(st.session_state.get("paper_refresh_revision", 0)) + 1
     revision = int(st.session_state.get("paper_refresh_revision", 0))
 
-    snapshot = {}
-    delivery_forecast = {}
+    # Resolve symbol & fetch current snapshot / forecast early so Top KPI Strip and Order Ticket share live marks.
+    symbol_input_raw = str(st.session_state.get("paper_symbol_input") or "SBIN")
+    try:
+        symbol = normalize_symbol(symbol_input_raw)
+        symbol_error = ""
+    except ValueError as exc:
+        symbol, symbol_error = "", str(exc)
+
+    snapshot: dict = {}
+    delivery_forecast: dict = {}
     if symbol and not symbol_error:
         try:
-            snapshot = snapshot_loader(
-                f"{symbol}.NS", revision, segment == "INTRADAY"
-            ) or {}
+            snapshot = snapshot_loader(f"{symbol}.NS", revision, segment == "INTRADAY") or {}
             if segment == "DELIVERY" and delivery_prediction_loader is not None:
                 delivery_forecast = delivery_prediction_loader(symbol, revision) or {}
         except Exception as exc:
             snapshot = {"error": f"{type(exc).__name__}: {exc}"}
-    with status_col:
-        if symbol_error:
-            st.error(symbol_error)
-        elif snapshot.get("error"):
-            st.warning(f"Market-data snapshot unavailable: {snapshot['error']}")
-        elif snapshot:
-            st.caption(
-                f"Source: {snapshot.get('source') or 'unknown'} · "
-                f"Last bar: {_format_timestamp(str(snapshot.get('quote_timestamp') or ''))} · "
-                f"Price freshness: {snapshot.get('price_freshness_status') or 'UNKNOWN'}"
-            )
 
     price = _finite_or_none(snapshot.get("price"))
+    fresh = bool(snapshot.get("price_fresh"))
+    price_source = str(snapshot.get("price_source") or snapshot.get("source") or "UNKNOWN")
+    quote_timestamp = str(snapshot.get("quote_timestamp") or "")
+
     if segment == "INTRADAY":
-        selected_prediction, prediction_status, prediction_unavailable_reason = (
-            _session_close_prediction(snapshot)
-        )
+        selected_prediction, prediction_status, prediction_unavailable_reason = _session_close_prediction(snapshot)
     else:
         delivery_rows = delivery_forecast.get("forecasts", []) or []
         selected_prediction = {
@@ -1167,346 +1251,731 @@ def render_paper_trading(snapshot_loader, delivery_prediction_loader=None) -> No
             delivery_forecast.get("reason")
             or f"Seven-session OHLC forecast status: {prediction_status}."
         )
-    fresh = bool(snapshot.get("price_fresh"))
-    price_source = str(snapshot.get("price_source") or snapshot.get("source") or "UNKNOWN")
-    quote_timestamp = str(snapshot.get("quote_timestamp") or "")
-    if price is not None and price > 0:
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Live market price", f"₹{price:,.2f}")
-        c2.metric("Quote status", "FRESH BAR" if fresh else "QUOTE ONLY / STALE")
-        c3.metric(
-            "Session-close prediction" if segment == "INTRADAY" else "7-session forecast",
-            str(selected_prediction.get("signal") or "UNAVAILABLE"),
-        )
-        st.caption(
-            f"Quote source: {price_source} · Last update: {_format_timestamp(quote_timestamp)}"
-        )
-        if not fresh:
-            if segment == "INTRADAY":
-                st.warning(
-                    f"Quote is available, but it is not verified as a fresh completed current-session OHLC bar. "
-                    f"{snapshot.get('price_freshness_reason') or 'The session-close model requires fresh stock and benchmark inputs.'}"
-                )
-            else:
-                st.caption(
-                    "The intraday quote is stale or unverified. The Delivery forecast uses completed daily OHLC "
-                    "history and is checked separately for source-session freshness."
-                )
-    elif snapshot:
-        st.warning("No market quote is currently available. Enter a manual reference price to test the ledger.")
-    else:
-        st.info(
-            "Enter an NSE symbol and refresh to load its current market value and "
-            + ("session-close prediction." if segment == "INTRADAY" else "seven-session Delivery OHLC forecast.")
-        )
 
-    if segment == "INTRADAY":
-        st.subheader("To-close prediction · session close (15:30 IST)")
-        minutes_to_close = _finite_or_none(selected_prediction.get("minutes_to_close"))
-        probability = _finite_or_none(selected_prediction.get("probability_up"))
-        expected_return = _finite_or_none(selected_prediction.get("expected_return"))
-        horizon_label = f"+{int(minutes_to_close)} min to close" if minutes_to_close is not None else "session close"
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Signal", str(selected_prediction.get("signal") or "HOLD"))
-        c2.metric("P(up to close)", f"{probability:.1%}" if probability is not None else "—")
-        c3.metric("Expected return", f"{expected_return:+.2%}" if expected_return is not None else "—")
-        c4.metric("Horizon", horizon_label)
-        if selected_prediction:
-            data_readiness = _finite_or_none(selected_prediction.get("data_readiness_score"))
-            model_version = selected_prediction.get("model_version") or "unknown"
-            serving_mode = str(selected_prediction.get("model_serving_mode") or "").upper()
-            decision_ts = selected_prediction.get("decision_timestamp") or ""
-            readiness_text = (
-                f"Data readiness: {float(data_readiness):.0%}"
-                if data_readiness is not None
-                else "Data readiness: —"
-            )
-            mode_text = f" · Serving: {serving_mode}" if serving_mode else ""
-            st.caption(
-                f"Order annotation default: exit at session close · "
-                f"Model: {model_version} · {readiness_text}{mode_text} · "
-                f"Decision: {_format_timestamp(decision_ts)}"
-            )
-            if serving_mode == "HOLD":
-                st.info(
-                    "The champion is in HOLD (fail-safe). The session-close probability is still "
-                    "stored and shown, but signals stay suppressed until the nightly retrain "
-                    "advances the champion or the gate re-activates."
-                )
-        if prediction_status != "READY":
-            st.warning(
-                prediction_unavailable_reason
-                or "No stored ALL-NSE session-close prediction is available for this symbol."
-            )
-    else:
-        st.subheader("Delivery forecast · next 7 NSE sessions")
-        forecasts = delivery_forecast.get("forecasts", []) or []
-        target_dates = delivery_forecast.get("target_sessions", []) or []
-        if prediction_status == "CALCULATED" and forecasts:
-            rows = []
-            for index, item in enumerate(forecasts):
-                skill = _finite_or_none(item.get("mean_mae_skill_vs_median"))
-                rows.append({
-                    "Horizon": f"+{int(item.get('horizon', index + 1))} session(s)",
-                    "Target date": target_dates[index] if index < len(target_dates) else "—",
-                    "Open (₹)": _finite_or_none(item.get("open")),
-                    "High (₹)": _finite_or_none(item.get("high")),
-                    "Low (₹)": _finite_or_none(item.get("low")),
-                    "Close (₹)": _finite_or_none(item.get("close")),
-                    "Validation skill vs median": f"{skill:.1%}" if skill is not None else "—",
-                    "Validation": item.get("validation_status") or "NOT_EVALUATED",
-                })
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-            skill = _finite_or_none(delivery_forecast.get("overall_mean_mae_skill_vs_median"))
-            st.caption(
-                f"History as of: {delivery_forecast.get('as_of_date') or '—'} · "
-                f"Holdout skill vs median: {skill:.1%}" if skill is not None
-                else f"History as of: {delivery_forecast.get('as_of_date') or '—'}"
-            )
-            st.caption(
-                "Forecasts are for future NSE trading sessions, not calendar dates. "
-                "The +1 session is omitted once that session is already underway."
-            )
-            if delivery_forecast.get("active_session_target_omitted"):
-                st.info(
-                    f"The {delivery_forecast['active_session_target_omitted']} session has already started; "
-                    "its +1 forecast is withheld. The table shows the remaining future modelled sessions."
-                )
-            st.caption(
-                f"Validation: {delivery_forecast.get('validation_status') or 'NOT_EVALUATED'} · "
-                f"Trading eligibility: {delivery_forecast.get('trade_eligibility') or 'NOT_ELIGIBLE'}"
-            )
-            if delivery_forecast.get("reason"):
-                st.warning(str(delivery_forecast["reason"]))
-        else:
-            st.warning(f"Seven-session Delivery forecast withheld: {prediction_unavailable_reason}")
-
-    st.subheader("Place a simulated order")
-    current_state = calculate_portfolio(
-        0.0, list_fills(segment=segment)
-    )
-    available_shares = int(current_state["positions"].get(symbol, {}).get("quantity", 0)) if symbol else 0
-    current_side = "LONG" if available_shares > 0 else "SHORT" if available_shares < 0 else "FLAT"
-    st.caption(
-        f"Current {symbol or 'symbol'} position: {current_side} · {abs(available_shares):,} shares. "
-        "SELL closes longs then opens shorts; BUY covers shorts then opens longs."
-    )
-    with st.form("paper_place_order"):
-        side = st.radio("Side", ["BUY", "SELL"], horizontal=True)
-        quantity = st.number_input("Quantity (shares)", min_value=1, max_value=1_000_000, value=1, step=1)
-        manual_price = st.number_input(
-            "Manual reference price (₹); use 0 for the latest market bar",
-            min_value=0.0, value=0.0, step=0.05,
-        )
-        execution_price = manual_price if manual_price > 0 else price
-        estimated_fill = (
-            round(
-                execution_price * (1 + float(account["slippage_bps"]) / 10_000)
-                if side == "BUY"
-                else execution_price * (1 - float(account["slippage_bps"]) / 10_000),
-                2,
-            )
-            if execution_price else 0.0
-        )
-        estimated_turnover = round(float(quantity) * estimated_fill, 2)
-        estimated_costs = calculate_trade_charges(
-            segment, side, estimated_turnover, float(account["fee_bps"])
-        )
-        estimated_charges = float(estimated_costs["total_charges"])
-        estimated_cash_flow = (
-            -(estimated_turnover + estimated_charges)
-            if side == "BUY" else estimated_turnover - estimated_charges
-        )
-        st.caption(
-            f"Estimated fill: ₹{estimated_fill:,.2f} · Turnover: ₹{estimated_turnover:,.2f} · "
-            f"Brokerage ₹{estimated_costs['brokerage']:,.2f} · STT ₹{estimated_costs['stt']:,.2f} · "
-            f"Stamp ₹{estimated_costs['stamp_duty']:,.2f} · "
-            f"NSE/SEBI/IPFT ₹{estimated_costs['exchange_charges'] + estimated_costs['sebi_charges'] + estimated_costs['ipft_charges']:,.2f} · "
-            f"GST ₹{estimated_costs['gst']:,.2f} · Total ₹{estimated_charges:,.2f} · "
-            f"{'Cash debit' if side == 'BUY' else 'Cash credit'} ₹{abs(estimated_cash_flow):,.2f}"
-        )
-        allow_stale = st.checkbox("Allow a stale / last-session price for this paper fill")
-        confirm_order = st.checkbox("I confirm this is a simulated cash-equity order")
-        submit_order = st.form_submit_button("Execute paper order")
-    if submit_order:
-        if not symbol or symbol_error:
-            st.error(symbol_error or "Enter a valid NSE symbol.")
-        elif not confirm_order:
-            st.error("Tick the simulation confirmation before submitting.")
-        else:
-            reference_price = manual_price if manual_price > 0 else price
-            if reference_price is None or reference_price <= 0:
-                st.error("No usable reference price. Provide a manual reference price.")
-            elif manual_price <= 0 and not fresh and not allow_stale:
-                st.error("Fresh current-session data is unavailable. Tick the stale-price override or enter a manual price.")
-            else:
-                try:
-                    attached_prediction = selected_prediction if selected_prediction else {}
-                    existing_fills = list_fills()
-                    current_market_prices = _fetch_live_market_marks(
-                        existing_fills, snapshot, snapshot_loader, revision
-                    )
-                    fill = place_order(
-                        symbol,
-                        side,
-                        int(quantity),
-                        reference_price,
-                        account,
-                        source="MANUAL_REFERENCE" if manual_price > 0 else str(snapshot.get("source") or ""),
-                        quote_timestamp="USER_ENTERED" if manual_price > 0 else str(snapshot.get("quote_timestamp") or ""),
-                        prediction=attached_prediction,
-                        market_prices=current_market_prices,
-                        segment=segment,
-                    )
-                    st.success(
-                        f"{fill['side']} {fill['quantity']} {fill['symbol']} filled at "
-                        f"₹{fill['fill_price']:,.2f} (simulated). Estimated charges: ₹{fill['charges']:,.2f}."
-                    )
-                except Exception as exc:
-                    st.error(f"Paper order rejected: {type(exc).__name__}: {exc}")
-
+    # Load existing fills & mark-to-market book summary for the Top Margin & P&L Strip
     fills = list_fills()
-    with st.expander("Live quote watchlist (optional)", expanded=False):
-        _render_live_market_overview(fills, snapshot, snapshot_loader, revision)
     market_prices = _fetch_live_market_marks(fills, snapshot, snapshot_loader, revision)
     segment_capitals = _segment_capitals_from_account(account)
     state = calculate_segmented_portfolio(
-        float(account["initial_cash"]), fills, market_prices=market_prices,
+        float(account["initial_cash"]),
+        fills,
+        market_prices=market_prices,
         segment_capitals=segment_capitals,
     )
     selected_book_state = state["segments"][segment]
     selected_book_capital = float(segment_capitals[segment])
     selected_book_pnl = _money(
-        float(selected_book_state["realised_pnl"])
-        + float(selected_book_state["unrealised_pnl"])
+        float(selected_book_state["realised_pnl"]) + float(selected_book_state["unrealised_pnl"])
     )
-    selected_book_return = (
-        selected_book_pnl / selected_book_capital * 100
-        if selected_book_capital > 0 else 0.0
+    selected_book_return = (selected_book_pnl / selected_book_capital * 100.0) if selected_book_capital > 0 else 0.0
+    util = calculate_margin_utilization(selected_book_state)
+    combined_pnl = _money(float(state["realised_pnl"]) + float(state["unrealised_pnl"]))
+    combined_return = (combined_pnl / float(account["initial_cash"]) * 100.0) if float(account["initial_cash"]) > 0 else 0.0
+
+    # ---- Top Portfolio & Margin KPI Strip ----
+    pnl_card_cls = "terminal-card-pos" if selected_book_pnl >= 0 else "terminal-card-neg"
+    pnl_text_cls = _pnl_color_class(selected_book_pnl)
+    unr_text_cls = _pnl_color_class(float(selected_book_state["unrealised_pnl"]))
+    margin_status = str(selected_book_state["margin_status"])
+    margin_badge = (
+        '<span class="pill pill-sell">MARGIN CALL</span>'
+        if margin_status == "CALL"
+        else (
+            '<span class="pill pill-hold">DEFICIT</span>'
+            if selected_book_state["available_cash"] < -0.005
+            else '<span class="pill pill-buy">MARGIN OK</span>'
+        )
     )
-    selected_book_fills = [
-        fill for fill in fills
-        if str(fill.get("segment") or "LEGACY").upper() == segment
-    ]
+    bar_color = "#dc2626" if util["utilization_pct"] >= 85 else ("#d97706" if util["utilization_pct"] >= 60 else "#10b981")
 
-    st.divider()
-    st.subheader(f"{segment.title()} paper account")
-    k1, k2, k3, k4, k5, k6 = st.columns(6)
-    k1.metric("Cash balance", f"₹{selected_book_state['cash']:,.2f}")
-    k2.metric("Free cash after margin", f"₹{selected_book_state['available_cash']:,.2f}")
-    k3.metric("Long market value", f"₹{selected_book_state['long_market_value']:,.2f}")
-    k4.metric("Short liability", f"₹{selected_book_state['short_liability']:,.2f}")
-    k5.metric("Net liquidation value", f"₹{selected_book_state['equity']:,.2f}")
-    k6.metric("Total P&L", f"₹{selected_book_pnl:,.2f}", f"{selected_book_return:.2f}%")
+    kpi1, kpi2, kpi3, kpi4 = st.columns(4)
+    with kpi1:
+        st.markdown(
+            f"""
+            <div class="terminal-card terminal-card-info">
+              <div class="terminal-label">{html.escape(segment.title())} Net Equity</div>
+              <div class="terminal-value">₹{selected_book_state['equity']:,.2f}</div>
+              <div class="terminal-sub">Book Cap ₹{selected_book_capital:,.0f} · Combined ₹{state['equity']:,.2f}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with kpi2:
+        st.markdown(
+            f"""
+            <div class="terminal-card">
+              <div class="terminal-label">Available Cash / Margin {margin_badge}</div>
+              <div class="terminal-value">₹{selected_book_state['available_cash']:,.2f}</div>
+              <div class="margin-bar-track"><div class="margin-bar-fill" style="width:{util['utilization_pct']:.1f}%;background:{bar_color};"></div></div>
+              <div class="terminal-sub">Utilization {util['utilization_pct']:.1f}% · Cash ₹{selected_book_state['cash']:,.2f}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with kpi3:
+        st.markdown(
+            f"""
+            <div class="terminal-card {pnl_card_cls}">
+              <div class="terminal-label">{html.escape(segment.title())} Total P&amp;L</div>
+              <div class="terminal-value {pnl_text_cls}">₹{selected_book_pnl:+,.2f} <span style="font-size:.95rem;">({selected_book_return:+.2f}%)</span></div>
+              <div class="terminal-sub">Realised ₹{selected_book_state['realised_pnl']:+,.2f} · <span class="{unr_text_cls}">Unrealised ₹{selected_book_state['unrealised_pnl']:+,.2f}</span></div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with kpi4:
+        st.markdown(
+            f"""
+            <div class="terminal-card">
+              <div class="terminal-label">Open Exposure &amp; Combined</div>
+              <div class="terminal-value">₹{util['gross_exposure']:,.2f}</div>
+              <div class="terminal-sub">Long ₹{selected_book_state['long_market_value']:,.0f} · Short ₹{selected_book_state['short_liability']:,.0f} · All P&amp;L ₹{combined_pnl:+,.0f} ({combined_return:+.1f}%)</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
-    m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("Starting allocation", f"₹{selected_book_capital:,.2f}")
-    m2.metric("Initial short margin", f"₹{selected_book_state['initial_margin_required']:,.2f}")
-    m3.metric("Maintenance margin", f"₹{selected_book_state['maintenance_margin_required']:,.2f}")
-    m4.metric("Margin excess", f"₹{selected_book_state['margin_excess']:,.2f}")
-    m5.metric("Realised P&L", f"₹{selected_book_state['realised_pnl']:,.2f}")
-    if selected_book_state["margin_status"] == "CALL":
+    if margin_status == "CALL":
         st.error(
-            f"{segment.title()} MARGIN CALL: net liquidation value is below the "
-            "maintenance-margin requirement. Reduce or cover short exposure."
+            f"{segment.title()} MARGIN CALL: net liquidation equity (₹{selected_book_state['equity']:,.2f}) "
+            f"is below maintenance margin (₹{selected_book_state['maintenance_margin_required']:,.2f}). Cover shorts to restore margin."
         )
     elif selected_book_state["available_cash"] < -0.005:
         if selected_book_state["short_liability"] > 0:
-            st.warning("This book's initial short-margin reserve exceeds its cash balance.")
+            st.warning("Initial short-margin reserve exceeds cash balance in this track.")
         else:
-            st.warning("This book has a cash funding deficit. New risk-increasing orders are blocked.")
-    st.caption(
-        f"Unrealised P&L: ₹{selected_book_state['unrealised_pnl']:,.2f} · "
-        f"Brokerage estimate: {float(account['fee_bps']):g} bps · "
-        f"Slippage: {float(account['slippage_bps']):g} bps · "
-        f"Recorded charges in this book: ₹{sum(float(fill.get('charges') or 0.0) for fill in selected_book_fills):,.2f} · "
-        f"Short margin assumptions: {INITIAL_SHORT_MARGIN_RATE:.0%} initial / "
-        f"{MAINTENANCE_SHORT_MARGIN_RATE:.0%} maintenance."
-    )
-    st.caption(
-        f"Price source: {snapshot.get('source') or 'unavailable'} · "
-        f"Quote status: {snapshot.get('price_freshness_status') or 'UNKNOWN'}"
-    )
+            st.warning("This track has a cash funding deficit. New risk-increasing orders are blocked.")
 
-    combined_pnl = _money(float(state["realised_pnl"]) + float(state["unrealised_pnl"]))
-    with st.expander("Combined account · all strategy books", expanded=False):
-        c1, c2, c3, c4, c5, c6 = st.columns(6)
-        c1.metric("Combined cash", f"₹{state['cash']:,.2f}")
-        c2.metric("Combined free cash", f"₹{state['available_cash']:,.2f}")
-        c3.metric("Long market value", f"₹{state['long_market_value']:,.2f}")
-        c4.metric("Short liability", f"₹{state['short_liability']:,.2f}")
-        c5.metric("Net liquidation value", f"₹{state['equity']:,.2f}")
-        c6.metric(
-            "Total P&L", f"₹{combined_pnl:,.2f}",
-            f"{combined_pnl / float(account['initial_cash']) * 100:.2f}%",
-        )
-        d1, d2, d3, d4, d5 = st.columns(5)
-        d1.metric("Starting capital", f"₹{state['starting_capital']:,.2f}")
-        d2.metric("Initial short margin", f"₹{state['initial_margin_required']:,.2f}")
-        d3.metric("Maintenance margin", f"₹{state['maintenance_margin_required']:,.2f}")
-        d4.metric("Margin excess", f"₹{state['margin_excess']:,.2f}")
-        d5.metric("Realised P&L", f"₹{state['realised_pnl']:,.2f}")
-    st.subheader("Separate strategy books")
-    book_tabs = st.tabs(["Intraday", "Delivery", "Legacy / Unassigned"])
-    for book_name, book_tab in zip(TRADING_SEGMENTS, book_tabs):
-        with book_tab:
-            book_state = state["segments"][book_name]
-            book_fills = [row for row in fills if str(row.get("segment") or "LEGACY").upper() == book_name]
-            b1,b2,b3,b4,b5,b6 = st.columns(6)
-            b1.metric("Starting allocation", f"₹{segment_capitals[book_name]:,.2f}")
-            b2.metric("Cash balance", f"₹{book_state['cash']:,.2f}")
-            b3.metric("Free cash after margin", f"₹{book_state['available_cash']:,.2f}")
-            b4.metric("Realised P&L", f"₹{book_state['realised_pnl']:,.2f}")
-            b5.metric("Unrealised P&L", f"₹{book_state['unrealised_pnl']:,.2f}")
-            b6.metric("Margin excess", f"₹{book_state['margin_excess']:,.2f}")
-            v1, v2 = st.columns(2)
-            v1.metric("Long market value", f"₹{book_state['long_market_value']:,.2f}")
-            v2.metric("Short liability", f"₹{book_state['short_liability']:,.2f}")
+    # ---- Main Two-Column Broker Trading Desk (Market & Signal Left | Order Ticket Right) ----
+    desk_left, desk_right = st.columns([1.42, 1.0], gap="large")
 
-            book_positions, _ = _open_positions_with_marks(
-                book_state, snapshot, snapshot_loader, revision
+    with desk_left:
+        # Quick watchlist chips bar
+        chip_cols = st.columns(len(POPULAR_NSE_CHIPS))
+        for idx, ticker in enumerate(POPULAR_NSE_CHIPS):
+            is_active = symbol == ticker
+            chip_cols[idx].button(
+                ticker,
+                key=f"paper_chip_{ticker}",
+                type="primary" if is_active else "secondary",
+                use_container_width=True,
+                on_click=_set_symbol_input,
+                args=(ticker,),
             )
-            if not book_positions.empty:
-                book_positions.insert(0, "Track", book_name)
-                st.dataframe(book_positions, use_container_width=True, hide_index=True)
-            else:
-                st.caption("No open positions in this track.")
 
-            st.markdown("**Trade ledger**")
-            if book_fills:
-                ledger = pd.DataFrame(book_fills)
-                visible = {
-                    "timestamp_ist": "Timestamp (IST)", "symbol": "Symbol", "side": "Side",
-                    "quantity": "Qty", "reference_price": "Reference price", "fill_price": "Fill price",
-                    "gross": "Turnover", "brokerage": "Brokerage", "stt": "STT",
-                    "stamp_duty": "Stamp duty", "exchange_charges": "NSE charges",
-                    "sebi_charges": "SEBI fee", "ipft_charges": "IPFT",
-                    "gst": "GST", "charges": "Total charges", "charge_model_version": "Charge model",
-                    "segment": "Track",
-                    "prediction_signal": "Model signal", "prediction_probability_up": "P(up)",
-                    "prediction_expected_return": "Expected return", "prediction_model_version": "Model version",
-                    "prediction_decision_timestamp": "Model decision time",
-                    "prediction_horizon_min": "Model horizon (min)", "source": "Price source",
-                    "quote_timestamp": "Quote timestamp",
-                }
-                ledger = ledger[[column for column in visible if column in ledger.columns]].rename(columns=visible)
-                st.dataframe(ledger, use_container_width=True, hide_index=True)
-                st.download_button(
-                    f"Download {book_name.lower()} ledger CSV",
-                    data=ledger.to_csv(index=False).encode("utf-8"),
-                    file_name=f"paper_trade_{book_name.lower()}.csv",
-                    mime="text/csv",
-                    key=f"paper_download_{book_name.lower()}",
+        pick1, pick2 = st.columns([1.0, 1.35])
+        with pick1:
+            symbol_text = st.text_input(
+                "Active NSE symbol",
+                key="paper_symbol_input",
+                help="Enter any NSE cash equity ticker (e.g. RELIANCE, SBIN, TCS) or click a chip above.",
+            )
+        with pick2:
+            if available_symbols:
+                picker_options = ["— Choose NSE symbol —"] + list(available_symbols)
+                st.selectbox(
+                    "Browse NSE equity universe",
+                    options=picker_options,
+                    key="paper_symbol_picker",
+                    on_change=_on_symbol_picker_change,
+                    help="Jump cleanly to any listed NSE cash equity.",
                 )
             else:
-                st.caption("No fills recorded in this track.")
+                st.caption("Tip: Type any NSE cash ticker on the left or click a quick-select chip above.")
+
+        try:
+            symbol = normalize_symbol(symbol_text)
+            symbol_error = ""
+        except ValueError as exc:
+            symbol, symbol_error = "", str(exc)
+
+        if symbol_error:
+            st.error(symbol_error)
+        elif snapshot.get("error"):
+            st.warning(f"Market-data snapshot unavailable: {snapshot['error']}")
+
+        # Live LTP Quote Banner Card
+        fresh_badge = '<span class="pill pill-live">FRESH BAR</span>' if fresh else '<span class="pill pill-hold">QUOTE / STALE</span>'
+        price_display = f"₹{price:,.2f}" if price is not None and price > 0 else "Unavailable"
+        st.markdown(
+            f"""
+            <div class="terminal-card" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.75rem;">
+              <div>
+                <div class="terminal-label">NSE Cash Instrument · {html.escape(symbol or '—')}</div>
+                <div class="terminal-value">{price_display} {fresh_badge}</div>
+                <div class="terminal-sub">Feed: {html.escape(price_source)} · Last update: {html.escape(_format_timestamp(quote_timestamp))}</div>
+              </div>
+              <div style="text-align:right;">
+                <div class="terminal-label">Active Strategy Book</div>
+                <div style="font-weight:750;color:#0f172a;">{html.escape(segment)}</div>
+                <div class="terminal-sub">{'5m Session-Close Model' if segment == 'INTRADAY' else '7-Session Daily OHLC Model'}</div>
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if price is not None and price > 0 and not fresh:
+            if segment == "INTRADAY":
+                st.warning(
+                    "Latest quote is not verified as a fresh current-session 5-minute OHLC bar. "
+                    + str(snapshot.get("price_freshness_reason") or "Fresh stock and benchmark inputs required for live Intraday gating.")
+                )
+            else:
+                st.caption("Intraday quote is unverified/stale; Delivery forecasts use completed daily OHLC bars.")
+        elif snapshot and (price is None or price <= 0):
+            st.warning("No market quote currently available. Enter a manual limit/reference price in the Order Ticket.")
+
+        # Model Forecast Panel
+        if segment == "INTRADAY":
+            signal = str(selected_prediction.get("signal") or "HOLD").upper()
+            minutes_to_close = _finite_or_none(selected_prediction.get("minutes_to_close"))
+            probability = _finite_or_none(selected_prediction.get("probability_up"))
+            expected_return = _finite_or_none(selected_prediction.get("expected_return"))
+            horizon_label = f"+{int(minutes_to_close)}m to 15:30 IST" if minutes_to_close is not None else "15:30 IST Close"
+            target_px = (
+                price * (1.0 + expected_return)
+                if price is not None and price > 0 and expected_return is not None
+                else None
+            )
+            st.markdown(
+                f"""
+                <div class="terminal-card {'terminal-card-pos' if signal == 'BUY' else ('terminal-card-neg' if signal == 'SELL' else 'terminal-card-info')}">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.45rem;">
+                    <span class="terminal-label" style="margin:0;">Intraday 5m Model Forecast · {html.escape(horizon_label)}</span>
+                    {_signal_pill_html(signal)}
+                  </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            mc1, mc2, mc3, mc4 = st.columns(4)
+            mc1.metric("Signal", signal)
+            mc2.metric("P(up to close)", f"{probability:.1%}" if probability is not None else "—")
+            mc3.metric("Exp. return", f"{expected_return:+.2%}" if expected_return is not None else "—")
+            mc4.metric("Target close", f"₹{target_px:,.2f}" if target_px is not None else "—")
+
+            if selected_prediction:
+                data_readiness = _finite_or_none(selected_prediction.get("data_readiness_score"))
+                model_version = selected_prediction.get("model_version") or "unknown"
+                serving_mode = str(selected_prediction.get("model_serving_mode") or "").upper()
+                decision_ts = selected_prediction.get("decision_timestamp") or ""
+                readiness_text = f"{float(data_readiness):.0%}" if data_readiness is not None else "—"
+                st.caption(
+                    f"Model `{model_version}` · Readiness: {readiness_text}"
+                    + (f" · Mode: {serving_mode}" if serving_mode else "")
+                    + f" · Decision: {_format_timestamp(decision_ts)}"
+                )
+                if serving_mode == "HOLD":
+                    st.info(
+                        "Champion model is in HOLD fail-safe mode. Session-close probabilities are displayed for analysis; "
+                        "signals stay gated until retrain clears readiness checks."
+                    )
+            if prediction_status != "READY":
+                st.warning(
+                    prediction_unavailable_reason
+                    or "No stored ALL-NSE session-close prediction is available for this symbol."
+                )
+        else:
+            st.markdown("#### 7-Session Delivery OHLC Outlook")
+            forecasts = delivery_forecast.get("forecasts", []) or []
+            target_dates = delivery_forecast.get("target_sessions", []) or []
+            if prediction_status == "CALCULATED" and forecasts:
+                rows = []
+                for index, item in enumerate(forecasts):
+                    skill = _finite_or_none(item.get("mean_mae_skill_vs_median"))
+                    rows.append({
+                        "Horizon": f"+{int(item.get('horizon', index + 1))}d",
+                        "Session": target_dates[index] if index < len(target_dates) else "—",
+                        "Open (₹)": _finite_or_none(item.get("open")),
+                        "High (₹)": _finite_or_none(item.get("high")),
+                        "Low (₹)": _finite_or_none(item.get("low")),
+                        "Close (₹)": _finite_or_none(item.get("close")),
+                        "Skill vs med": f"{skill:.1%}" if skill is not None else "—",
+                        "Status": item.get("validation_status") or "NOT_EVALUATED",
+                    })
+                st.dataframe(
+                    pd.DataFrame(rows),
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Open (₹)": st.column_config.NumberColumn(format="₹%.2f"),
+                        "High (₹)": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Low (₹)": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Close (₹)": st.column_config.NumberColumn(format="₹%.2f"),
+                    },
+                )
+                skill = _finite_or_none(delivery_forecast.get("overall_mean_mae_skill_vs_median"))
+                st.caption(
+                    f"As of: {delivery_forecast.get('as_of_date') or '—'} · "
+                    + (f"Holdout skill: {skill:.1%} · " if skill is not None else "")
+                    + f"Validation: {delivery_forecast.get('validation_status') or 'NOT_EVALUATED'} · "
+                    + f"Eligibility: {delivery_forecast.get('trade_eligibility') or 'NOT_ELIGIBLE'}"
+                )
+                if delivery_forecast.get("active_session_target_omitted"):
+                    st.info(
+                        f"The {delivery_forecast['active_session_target_omitted']} session is underway; +1 session omitted."
+                    )
+                if delivery_forecast.get("reason"):
+                    st.warning(str(delivery_forecast["reason"]))
+            else:
+                st.warning(f"7-session Delivery forecast withheld: {prediction_unavailable_reason}")
+
+        # Open Position Strip for Selected Symbol (with 1-click Square Off / Reverse)
+        sym_pos = selected_book_state["positions"].get(symbol) if symbol else None
+        if sym_pos:
+            pos_qty = int(sym_pos["quantity"])
+            pos_side = str(sym_pos["side"])
+            pos_pnl = float(sym_pos["unrealised_pnl"])
+            pos_cls = _pnl_color_class(pos_pnl)
+            st.markdown(
+                f"""
+                <div class="terminal-card">
+                  <div class="terminal-label">Current {html.escape(symbol)} Position ({html.escape(segment)})</div>
+                  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;">
+                    <div>
+                      <span class="pill {'pill-buy' if pos_side == 'LONG' else 'pill-sell'}">{pos_side}</span>
+                      <strong style="margin-left:.45rem;">{abs(pos_qty):,} shares</strong>
+                      <span class="text-muted"> @ Avg ₹{sym_pos['average_cost']:,.2f} · Mark ₹{sym_pos['mark_price']:,.2f}</span>
+                    </div>
+                    <div class="{pos_cls}" style="font-size:1.05rem;">Unrealised: ₹{pos_pnl:+,.2f}</div>
+                  </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            sq = build_square_off_order(symbol, pos_qty)
+            if sq is not None:
+                act1, act2 = st.columns(2)
+                act1.button(
+                    f"Square off 100% ({sq['side']} {sq['quantity']})",
+                    key="paper_btn_square_off_card",
+                    use_container_width=True,
+                    on_click=_prefill_order_ticket,
+                    args=(symbol, str(sq["side"]), int(sq["quantity"])),
+                )
+                act2.button(
+                    f"Reverse position ({sq['side']} {sq['quantity'] * 2})",
+                    key="paper_btn_reverse_card",
+                    use_container_width=True,
+                    on_click=_prefill_order_ticket,
+                    args=(symbol, str(sq["side"]), int(sq["quantity"]) * 2),
+                )
+
+    # ---- Right Column: Broker-Style Order Ticket ----
+    with desk_right:
+        with st.container(border=True):
+            side = st.radio(
+                "Order Side",
+                ["BUY", "SELL"],
+                horizontal=True,
+                key="paper_order_side",
+                label_visibility="collapsed",
+            )
+            strip_cls = "ticket-strip-buy" if side == "BUY" else "ticket-strip-sell"
+            strip_action = "BUY · LONG / COVER" if side == "BUY" else "SELL · EXIT / SHORT"
+            st.markdown(
+                f'<div class="{strip_cls}"><span>{strip_action}</span><span>{html.escape(symbol or "SYMBOL")} · {html.escape(segment)}</span></div>',
+                unsafe_allow_html=True,
+            )
+
+            manual_price = float(
+                st.number_input(
+                    "Limit / Manual Price (₹) — keep 0 for Market LTP",
+                    min_value=0.0,
+                    step=0.05,
+                    key="paper_manual_price",
+                )
+            )
+            execution_price = manual_price if manual_price > 0 else price
+            current_pos_qty = int(selected_book_state["positions"].get(symbol, {}).get("quantity", 0)) if symbol else 0
+
+            # Quick quantity & capital-sizing presets (broker style!)
+            st.caption("Quick size presets (% of active book available cash)")
+            q25 = estimate_max_affordable_quantity(
+                side, selected_book_state["available_cash"], execution_price,
+                segment, float(account["fee_bps"]), float(account["slippage_bps"]),
+                current_qty=current_pos_qty, cash_fraction=0.25,
+            )
+            q50 = estimate_max_affordable_quantity(
+                side, selected_book_state["available_cash"], execution_price,
+                segment, float(account["fee_bps"]), float(account["slippage_bps"]),
+                current_qty=current_pos_qty, cash_fraction=0.50,
+            )
+            qmax = estimate_max_affordable_quantity(
+                side, selected_book_state["available_cash"], execution_price,
+                segment, float(account["fee_bps"]), float(account["slippage_bps"]),
+                current_qty=current_pos_qty, cash_fraction=1.0,
+            )
+            pbtn1, pbtn2, pbtn3, pbtn4 = st.columns(4)
+            pbtn1.button("10 qty", key="preset_q_10", use_container_width=True, on_click=_set_order_qty, args=(10,))
+            pbtn2.button(
+                f"25% ({max(1, q25)})" if q25 > 0 else "25% (0)",
+                key="preset_q_25",
+                use_container_width=True,
+                disabled=q25 <= 0,
+                on_click=_set_order_qty,
+                args=(max(1, q25),),
+            )
+            pbtn3.button(
+                f"50% ({max(1, q50)})" if q50 > 0 else "50% (0)",
+                key="preset_q_50",
+                use_container_width=True,
+                disabled=q50 <= 0,
+                on_click=_set_order_qty,
+                args=(max(1, q50),),
+            )
+            pbtn4.button(
+                f"Max ({max(1, qmax)})" if qmax > 0 else "Max (0)",
+                key="preset_q_max",
+                use_container_width=True,
+                disabled=qmax <= 0,
+                on_click=_set_order_qty,
+                args=(max(1, qmax),),
+            )
+
+            quantity = int(
+                st.number_input(
+                    "Quantity (shares)",
+                    min_value=1,
+                    max_value=1_000_000,
+                    step=1,
+                    key="paper_order_qty",
+                )
+            )
+
+            estimated_fill = (
+                round(
+                    execution_price * (1 + float(account["slippage_bps"]) / 10_000)
+                    if side == "BUY"
+                    else execution_price * (1 - float(account["slippage_bps"]) / 10_000),
+                    2,
+                )
+                if execution_price and execution_price > 0
+                else 0.0
+            )
+            estimated_turnover = round(float(quantity) * estimated_fill, 2)
+            estimated_costs = calculate_trade_charges(
+                segment, side, estimated_turnover, float(account["fee_bps"])
+            )
+            estimated_charges = float(estimated_costs["total_charges"])
+            estimated_cash_flow = (
+                -(estimated_turnover + estimated_charges)
+                if side == "BUY"
+                else estimated_turnover - estimated_charges
+            )
+            exchange_sebi_ipft = (
+                estimated_costs["exchange_charges"]
+                + estimated_costs["sebi_charges"]
+                + estimated_costs["ipft_charges"]
+            )
+            projected_cash = float(selected_book_state["cash"]) + estimated_cash_flow
+
+            st.markdown(
+                f"""
+                <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:.75rem .9rem;margin:.5rem 0;font-size:.86rem;">
+                  <div style="display:flex;justify-content:space-between;"><span>Est. Fill Price (incl. slippage)</span><strong>₹{estimated_fill:,.2f}</strong></div>
+                  <div style="display:flex;justify-content:space-between;"><span>Order Turnover</span><strong>₹{estimated_turnover:,.2f}</strong></div>
+                  <hr style="margin:.45rem 0;border:none;border-top:1px dashed #cbd5e1;" />
+                  <div style="display:flex;justify-content:space-between;color:#475569;"><span>Brokerage</span><span>₹{estimated_costs['brokerage']:,.2f}</span></div>
+                  <div style="display:flex;justify-content:space-between;color:#475569;"><span>STT / Stamp</span><span>₹{estimated_costs['stt']:,.2f} / ₹{estimated_costs['stamp_duty']:,.2f}</span></div>
+                  <div style="display:flex;justify-content:space-between;color:#475569;"><span>NSE + SEBI + IPFT / GST</span><span>₹{exchange_sebi_ipft:,.2f} / ₹{estimated_costs['gst']:,.2f}</span></div>
+                  <div style="display:flex;justify-content:space-between;margin-top:.25rem;"><strong>Total Est. Charges</strong><strong>₹{estimated_charges:,.2f}</strong></div>
+                  <hr style="margin:.45rem 0;border:none;border-top:1px solid #cbd5e1;" />
+                  <div style="display:flex;justify-content:space-between;"><span>{'Cash Required' if side == 'BUY' else 'Proceeds Credit'}</span><strong>₹{abs(estimated_cash_flow):,.2f}</strong></div>
+                  <div style="display:flex;justify-content:space-between;color:#475569;"><span>Projected Book Cash</span><span>₹{projected_cash:,.2f}</span></div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            allow_stale = st.checkbox(
+                "Allow stale / after-hours LTP if live 5m bar is closed",
+                key="paper_allow_stale",
+            )
+            confirm_order = st.checkbox(
+                "Confirm simulated NSE paper fill (no real broker order)",
+                key="paper_confirm_order",
+            )
+            submit_order = st.button(
+                f"Execute {side} {quantity} {symbol or 'SYMBOL'}",
+                type="primary",
+                use_container_width=True,
+                key="paper_submit_order_btn",
+            )
+
+            if submit_order:
+                if not symbol or symbol_error:
+                    st.error(symbol_error or "Enter a valid NSE symbol.")
+                elif not confirm_order:
+                    st.error("Tick the simulation confirmation box before executing.")
+                else:
+                    reference_price = manual_price if manual_price > 0 else price
+                    if reference_price is None or reference_price <= 0:
+                        st.error("No usable reference price. Provide a manual price above.")
+                    elif manual_price <= 0 and not fresh and not allow_stale:
+                        st.error("Market is stale/closed. Enable the stale-price override or enter a manual price.")
+                    else:
+                        try:
+                            attached_prediction = selected_prediction if selected_prediction else {}
+                            existing_fills = list_fills()
+                            current_market_prices = _fetch_live_market_marks(
+                                existing_fills, snapshot, snapshot_loader, revision
+                            )
+                            fill = place_order(
+                                symbol,
+                                side,
+                                int(quantity),
+                                reference_price,
+                                account,
+                                source="MANUAL_REFERENCE" if manual_price > 0 else str(snapshot.get("source") or ""),
+                                quote_timestamp="USER_ENTERED" if manual_price > 0 else str(snapshot.get("quote_timestamp") or ""),
+                                prediction=attached_prediction,
+                                market_prices=current_market_prices,
+                                segment=segment,
+                            )
+                            st.success(
+                                f"Simulated Fill: {fill['side']} {fill['quantity']} {fill['symbol']} @ "
+                                f"₹{fill['fill_price']:,.2f} · Charges ₹{fill['charges']:,.2f}"
+                            )
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Paper order rejected: {type(exc).__name__}: {exc}")
+
+    # ---- Bottom Broker Workspace Tabs ----
+    st.divider()
+    tab_positions, tab_ledger, tab_watchlist, tab_settings = st.tabs(
+        [
+            f"Positions ({len(selected_book_state['positions'])})",
+            f"Order Book / Ledger ({len(fills)})",
+            "Live Watchlist",
+            "Allocations & Settings",
+        ]
+    )
+
+    with tab_positions:
+        selected_positions_df, _ = _open_positions_with_marks(
+            selected_book_state, snapshot, snapshot_loader, revision
+        )
+        if not selected_positions_df.empty:
+            st.markdown(f"**{segment.title()} Open Positions**")
+            st.dataframe(
+                selected_positions_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Average entry": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Mark price": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Long market value": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Short liability": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Unrealised P&L": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Unrealised return %": st.column_config.NumberColumn(format="%.2f%%"),
+                },
+            )
+            st.caption("Quick exit: load any position into the Order Ticket to square off.")
+            action_cols = st.columns(min(4, len(selected_positions_df)))
+            for idx, (_, pos_row) in enumerate(selected_positions_df.iterrows()):
+                psym = str(pos_row["Symbol"])
+                pqty = int(pos_row["Quantity"])
+                sq = build_square_off_order(psym, pqty)
+                if sq is not None:
+                    action_cols[idx % len(action_cols)].button(
+                        f"Exit {psym} ({sq['side']} {sq['quantity']})",
+                        key=f"pos_tab_exit_{segment}_{psym}",
+                        use_container_width=True,
+                        on_click=_prefill_order_ticket,
+                        args=(psym, str(sq["side"]), int(sq["quantity"])),
+                    )
+        else:
+            st.info(f"No open positions in the {segment.title()} track.")
+
+        with st.expander("Combined Account & Cross-Book Comparison", expanded=False):
+            c1, c2, c3, c4, c5, c6 = st.columns(6)
+            c1.metric("Combined Cash", f"₹{state['cash']:,.2f}")
+            c2.metric("Combined Free Cash", f"₹{state['available_cash']:,.2f}")
+            c3.metric("Long Value", f"₹{state['long_market_value']:,.2f}")
+            c4.metric("Short Liability", f"₹{state['short_liability']:,.2f}")
+            c5.metric("Net Equity", f"₹{state['equity']:,.2f}")
+            c6.metric("Combined P&L", f"₹{combined_pnl:,.2f}", f"{combined_return:.2f}%")
+
+            book_summary_rows = []
+            for bname in TRADING_SEGMENTS:
+                bs = state["segments"][bname]
+                bpnl = _money(float(bs["realised_pnl"]) + float(bs["unrealised_pnl"]))
+                book_summary_rows.append(
+                    {
+                        "Book": bname,
+                        "Allocated (₹)": float(segment_capitals[bname]),
+                        "Cash (₹)": float(bs["cash"]),
+                        "Available Margin (₹)": float(bs["available_cash"]),
+                        "Long Value (₹)": float(bs["long_market_value"]),
+                        "Short Liability (₹)": float(bs["short_liability"]),
+                        "Realised P&L (₹)": float(bs["realised_pnl"]),
+                        "Unrealised P&L (₹)": float(bs["unrealised_pnl"]),
+                        "Total P&L (₹)": float(bpnl),
+                        "Equity (₹)": float(bs["equity"]),
+                    }
+                )
+            st.dataframe(
+                pd.DataFrame(book_summary_rows),
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    col: st.column_config.NumberColumn(format="₹%.2f")
+                    for col in book_summary_rows[0]
+                    if "(₹)" in col
+                },
+            )
+
+    with tab_ledger:
+        filter_track = st.radio(
+            "Filter ledger by book",
+            ["ACTIVE", "ALL", "INTRADAY", "DELIVERY", "LEGACY"],
+            horizontal=True,
+            format_func=lambda v: f"Active ({segment})" if v == "ACTIVE" else ("All Books" if v == "ALL" else v.title()),
+            key="paper_ledger_track_filter",
+        )
+        target_track = segment if filter_track == "ACTIVE" else filter_track
+        filtered_fills = (
+            fills
+            if target_track == "ALL"
+            else [row for row in fills if str(row.get("segment") or "LEGACY").upper() == target_track]
+        )
+        if filtered_fills:
+            total_turnover = sum(float(row.get("gross") or 0.0) for row in filtered_fills)
+            total_fees = sum(float(row.get("charges") or 0.0) for row in filtered_fills)
+            l1, l2, l3 = st.columns(3)
+            l1.metric("Executed Paper Fills", f"{len(filtered_fills):,}")
+            l2.metric("Gross Turnover", f"₹{total_turnover:,.2f}")
+            l3.metric("Total Simulated Charges", f"₹{total_fees:,.2f}")
+
+            ledger = pd.DataFrame(filtered_fills)
+            visible = {
+                "timestamp_ist": "Timestamp (IST)", "segment": "Track", "symbol": "Symbol", "side": "Side",
+                "quantity": "Qty", "reference_price": "Ref Price", "fill_price": "Fill Price",
+                "gross": "Turnover", "brokerage": "Brokerage", "stt": "STT",
+                "stamp_duty": "Stamp", "exchange_charges": "NSE",
+                "sebi_charges": "SEBI", "ipft_charges": "IPFT",
+                "gst": "GST", "charges": "Total Charges",
+                "prediction_signal": "Model Signal", "prediction_probability_up": "P(up)",
+                "prediction_expected_return": "Exp Return", "prediction_model_version": "Model Version",
+                "source": "Price Source",
+            }
+            ledger_view = ledger[[column for column in visible if column in ledger.columns]].rename(columns=visible)
+            st.dataframe(
+                ledger_view,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Ref Price": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Fill Price": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Turnover": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Total Charges": st.column_config.NumberColumn(format="₹%.2f"),
+                },
+            )
+            st.download_button(
+                f"Download {target_track.lower()} trade ledger CSV",
+                data=ledger_view.to_csv(index=False).encode("utf-8"),
+                file_name=f"paper_trade_{target_track.lower()}.csv",
+                mime="text/csv",
+                key=f"paper_download_{target_track.lower()}",
+            )
+        else:
+            st.caption("No fills recorded in the selected book filter.")
+
+    with tab_watchlist:
+        _render_live_market_overview(fills, snapshot, snapshot_loader, revision)
+        watched_symbols = sorted(
+            {symbol}
+            | {str(row.get("symbol") or "").upper() for row in fills}
+            | set(POPULAR_NSE_CHIPS)
+            - {""}
+        )
+        st.caption("Click a symbol to load it directly into the Order Ticket:")
+        wcols = st.columns(min(8, len(watched_symbols)))
+        for idx, wsym in enumerate(watched_symbols[:16]):
+            wcols[idx % len(wcols)].button(
+                wsym,
+                key=f"watch_jump_{wsym}",
+                use_container_width=True,
+                on_click=_set_symbol_input,
+                args=(wsym,),
+            )
+
+    with tab_settings:
+        st.markdown("**Strategy Cash Allocations**")
+        st.caption(
+            f"Allocate ₹{float(account['initial_cash']):,.2f} across Intraday, Delivery, and Legacy. "
+            "Amounts must sum exactly to starting capital without erasing fill history."
+        )
+        with st.form("paper_capital_allocations"):
+            alloc1, alloc2, alloc3 = st.columns(3)
+            intraday_allocation = alloc1.number_input(
+                "Intraday starting cash (₹)", min_value=0.0,
+                value=float(segment_capitals["INTRADAY"]), step=500.0,
+            )
+            delivery_allocation = alloc2.number_input(
+                "Delivery starting cash (₹)", min_value=0.0,
+                value=float(segment_capitals["DELIVERY"]), step=1_000.0,
+            )
+            legacy_allocation = alloc3.number_input(
+                "Legacy starting cash (₹)", min_value=0.0,
+                value=float(segment_capitals["LEGACY"]), step=500.0,
+            )
+            save_allocations = st.form_submit_button("Save cash allocations", type="primary")
+        if save_allocations:
+            try:
+                update_segment_capital_allocations(
+                    intraday_allocation, delivery_allocation, legacy_allocation
+                )
+                st.success("Strategy cash allocations saved.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not save cash allocations: {type(exc).__name__}: {exc}")
+
+        st.divider()
+        left_set, right_set = st.columns(2)
+        with left_set:
+            with st.form("paper_cost_settings"):
+                st.markdown("**Brokerage & Slippage Parameters**")
+                fee_value = st.number_input(
+                    "Brokerage estimate (bps of turnover)", min_value=0.0, max_value=500.0,
+                    value=float(account["fee_bps"]), step=1.0,
+                )
+                slippage_value = st.number_input(
+                    "Simulated slippage (bps)", min_value=0.0, max_value=500.0,
+                    value=float(account["slippage_bps"]), step=1.0,
+                )
+                save_costs = st.form_submit_button("Save cost settings")
+            if save_costs:
+                try:
+                    update_cost_settings(fee_value, slippage_value)
+                    st.success("Cost settings saved.")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not save settings: {type(exc).__name__}: {exc}")
+        with right_set:
+            with st.form("paper_reset_account"):
+                st.markdown("**Reset Virtual Account**")
+                reset_capital = st.number_input(
+                    "New starting capital (₹)", min_value=1_000.0,
+                    value=float(account["initial_cash"]), step=10_000.0,
+                )
+                confirm_reset = st.checkbox("Permanently clear Intraday, Delivery, and Legacy paper fills.")
+                reset = st.form_submit_button("Reset paper account")
+            if reset:
+                if not confirm_reset:
+                    st.error("Tick the confirmation box before resetting.")
+                else:
+                    try:
+                        reset_account(reset_capital)
+                        st.success("All paper-trading tracks reset.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not reset account: {type(exc).__name__}: {exc}")
 
     st.caption(
-        "Simulation only: NSE cash-equity long/short accounting; no F&O or broker integration. "
-        "Cash and margin are allocated independently to Intraday, Delivery and Legacy. "
-        "Each fill records estimated brokerage, STT, stamp duty, NSE transaction/IPFT, SEBI fee and GST; "
-        "entry charges are included in position cost basis and exit charges reduce realised P&L. "
-        "Broker-specific per-order caps, DP charges, penalties and other contract-note items are not modelled. "
-        "Legacy fills retain historic unitemized fees. These amounts are estimates, not a contract note. "
-        "Use a persistent mounted path via PAPER_TRADING_DB_PATH if the hosting filesystem is ephemeral."
+        f"Simulation only · NSE cash-equity long/short accounting (Short margin: {INITIAL_SHORT_MARGIN_RATE:.0%} initial / "
+        f"{MAINTENANCE_SHORT_MARGIN_RATE:.0%} maintenance) · Est. brokerage {float(account['fee_bps']):g} bps + "
+        f"slippage {float(account['slippage_bps']):g} bps + NSE statutory charges. No live broker orders are placed."
     )
