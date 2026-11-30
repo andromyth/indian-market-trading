@@ -772,7 +772,7 @@ class AutonomousIntradayWorker:
             )
             feed_successes = int(self.news_manifest.get("successful_feed_count", 0) or 0)
             collection_status = str(self.news_manifest.get("collection_status") or "").upper()
-            if collection_status in {"PASS", "PARTIAL"} and age_minutes is not None and 0 <= age_minutes <= 45 and feed_successes >= 3:
+            if collection_status in {"PASS", "PARTIAL"} and age_minutes is not None and 0 <= age_minutes <= 75 and feed_successes >= 3:
                 self.news_context_status = "FRESH" if collection_status == "PASS" else "FRESH_PARTIAL"
             elif age_minutes is None:
                 self.news_context_status = "UNKNOWN"

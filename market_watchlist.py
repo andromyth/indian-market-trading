@@ -21,18 +21,34 @@ import requests
 
 IST = ZoneInfo("Asia/Kolkata")
 GOOGLE_NEWS_RSS = "https://news.google.com/rss/search"
-MAX_ARTICLES_PER_SOURCE = 12
-DEFAULT_MAX_STOCKS = 5
+MAX_ARTICLES_PER_SOURCE = 25
+DEFAULT_MAX_STOCKS = 25
 MAX_ARTICLE_AGE_HOURS = 96
 
-# Search each publisher independently so the watchlist is traceable to several
-# outlets instead of being a single site's editorial list.
+# Cover major business dailies, regional/local Indian outlets, niche small/midcap
+# portals, and unrestricted corporate-event wire searches so lesser-known stocks
+# reported outside tier-1 papers are still surfaced in Market Overview.
 WATCHLIST_SOURCES = (
-    ("Moneycontrol", "moneycontrol.com", '("stocks to watch" OR "stocks in focus" OR "stocks in news")'),
-    ("Economic Times", "economictimes.indiatimes.com", '("stocks to watch" OR "stocks in focus" OR "stocks in news")'),
-    ("Financial Express", "financialexpress.com", '("stocks to watch" OR "stocks in focus" OR "stocks in news")'),
-    ("Mint", "livemint.com", '("stocks to watch" OR "stocks in focus" OR "stocks in news")'),
-    ("CNBC-TV18", "cnbctv18.com", '("stocks to watch" OR "stocks in focus" OR "stocks in news")'),
+    ("Moneycontrol", "moneycontrol.com", '("stocks to watch" OR "stocks in focus" OR "shares" OR "results" OR "order")'),
+    ("Economic Times", "economictimes.indiatimes.com", '("stocks to watch" OR "stocks in focus" OR "shares" OR "results" OR "order")'),
+    ("Financial Express", "financialexpress.com", '("stocks to watch" OR "stocks in focus" OR "shares" OR "results" OR "order")'),
+    ("Mint", "livemint.com", '("stocks to watch" OR "stocks in focus" OR "shares" OR "results" OR "order")'),
+    ("CNBC-TV18", "cnbctv18.com", '("stocks to watch" OR "stocks in focus" OR "shares" OR "results" OR "order")'),
+    ("Business Standard", "business-standard.com", '("shares" OR "stocks" OR "quarterly results" OR "order" OR "dividend")'),
+    ("Hindu BusinessLine", "thehindubusinessline.com", '("shares" OR "stocks" OR "NSE" OR "BSE" OR "results")'),
+    ("Business Today", "businesstoday.in", '("shares" OR "stocks" OR "NSE" OR "BSE" OR "order")'),
+    ("Zee Business", "zeebiz.com", '("shares" OR "stocks" OR "NSE" OR "BSE" OR "results")'),
+    ("NDTV Profit", "ndtvprofit.com", '("shares" OR "stocks" OR "NSE" OR "BSE" OR "results")'),
+    ("Trade Brains", "tradebrains.in", '("shares" OR "stock" OR "order" OR "results" OR "NSE")'),
+    ("DSIJ", "dsij.in", '("shares" OR "stock" OR "order" OR "results" OR "smallcap" OR "midcap")'),
+    ("Goodreturns", "goodreturns.in", '("shares" OR "stock" OR "dividend" OR "bonus" OR "split" OR "NSE")'),
+    ("Free Press Journal", "freepressjournal.in", '("shares" OR "stock" OR "NSE" OR "BSE" OR "results")'),
+    ("Outlook Business", "outlookbusiness.com", '("shares" OR "stock" OR "NSE" OR "BSE")'),
+    ("Equitymaster", "equitymaster.com", '("shares" OR "stock" OR "NSE" OR "BSE")'),
+    ("Local & Wire Orders", "*", '("NSE" OR "BSE") ("order win" OR "bagged order" OR "work order" OR "letter of intent" OR "contract")'),
+    ("Local & Wire Results", "*", '("NSE" OR "BSE") ("quarterly results" OR "net profit" OR "EBITDA" OR "Q1" OR "Q2" OR "Q3" OR "Q4")'),
+    ("Local & Corporate Actions", "*", '("NSE" OR "BSE") ("acquisition" OR "merger" OR "buyback" OR "dividend" OR "bonus" OR "stock split" OR "fund raising")'),
+    ("Small & Midcap Movers", "*", '("smallcap" OR "midcap" OR "small cap" OR "mid cap" OR "bulk deal" OR "block deal") ("NSE" OR "BSE" OR "shares")'),
 )
 
 # Alias-only coverage for widely used company names and exchange symbols. Every
@@ -73,7 +89,11 @@ COMMON_ALIASES = {
 
 LEGAL_SUFFIXES = {
     "LIMITED", "LTD", "LTD.", "PRIVATE", "PVT", "PVT.", "COMPANY", "CO",
-    "CO.", "CORPORATION", "CORP", "CORP.", "PLC",
+    "CO.", "CORPORATION", "CORP", "CORP.", "PLC", "INDIA",
+}
+DESCRIPTIVE_CORE_SUFFIXES = {
+    "INDUSTRIES", "SERVICES", "SOLUTIONS", "TECHNOLOGIES", "ENTERPRISES",
+    "HOLDINGS", "VENTURES", "INFRASTRUCTURE", "PROJECTS", "SYSTEMS", "GLOBAL",
 }
 
 
@@ -125,6 +145,11 @@ def build_alias_map(universe: pd.DataFrame) -> dict[str, dict[str, str]]:
         if symbol not in valid_symbols:
             continue
         add(symbol, symbol)
+        # Explicit exchange/equity patterns capture 3-4 character small/midcap symbols
+        # cleanly without generic short-word false positives.
+        if len(symbol) >= 2:
+            for ctx in (f"NSE {symbol}", f"BSE {symbol}", f"{symbol} SHARE", f"{symbol} SHARES", f"{symbol} STOCK"):
+                add(ctx, symbol, allow_short=True)
         if company_col is not None:
             company = normalize_text(row.get(company_col, ""))
             if company:
@@ -133,8 +158,14 @@ def build_alias_map(universe: pd.DataFrame) -> dict[str, dict[str, str]]:
                 while tokens and tokens[-1] in LEGAL_SUFFIXES:
                     tokens.pop()
                 core = " ".join(tokens)
-                if len(core) >= 6 and len(core.split()) >= 2:
+                if len(core) >= 6 and (len(core.split()) >= 2 or len(core) >= 8):
                     add(core, symbol)
+                trimmed = list(tokens)
+                while len(trimmed) >= 2 and trimmed[-1] in DESCRIPTIVE_CORE_SUFFIXES:
+                    trimmed.pop()
+                short_core = " ".join(trimmed)
+                if short_core and short_core != core and len(short_core) >= 7:
+                    add(short_core, symbol)
 
     for symbol, aliases in COMMON_ALIASES.items():
         if symbol not in valid_symbols:
@@ -172,7 +203,7 @@ def _published_utc(entry: dict) -> datetime | None:
 
 def _fetch_source(source: tuple[str, str, str], now_utc: datetime) -> dict:
     publisher, domain, terms = source
-    query = f"site:{domain} {terms} India when:4d"
+    query = f"{terms} India when:4d" if domain == "*" else f"site:{domain} {terms} India when:4d"
     url = GOOGLE_NEWS_RSS + "?" + urlencode({
         "q": query,
         "hl": "en-IN",
@@ -184,7 +215,7 @@ def _fetch_source(source: tuple[str, str, str], now_utc: datetime) -> dict:
         response = requests.get(
             url,
             headers={"User-Agent": "IndianMarketTradingDashboard/1.0 (news source attribution)"},
-            timeout=(3, 6),
+            timeout=(3, 7),
         )
         response.raise_for_status()
         feed = feedparser.parse(response.content)
@@ -200,14 +231,17 @@ def _fetch_source(source: tuple[str, str, str], now_utc: datetime) -> dict:
                 continue
             if now_utc - published > timedelta(hours=MAX_ARTICLE_AGE_HOURS):
                 continue
+            source_obj = entry.get("source") or {}
+            real_publisher = str(source_obj.get("title") or "").strip() or publisher
+            real_domain = str(source_obj.get("href") or "").strip() or domain
             summary = unescape(re.sub(r"<[^>]+>", " ", str(entry.get("summary", ""))))
             output["articles"].append({
                 "title": title,
                 "url": link,
                 "published_utc": published.isoformat(),
                 "published_at": published,
-                "publisher": publisher,
-                "domain": domain,
+                "publisher": real_publisher,
+                "domain": real_domain,
                 "text": f"{title} {summary}",
             })
         output["status"] = "PASS" if output["articles"] else "NO_RECENT_ARTICLES"
@@ -223,7 +257,7 @@ def fetch_watchlist_articles(
     """Query several publishers in parallel and return only recent article rows."""
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     sources = []
-    with ThreadPoolExecutor(max_workers=len(WATCHLIST_SOURCES)) as pool:
+    with ThreadPoolExecutor(max_workers=min(14, max(1, len(WATCHLIST_SOURCES)))) as pool:
         futures = {
             pool.submit(_fetch_source, source, now_utc): source
             for source in WATCHLIST_SOURCES
@@ -258,6 +292,63 @@ def fetch_watchlist_articles(
         ],
         "articles": articles,
     }
+
+
+def fetch_symbol_news_articles(
+    symbol: str,
+    company: str = "",
+    now: datetime | None = None,
+    max_items: int = 10,
+) -> list[dict]:
+    """Query broad India + local portal news for one specific NSE stock (unrestricted domains)."""
+    root = str(symbol or "").strip().upper().replace(".NS", "").replace(".BO", "")
+    if not root:
+        return []
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    clean_company = " ".join(
+        tok
+        for tok in normalize_text(company).split()
+        if tok not in LEGAL_SUFFIXES
+    ).strip()
+    terms = (
+        f'("{clean_company}" OR "NSE:{root}" OR "{root} share" OR "{root} stock")'
+        if clean_company and len(clean_company) >= 5
+        else f'("NSE:{root}" OR "{root} share" OR "{root} stock")'
+    )
+    url = GOOGLE_NEWS_RSS + "?" + urlencode({
+        "q": f"{terms} India when:14d",
+        "hl": "en-IN",
+        "gl": "IN",
+        "ceid": "IN:en",
+    })
+    results: list[dict] = []
+    try:
+        response = requests.get(
+            url,
+            headers={"User-Agent": "IndianMarketTradingDashboard/1.0 (symbol news lookup)"},
+            timeout=(3, 7),
+        )
+        response.raise_for_status()
+        feed = feedparser.parse(response.content)
+        for entry in getattr(feed, "entries", [])[: max(1, int(max_items))]:
+            title = unescape(str(entry.get("title", "")).strip())
+            link = str(entry.get("link", "")).strip()
+            published = _published_utc(entry)
+            if not title or not link:
+                continue
+            source_obj = entry.get("source") or {}
+            publisher = str(source_obj.get("title") or "").strip() or "Web / Regional Portal"
+            domain = str(source_obj.get("href") or "").strip() or "news.google.com"
+            results.append({
+                "title": title,
+                "url": link,
+                "publisher": publisher,
+                "domain": domain,
+                "published_utc": published.isoformat() if published else "",
+            })
+    except Exception:
+        return []
+    return results
 
 
 def build_stock_watchlist(

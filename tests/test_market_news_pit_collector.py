@@ -226,3 +226,21 @@ def test_semantic_news_analysis_falls_back_cleanly_without_api_key(monkeypatch):
     assert stats["mode"] == "HEURISTIC_FALLBACK_NO_API_KEY"
     assert stats["api_key_configured"] is False
     assert enriched.loc[0, "semantic_analysis_status"] == ""
+
+
+def test_collector_includes_regional_open_web_and_nse_announcement_sources():
+    from market_news_pit_collector import SOURCES, fetch_source
+
+    methods = {s["method"] for s in SOURCES}
+    source_ids = {s["source_id"] for s in SOURCES}
+    assert "open_web_event_rss" in methods
+    assert "niche_portal_rss" in methods
+    assert "regional_portal_rss" in methods
+    assert "nse_corporate_announcements" in source_ids
+
+    nse_src = next(s for s in SOURCES if s["source_id"] == "nse_corporate_announcements")
+    assert nse_src["required"] is False
+    assert nse_src["method"] == "nse_api"
+    # Verify custom non-live failure doesn't raise
+    res = fetch_source({**nse_src, "url": "http://127.0.0.1:9/unreachable"}, now_utc=datetime(2026, 10, 16, 4, 0, tzinfo=timezone.utc))
+    assert res["status"] in {"ERROR", "NO_RECENT_ARTICLES"}

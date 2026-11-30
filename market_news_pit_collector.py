@@ -44,16 +44,24 @@ MIN_HEALTHY_FEEDS = 3
 USER_AGENT = "IndianMarketTradingNewsCollector/1.0 (+RSS headline attribution; personal research)"
 
 
-def _google_news_feed(domain: str, terms: str = "stock market OR shares OR NSE OR BSE") -> str:
-    query = f"site:{domain} ({terms}) when:7d"
+def _google_news_feed(domain: str, terms: str = "stock market OR shares OR NSE OR BSE", when: str = "7d") -> str:
+    query = f"site:{domain} ({terms}) when:{when}"
     return "https://news.google.com/rss/search?" + urlencode({
         "q": query, "hl": "en-IN", "gl": "IN", "ceid": "IN:en",
     })
 
 
-# Direct RSS URLs come from the publishers' RSS listings. Legacy Moneycontrol
-# RSS endpoints were omitted because independent checks report that many no
-# longer publish. Publisher-filtered Google News RSS is used as a fallback.
+def _google_news_broad_feed(terms: str, when: str = "4d") -> str:
+    """Open Google News India query without domain lock to capture local and niche portals."""
+    query = f"({terms}) India when:{when}"
+    return "https://news.google.com/rss/search?" + urlencode({
+        "q": query, "hl": "en-IN", "gl": "IN", "ceid": "IN:en",
+    })
+
+
+# Direct RSS URLs come from publishers' RSS listings, supplemented by publisher-filtered
+# and open-web India Google News RSS + NSE corporate filings so small/midcap stocks covered
+# in regional or little-known portals reach both Market Overview and PIT model features.
 SOURCES: tuple[dict[str, Any], ...] = (
     {
         "source_id": "economic_times_stocks_search",
@@ -118,6 +126,162 @@ SOURCES: tuple[dict[str, Any], ...] = (
         "source_weight": 0.88,
         "required": False,
     },
+    # Regional, niche, and small/midcap portals
+    {
+        "source_id": "hindu_businessline_markets",
+        "publisher": "The Hindu BusinessLine",
+        "domain": "thehindubusinessline.com",
+        "url": _google_news_feed("thehindubusinessline.com", "shares OR stocks OR NSE OR BSE OR results"),
+        "method": "publisher_filtered_news_rss",
+        "source_weight": 0.86,
+        "required": False,
+    },
+    {
+        "source_id": "business_today_markets",
+        "publisher": "Business Today",
+        "domain": "businesstoday.in",
+        "url": _google_news_feed("businesstoday.in", "shares OR stocks OR NSE OR BSE OR order"),
+        "method": "publisher_filtered_news_rss",
+        "source_weight": 0.85,
+        "required": False,
+    },
+    {
+        "source_id": "zee_business_stocks",
+        "publisher": "Zee Business",
+        "domain": "zeebiz.com",
+        "url": _google_news_feed("zeebiz.com", "shares OR stocks OR NSE OR BSE OR results"),
+        "method": "publisher_filtered_news_rss",
+        "source_weight": 0.82,
+        "required": False,
+    },
+    {
+        "source_id": "ndtv_profit_stocks",
+        "publisher": "NDTV Profit",
+        "domain": "ndtvprofit.com",
+        "url": _google_news_feed("ndtvprofit.com", "shares OR stocks OR NSE OR BSE OR results"),
+        "method": "publisher_filtered_news_rss",
+        "source_weight": 0.85,
+        "required": False,
+    },
+    {
+        "source_id": "trade_brains_stocks",
+        "publisher": "Trade Brains",
+        "domain": "tradebrains.in",
+        "url": _google_news_feed("tradebrains.in", "shares OR stock OR order OR results OR NSE"),
+        "method": "niche_portal_rss",
+        "source_weight": 0.78,
+        "required": False,
+    },
+    {
+        "source_id": "dsij_stocks",
+        "publisher": "Dalal Street Investment Journal",
+        "domain": "dsij.in",
+        "url": _google_news_feed("dsij.in", "shares OR stock OR smallcap OR midcap OR order OR results"),
+        "method": "niche_portal_rss",
+        "source_weight": 0.78,
+        "required": False,
+    },
+    {
+        "source_id": "goodreturns_stocks",
+        "publisher": "Goodreturns",
+        "domain": "goodreturns.in",
+        "url": _google_news_feed("goodreturns.in", "shares OR stock OR dividend OR bonus OR split OR NSE"),
+        "method": "regional_portal_rss",
+        "source_weight": 0.76,
+        "required": False,
+    },
+    {
+        "source_id": "free_press_journal_biz",
+        "publisher": "Free Press Journal",
+        "domain": "freepressjournal.in",
+        "url": _google_news_feed("freepressjournal.in", "shares OR stock OR NSE OR BSE OR results"),
+        "method": "regional_portal_rss",
+        "source_weight": 0.76,
+        "required": False,
+    },
+    {
+        "source_id": "deccan_herald_biz",
+        "publisher": "Deccan Herald",
+        "domain": "deccanherald.com",
+        "url": _google_news_feed("deccanherald.com", "shares OR stock OR NSE OR BSE OR results OR profit"),
+        "method": "regional_portal_rss",
+        "source_weight": 0.78,
+        "required": False,
+    },
+    {
+        "source_id": "outlook_business_stocks",
+        "publisher": "Outlook Business",
+        "domain": "outlookbusiness.com",
+        "url": _google_news_feed("outlookbusiness.com", "shares OR stock OR NSE OR BSE"),
+        "method": "niche_portal_rss",
+        "source_weight": 0.78,
+        "required": False,
+    },
+    {
+        "source_id": "equitymaster_stocks",
+        "publisher": "Equitymaster",
+        "domain": "equitymaster.com",
+        "url": _google_news_feed("equitymaster.com", "shares OR stock OR NSE OR BSE"),
+        "method": "niche_portal_rss",
+        "source_weight": 0.78,
+        "required": False,
+    },
+    # Broad open-web India trigger feeds (captures any local/regional/little-known portal)
+    {
+        "source_id": "india_orders_contracts_wire",
+        "publisher": "India Broad Event Wire",
+        "domain": "news.google.com",
+        "url": _google_news_broad_feed('("NSE" OR "BSE") ("order win" OR "work order" OR "bagged" OR "LOA" OR "contract")'),
+        "method": "open_web_event_rss",
+        "source_weight": 0.80,
+        "required": False,
+    },
+    {
+        "source_id": "india_earnings_results_wire",
+        "publisher": "India Broad Earnings Wire",
+        "domain": "news.google.com",
+        "url": _google_news_broad_feed('("NSE" OR "BSE") ("quarterly results" OR "net profit" OR "EBITDA" OR "Q1" OR "Q2" OR "Q3" OR "Q4")'),
+        "method": "open_web_event_rss",
+        "source_weight": 0.80,
+        "required": False,
+    },
+    {
+        "source_id": "india_corporate_actions_wire",
+        "publisher": "India Broad Corporate Actions Wire",
+        "domain": "news.google.com",
+        "url": _google_news_broad_feed('("NSE" OR "BSE") ("dividend" OR "bonus" OR "split" OR "buyback" OR "rights issue" OR "fund raising")'),
+        "method": "open_web_event_rss",
+        "source_weight": 0.80,
+        "required": False,
+    },
+    {
+        "source_id": "india_ma_regulatory_wire",
+        "publisher": "India Broad Regulatory & M&A Wire",
+        "domain": "news.google.com",
+        "url": _google_news_broad_feed('("NSE" OR "BSE") ("acquisition" OR "merger" OR "SEBI" OR "USFDA" OR "penalty" OR "approval" OR "plant")'),
+        "method": "open_web_event_rss",
+        "source_weight": 0.82,
+        "required": False,
+    },
+    {
+        "source_id": "india_small_midcap_movers_wire",
+        "publisher": "India Small & Midcap Movers Wire",
+        "domain": "news.google.com",
+        "url": _google_news_broad_feed('("smallcap" OR "midcap" OR "small cap" OR "mid cap" OR "upper circuit" OR "bulk deal" OR "block deal") ("NSE" OR "BSE" OR "shares")'),
+        "method": "open_web_event_rss",
+        "source_weight": 0.78,
+        "required": False,
+    },
+    # Official NSE exchange announcements feed (fail-open if NSE blocks cloud IP)
+    {
+        "source_id": "nse_corporate_announcements",
+        "publisher": "NSE Corporate Filings",
+        "domain": "nseindia.com",
+        "url": "https://www.nseindia.com/api/corporate-announcements?index=equities",
+        "method": "nse_api",
+        "source_weight": 0.96,
+        "required": False,
+    },
 )
 
 
@@ -145,6 +309,65 @@ def _article_id(url: str, title: str, publisher: str, published: datetime | None
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+def _fetch_nse_announcements_source(source: dict[str, Any], now: datetime, output: dict[str, Any]) -> dict[str, Any]:
+    """Fetch recent official NSE equity corporate announcements cleanly (fail-open)."""
+    try:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/134 Safari/537.36",
+            "Accept": "application/json,text/plain,*/*",
+            "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
+            "Referer": "https://www.nseindia.com/companies-listing/corporate-filings-announcements",
+        }
+        sess = requests.Session()
+        sess.headers.update(headers)
+        sess.get("https://www.nseindia.com/", timeout=(4, 8))
+        resp = sess.get(source["url"], timeout=(4, 12))
+        resp.raise_for_status()
+        payload = resp.json()
+        rows = payload if isinstance(payload, list) else (payload.get("data", []) if isinstance(payload, dict) else [])
+        accepted = []
+        for item in rows[:150]:
+            sym = str(item.get("symbol") or "").strip().upper()
+            comp = str(item.get("sm_name") or "").strip()
+            subj = _clean_text(item.get("desc") or "", 260)
+            body = _clean_text(item.get("attchmntText") or "", 550)
+            if not sym or not (subj or body):
+                continue
+            title = f"NSE {sym} ({comp}): {subj}" if comp else f"NSE {sym}: {subj}"
+            link = str(item.get("attchmntFile") or "").strip()
+            if link and not link.startswith("http"):
+                link = "https://www.nseindia.com" + (link if link.startswith("/") else "/" + link)
+            if not link:
+                link = f"https://www.nseindia.com/get-quotes/equity?symbol={sym}"
+            pub_raw = item.get("an_dt") or item.get("exchdisstime") or ""
+            pub_ts = pd.to_datetime(pub_raw, errors="coerce")
+            published: datetime | None = None
+            if pd.notna(pub_ts):
+                pub_ts = pub_ts.tz_localize(IST) if pub_ts.tzinfo is None else pub_ts.tz_convert(IST)
+                published = pub_ts.astimezone(UTC).to_pydatetime()
+                if published > now + timedelta(hours=2) or (now - published) > timedelta(hours=MAX_ARTICLE_AGE_HOURS):
+                    continue
+            accepted.append({
+                "article_id": _article_id(link, title, source["publisher"], published),
+                "title": title[:500],
+                "summary": body[:700],
+                "url": link,
+                "publisher": source["publisher"],
+                "source_id": source["source_id"],
+                "source_domain": source["domain"],
+                "source_method": source["method"],
+                "source_weight": float(source["source_weight"]),
+                "published_at_utc": published.isoformat() if published else None,
+                "publication_time_quality": "EXCHANGE_TIMESTAMP" if published else "MISSING_EXCHANGE_TIMESTAMP",
+            })
+        output["articles"] = accepted
+        output["article_count"] = len(accepted)
+        output["status"] = "PASS" if accepted else "NO_RECENT_ARTICLES"
+    except Exception as exc:
+        output["error"] = f"{type(exc).__name__}: {exc}"
+    return output
+
+
 def fetch_source(source: dict[str, Any], now_utc: datetime | None = None) -> dict[str, Any]:
     """Fetch one configured feed; source failure is recorded and does not abort peers."""
     now = (now_utc or datetime.now(UTC)).astimezone(UTC)
@@ -160,6 +383,8 @@ def fetch_source(source: dict[str, Any], now_utc: datetime | None = None) -> dic
         "error": None,
         "articles": [],
     }
+    if source.get("method") == "nse_api":
+        return _fetch_nse_announcements_source(source, now, output)
     try:
         response = requests.get(
             source["url"],
@@ -184,6 +409,8 @@ def fetch_source(source: dict[str, Any], now_utc: datetime | None = None) -> dic
             summary = _clean_text(entry.get("summary") or entry.get("description") or "", 700)
             source_obj = entry.get("source") or {}
             publisher = str(source_obj.get("title") or source["publisher"]).strip()
+            domain_href = str(source_obj.get("href") or "").strip()
+            parsed_dom = urlparse(domain_href).netloc.lower().lstrip("www.") if domain_href.startswith("http") else ""
             record = {
                 "article_id": _article_id(url, title, publisher, published),
                 "title": title,
@@ -191,7 +418,7 @@ def fetch_source(source: dict[str, Any], now_utc: datetime | None = None) -> dic
                 "url": url,
                 "publisher": publisher or source["publisher"],
                 "source_id": source["source_id"],
-                "source_domain": source["domain"],
+                "source_domain": parsed_dom or source["domain"],
                 "source_method": source["method"],
                 "source_weight": float(source["source_weight"]),
                 "published_at_utc": published.isoformat() if published else None,
@@ -215,7 +442,7 @@ def collect_sources(
     now = (now_utc or datetime.now(UTC)).astimezone(UTC)
     source_status: dict[str, dict[str, Any]] = {}
     articles: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=min(10, max(1, len(sources)))) as pool:
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(sources)))) as pool:
         futures = {pool.submit(fetcher, source, now): source for source in sources}
         for future in as_completed(futures):
             source = futures[future]
@@ -375,7 +602,7 @@ SEMANTIC_NEWS_CATEGORIES = {
     *[rule[0] for rule in NEWS_CATEGORY_RULES],
 }
 DEFAULT_GEMINI_NEWS_MODEL = "gemini-2.5-flash"
-GEMINI_NEWS_MAX_ARTICLES_PER_RUN = 80
+GEMINI_NEWS_MAX_ARTICLES_PER_RUN = 200
 GEMINI_NEWS_BATCH_SIZE = 20
 GEMINI_NEWS_MIN_CONFIDENCE = 0.55
 GEMINI_NEWS_MIN_RELEVANCE = 0.45
@@ -875,8 +1102,23 @@ def build_pit_layer(
 def load_nse_universe():
     from delivery_training_universe import load_official_nse_universe
     from market_watchlist import build_alias_map
+    from prediction_universe import authoritative_roster
 
     frame = load_official_nse_universe(force_refresh=False)
+    if frame is None or not isinstance(frame, pd.DataFrame):
+        frame = pd.DataFrame(columns=["SYMBOL", "NAME OF COMPANY"])
+    roster = authoritative_roster()
+    if roster:
+        sym_col = next((c for c in frame.columns if str(c).strip().upper() in {"SYMBOL", "CH_SYMBOL"}), "SYMBOL")
+        existing = (
+            set(frame[sym_col].astype(str).str.strip().str.upper())
+            if sym_col in frame.columns
+            else set()
+        )
+        missing = [sym for sym in roster if sym not in existing]
+        if missing:
+            extra = pd.DataFrame({sym_col: missing})
+            frame = pd.concat([frame, extra], ignore_index=True, sort=False)
     aliases = build_alias_map(frame)
     if not aliases:
         raise RuntimeError("Official NSE universe was loaded but no company/symbol aliases were resolved")
