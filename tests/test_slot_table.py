@@ -128,21 +128,56 @@ def test_slot_table_carries_the_latest_forecast_with_an_explicit_label():
     assert table.loc[0, "Status"] == "PREDICTED"
     assert table.loc[0, "Actual (₹)"] == "₹308.80"
 
-    # Each carried row chains its target close forward from the previous slot's
-    # predicted close instead of repeating an identical stale value ...
+    # Carried rows preserve the carried 15:30 target close instead of
+    # compounding it per slot, and update Exp. return (%) from each slot's
+    # live actual price instead of repeating a stale source return.
     assert table.loc[1, "P(up)"] == pytest.approx(47.6)
-    assert table.loc[1, "Exp. return (%)"] == "+0.03%"
-    assert table.loc[1, "Target close"] == "₹308.99"
-    assert table.loc[1, "Status"] == "LATEST · 12:30 IST · CHAINED"
+    assert table.loc[1, "Exp. return (%)"] == "-0.10%"
+    assert table.loc[1, "Target close"] == "₹308.89"
+    assert table.loc[1, "Status"] == "LATEST · 12:30 IST"
     assert table.loc[1, "Horizon (min)"] == 175.0
     assert table.loc[1, "Actual (₹)"] == "₹309.20"
 
     assert table.loc[2, "P(up)"] == pytest.approx(47.6)
-    assert table.loc[2, "Exp. return (%)"] == "+0.03%"
-    assert table.loc[2, "Target close"] == "₹309.08"
-    assert table.loc[2, "Status"] == "LATEST · 12:30 IST · CHAINED"
+    assert table.loc[2, "Exp. return (%)"] == "-0.20%"
+    assert table.loc[2, "Target close"] == "₹308.89"
+    assert table.loc[2, "Status"] == "LATEST · 12:30 IST"
     assert table.loc[2, "Horizon (min)"] == 170.0
     assert table.loc[2, "Actual (₹)"] == "₹309.50"
+
+
+def test_slot_table_scales_future_expected_return_without_compounding_target_close():
+    latest = {
+        "prediction_status": "PREDICTED",
+        "signal": "HOLD",
+        "probability_up": 0.48435,
+        "expected_return": 0.000645,
+        "actual_market_value": 309.95,
+        "reference_price": 309.95,
+        "predicted_price": 310.15,
+        "horizon_minutes": 184,
+    }
+    slots = [
+        {"slot_label": "12:25 IST", "horizon_minutes": 185, "prediction": dict(latest), "actual_price": 309.95},
+        {"slot_label": "12:30 IST", "horizon_minutes": 180, "carried_prediction": dict(latest), "carried_from_label": "12:25 IST", "actual_price": 309.15},
+        {"slot_label": "12:35 IST", "horizon_minutes": 175, "carried_prediction": dict(latest), "carried_from_label": "12:25 IST", "actual_price": 309.30},
+        {"slot_label": "12:40 IST", "horizon_minutes": 170, "is_upcoming": True, "carried_prediction": dict(latest), "carried_from_label": "12:25 IST"},
+        {"slot_label": "14:00 IST", "horizon_minutes": 90, "is_upcoming": True, "carried_prediction": dict(latest), "carried_from_label": "12:25 IST"},
+        {"slot_label": "15:25 IST", "horizon_minutes": 5, "is_upcoming": True, "carried_prediction": dict(latest), "carried_from_label": "12:25 IST"},
+        {"slot_label": "15:30 IST", "horizon_minutes": 0, "is_upcoming": True, "carried_prediction": dict(latest), "carried_from_label": "12:25 IST"},
+    ]
+
+    table = build_slot_table_rows(slots)
+
+    assert table["Target close"].tolist() == ["₹310.15"] * 7
+    assert table.loc[0, "Exp. return (%)"] == "+0.06%"
+    assert table.loc[1, "Exp. return (%)"] == "+0.32%"
+    assert table.loc[2, "Exp. return (%)"] == "+0.27%"
+    assert table.loc[3, "Exp. return (%)"] == "+0.27%"
+    assert table.loc[4, "Exp. return (%)"] == "+0.14%"
+    assert table.loc[5, "Exp. return (%)"] == "+0.01%"
+    assert table.loc[6, "Exp. return (%)"] == "+0.00%"
+    assert table.loc[6, "Status"] == "LATEST · 12:25 IST"
 
 
 def test_slot_table_uses_chained_previous_predicted_close_as_base():
