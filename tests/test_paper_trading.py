@@ -633,3 +633,201 @@ def test_app_ui_uses_5_minute_intraday_labels():
     assert "5-minute Intraday signals" in app_text
     assert "Intraday · 1 minute" not in app_text
     assert "minute-level Intraday signals" not in app_text
+
+
+def test_5x_margin_portfolio_long_and_short_accounting_and_margin_call():
+    # ₹5,000 capital at 5x margin supports ₹25,000 gross exposure (20% initial / 10% maintenance)
+    long_state = paper.calculate_portfolio(
+        5_000,
+        [{"id": 1, "symbol": "SBIN", "side": "BUY", "quantity": 250,
+          "fill_price": 100, "gross": 25_000, "charges": 0}],
+        market_prices={"SBIN": 100},
+        margin_multiplier=5.0,
+    )
+    assert long_state["cash"] == pytest.approx(-20_000)
+    assert long_state["equity"] == pytest.approx(5_000)
+    assert long_state["initial_margin_required"] == pytest.approx(5_000)
+    assert long_state["maintenance_margin_required"] == pytest.approx(2_500)
+    assert long_state["available_cash"] == pytest.approx(0)
+    assert long_state["buying_power"] == pytest.approx(0)
+    assert long_state["margin_status"] == "OK"
+
+    # A 12% drop pushes equity (₹2,000) below 10% maintenance margin (₹2,200) -> CALL
+    stressed_long = paper.calculate_portfolio(
+        5_000,
+        [{"id": 1, "symbol": "SBIN", "side": "BUY", "quantity": 250,
+          "fill_price": 100, "gross": 25_000, "charges": 0}],
+        market_prices={"SBIN": 88},
+        margin_multiplier=5.0,
+    )
+    assert stressed_long["equity"] == pytest.approx(2_000)
+    assert stressed_long["maintenance_margin_required"] == pytest.approx(2_200)
+    assert stressed_long["margin_status"] == "CALL"
+
+    # Short ₹15,000 at 5x requires ₹3,000 margin, leaving ₹2,000 free margin (₹10,000 buying power)
+    short_state = paper.calculate_portfolio(
+        5_000,
+        [{"id": 1, "symbol": "IDEA", "side": "SELL", "quantity": 150,
+          "fill_price": 100, "gross": 15_000, "charges": 0}],
+        market_prices={"IDEA": 100},
+        margin_multiplier=5.0,
+    )
+    assert short_state["equity"] == pytest.approx(5_000)
+    assert short_state["initial_margin_required"] == pytest.approx(3_000)
+    assert short_state["available_cash"] == pytest.approx(2_000)
+    assert short_state["buying_power"] == pytest.approx(10_000)
+    assert short_state["margin_status"] == "OK"
+
+
+def test_place_order_5x_intraday_margin_allows_up_to_5x_and_keeps_delivery_1x(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper.sqlite3"))
+    paper.init_db()
+    paper.create_account(100_000, fee_bps=0, slippage_bps=0, intraday_margin_multiplier=5.0)
+    account = paper.get_account()
+    assert account["intraday_margin_multiplier"] == pytest.approx(5.0)
+
+    # Intraday Book Cap is ₹5,000 -> at 5x, statutory NSE levies leave room for 249 shares @ ₹100 (₹24,900 exposure)
+    fill = paper.place_order("SBIN", "BUY", 249, 100, account, segment="INTRADAY")
+    assert fill["quantity"] == 249
+
+    # Even 1 extra share (250 -> ₹5,000 margin + statutory charges) exceeds ₹5,000 free margin
+    with pytest.raises(ValueError, match="Insufficient free margin in the Intraday book at 5x"):
+        paper.place_order("SBIN", "BUY", 1, 100, account, segment="INTRADAY")
+
+    # Delivery stays 1x even when Intraday is 5x
+    with pytest.raises(ValueError, match="1x cash"):
+        paper.place_order("SBIN", "BUY", 10, 100, account, segment="DELIVERY", margin_multiplier=5.0)
+
+    # Closing during a leveraged position is always permitted
+    exit_fill = paper.place_order("SBIN", "SELL", 249, 90, account, segment="INTRADAY")
+    assert exit_fill["quantity"] == 249
+
+
+def test_place_order_5x_intraday_short_and_update_margin_multiplier(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper.sqlite3"))
+    paper.init_db()
+    paper.create_account(100_000, fee_bps=0, slippage_bps=0, intraday_margin_multiplier=1.0)
+
+    paper.update_margin_multiplier(5.0)
+    account = paper.get_account()
+    assert account["intraday_margin_multiplier"] == pytest.approx(5.0)
+
+    # Short ₹20,000 on ₹5,000 Intraday cap uses ₹4,000 margin, leaving ₹1,000 (₹5,000 buying power)
+    short_fill = paper.place_order("IDEA", "SELL", 200, 100, account, segment="INTRADAY")
+    assert short_fill["quantity"] == 200
+
+    with pytest.raises(ValueError, match="Insufficient free margin"):
+        paper.place_order("IDEA", "SELL", 60, 100, account, segment="INTRADAY")
+
+    with pytest.raises(ValueError, match="between 1x and 5x"):
+        paper.update_margin_multiplier(6.0)
+
+
+def test_estimate_max_affordable_quantity_and_utilization_at_5x():
+    max_buy_5x = paper.estimate_max_affordable_quantity(
+        "BUY",
+        available_cash=5_000.0,
+        execution_price=100.0,
+        segment="INTRADAY",
+        fee_bps=10.0,
+        slippage_bps=5.0,
+        margin_multiplier=5.0,
+    )
+    assert 240 <= max_buy_5x <= 249
+
+    max_short_5x = paper.estimate_max_affordable_quantity(
+        "SELL",
+        available_cash=5_000.0,
+        execution_price=100.0,
+        segment="INTRADAY",
+        fee_bps=0.0,
+        slippage_bps=0.0,
+        margin_multiplier=5.0,
+    )
+    assert max_short_5x == 249
+
+    # Covering 100 shorts (₹10,000 -> ₹2,000 margin) + ₹3,000 free margin = ₹5,000 -> 249 new longs (after statutory charges) = 349 total BUY
+    cover_and_flip = paper.estimate_max_affordable_quantity(
+        "BUY",
+        available_cash=3_000.0,
+        execution_price=100.0,
+        segment="INTRADAY",
+        fee_bps=0.0,
+        slippage_bps=0.0,
+        current_qty=-100,
+        cash_fraction=1.0,
+        margin_multiplier=5.0,
+    )
+    assert cover_and_flip == 349
+
+    util = paper.calculate_margin_utilization(
+        {
+            "equity": 5_000.0,
+            "long_market_value": 15_000.0,
+            "short_liability": 0.0,
+            "initial_margin_required": 3_000.0,
+            "available_cash": 2_000.0,
+            "margin_multiplier": 5.0,
+        }
+    )
+    assert util["gross_exposure"] == pytest.approx(15_000.0)
+    assert util["used_capital"] == pytest.approx(3_000.0)
+    assert util["utilization_pct"] == pytest.approx(60.0)
+
+
+def test_increase_and_decrease_book_cap_preserves_fills_and_guards_exposure(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper.sqlite3"))
+    paper.init_db()
+    paper.create_account(100_000, fee_bps=0, slippage_bps=0, intraday_margin_multiplier=5.0)
+    account = paper.get_account()
+
+    # Open ₹20,000 Intraday position (uses ₹4,000 margin out of ₹5,000 Book Cap)
+    paper.place_order("SBIN", "BUY", 200, 100, account, segment="INTRADAY")
+
+    # Increase Intraday Book Cap by +₹5,000 -> ₹10,000 (total capital rises to ₹105,000)
+    caps = paper.adjust_book_capital("INTRADAY", 5_000)
+    assert caps == {"INTRADAY": 10_000.0, "DELIVERY": 95_000.0, "LEGACY": 0.0}
+    updated = paper.get_account()
+    assert updated["initial_cash"] == pytest.approx(105_000.0)
+    assert len(paper.list_fills(segment="INTRADAY")) == 1
+
+    # Decrease Intraday Book Cap by -₹5,500 -> ₹4,500 (still covers ₹4,000 margin)
+    caps = paper.adjust_book_capital("INTRADAY", -5_500)
+    assert caps["INTRADAY"] == pytest.approx(4_500.0)
+    assert paper.get_account()["initial_cash"] == pytest.approx(99_500.0)
+
+    # Cannot decrease Intraday Book Cap below ₹4,000 required for open position
+    with pytest.raises(ValueError, match="Cannot decrease Intraday book cap"):
+        paper.update_book_capital("INTRADAY", 3_500)
+
+    # Can independently decrease and increase Delivery Book Cap too
+    caps = paper.update_book_capital("DELIVERY", 50_000)
+    assert caps["DELIVERY"] == pytest.approx(50_000.0)
+    assert paper.get_account()["initial_cash"] == pytest.approx(54_500.0)
+
+
+def test_legacy_account_migration_adds_5x_intraday_margin_column(tmp_path, monkeypatch):
+    import sqlite3
+
+    db_path = tmp_path / "paper.sqlite3"
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(db_path))
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            """CREATE TABLE paper_account (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                initial_cash REAL NOT NULL,
+                fee_bps REAL NOT NULL,
+                slippage_bps REAL NOT NULL,
+                created_at TEXT NOT NULL
+            )"""
+        )
+        connection.execute(
+            "INSERT INTO paper_account VALUES (1, 100000, 10, 5, '2026-11-03T09:00:00+05:30')"
+        )
+    account = paper.get_account()
+    assert account["intraday_margin_multiplier"] == pytest.approx(5.0)
+    assert paper._segment_margins_from_account(account) == {
+        "INTRADAY": 5.0,
+        "DELIVERY": 1.0,
+        "LEGACY": 1.0,
+    }

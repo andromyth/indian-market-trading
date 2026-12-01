@@ -39,7 +39,15 @@ GST_RATE = 0.18
 # Illustrative simulator assumptions; these are not exchange or broker margin rates.
 INITIAL_SHORT_MARGIN_RATE = 1.50
 MAINTENANCE_SHORT_MARGIN_RATE = 0.30
+DEFAULT_INTRADAY_MARGIN_MULTIPLIER = 5.0
+MAX_INTRADAY_MARGIN_MULTIPLIER = 5.0
+INTRADAY_MARGIN_OPTIONS = (1.0, 2.0, 3.0, 4.0, 5.0)
 TRADING_SEGMENTS = ("INTRADAY", "DELIVERY", "LEGACY")
+BOOK_CAP_COLUMNS = {
+    "INTRADAY": "intraday_initial_cash",
+    "DELIVERY": "delivery_initial_cash",
+    "LEGACY": "legacy_initial_cash",
+}
 
 
 def _database_path() -> Path:
@@ -156,7 +164,8 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 intraday_initial_cash REAL NOT NULL DEFAULT 0,
                 delivery_initial_cash REAL NOT NULL DEFAULT 0,
-                legacy_initial_cash REAL NOT NULL DEFAULT 0
+                legacy_initial_cash REAL NOT NULL DEFAULT 0,
+                intraday_margin_multiplier REAL NOT NULL DEFAULT 5.0
             )
             """
         )
@@ -247,6 +256,10 @@ def init_db() -> None:
                     """,
                     (intraday_capital, delivery_capital, legacy_capital),
                 )
+        if "intraday_margin_multiplier" not in account_columns:
+            connection.execute(
+                "ALTER TABLE paper_account ADD COLUMN intraday_margin_multiplier REAL NOT NULL DEFAULT 5.0"
+            )
 
         fill_columns = {
             str(row["name"])
@@ -340,13 +353,43 @@ def _segment_capitals_from_account(account: dict) -> dict[str, float]:
     return values
 
 
-def create_account(initial_cash: float, fee_bps: float = DEFAULT_FEE_BPS,
-                   slippage_bps: float = DEFAULT_SLIPPAGE_BPS) -> None:
+def _validate_margin_multiplier(value: float) -> float:
+    multiplier = float(value)
+    if (
+        not math.isfinite(multiplier)
+        or multiplier < 1.0
+        or multiplier > MAX_INTRADAY_MARGIN_MULTIPLIER
+    ):
+        raise ValueError(
+            f"Margin multiplier must be between 1x and {MAX_INTRADAY_MARGIN_MULTIPLIER:g}x."
+        )
+    return multiplier
+
+
+def _segment_margins_from_account(account: dict) -> dict[str, float]:
+    raw_intraday = account.get("intraday_margin_multiplier", 1.0)
+    intraday_margin = _validate_margin_multiplier(
+        1.0 if raw_intraday is None else float(raw_intraday)
+    )
+    return {
+        "INTRADAY": intraday_margin,
+        "DELIVERY": 1.0,
+        "LEGACY": 1.0,
+    }
+
+
+def create_account(
+    initial_cash: float,
+    fee_bps: float = DEFAULT_FEE_BPS,
+    slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    intraday_margin_multiplier: float = 1.0,
+) -> None:
     values = (float(initial_cash), float(fee_bps), float(slippage_bps))
     if not all(math.isfinite(x) for x in values):
         raise ValueError("Account settings must be finite numbers.")
     if values[0] <= 0 or values[1] < 0 or values[2] < 0 or values[1] > 500 or values[2] > 500:
         raise ValueError("Capital must be positive; fee and slippage must be between 0 and 500 bps.")
+    leverage = _validate_margin_multiplier(intraday_margin_multiplier)
     intraday_capital = min(DEFAULT_INTRADAY_ALLOCATION, values[0])
     delivery_capital = values[0] - intraday_capital
     init_db()
@@ -355,12 +398,133 @@ def create_account(initial_cash: float, fee_bps: float = DEFAULT_FEE_BPS,
             """
             INSERT INTO paper_account(
                 id, initial_cash, fee_bps, slippage_bps, created_at,
-                intraday_initial_cash, delivery_initial_cash, legacy_initial_cash
+                intraday_initial_cash, delivery_initial_cash, legacy_initial_cash,
+                intraday_margin_multiplier
             )
-            VALUES (1, ?, ?, ?, ?, ?, ?, 0)
+            VALUES (1, ?, ?, ?, ?, ?, ?, 0, ?)
             """,
-            (*values, _now_ist(), intraday_capital, delivery_capital),
+            (*values, _now_ist(), intraday_capital, delivery_capital, leverage),
         )
+
+
+def update_margin_multiplier(intraday_margin_multiplier: float) -> float:
+    """Persist the Intraday margin leverage multiplier (1x to 5x)."""
+    leverage = _validate_margin_multiplier(intraday_margin_multiplier)
+    init_db()
+    with _connection() as connection:
+        cursor = connection.execute(
+            "UPDATE paper_account SET intraday_margin_multiplier = ? WHERE id = 1",
+            (leverage,),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("Paper account is not initialized.")
+    return leverage
+
+
+def update_book_capital(
+    segment: str,
+    new_capital: float,
+    market_prices: dict[str, float] | None = None,
+) -> dict[str, float]:
+    """Set a single book's cap directly and adjust total account capital accordingly.
+
+    Preserves all fill history. Decreases that would push the book into an
+    unfunded margin deficit or margin call are rejected.
+    """
+    selected_segment = str(segment or "").strip().upper()
+    if selected_segment not in BOOK_CAP_COLUMNS:
+        raise ValueError("Segment must be INTRADAY, DELIVERY or LEGACY.")
+    raw_target = float(new_capital)
+    if not math.isfinite(raw_target) or raw_target < 0:
+        raise ValueError("Book cap must be a finite, non-negative rupee amount.")
+    target = _money(raw_target)
+
+    init_db()
+    with _connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        account_row = connection.execute(
+            "SELECT * FROM paper_account WHERE id = 1"
+        ).fetchone()
+        if not account_row:
+            raise RuntimeError("Paper account is not initialized.")
+        account = dict(account_row)
+        capitals = _segment_capitals_from_account(account)
+        margins = _segment_margins_from_account(account)
+
+        updated = dict(capitals)
+        updated[selected_segment] = target
+        new_total = _money(sum(updated.values()))
+        if new_total <= 0:
+            raise ValueError("Total virtual capital across all books must remain positive.")
+
+        if target < capitals[selected_segment]:
+            book_fills = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM paper_fills WHERE segment = ? ORDER BY id",
+                    (selected_segment,),
+                ).fetchall()
+            ]
+            projected = calculate_portfolio(
+                target,
+                book_fills,
+                market_prices=market_prices,
+                margin_multiplier=margins[selected_segment],
+            )
+            if projected["available_cash"] < -0.005 or projected["margin_status"] == "CALL":
+                shortfall = max(
+                    -float(projected["available_cash"]),
+                    -float(projected["margin_excess"]),
+                    0.0,
+                )
+                min_required = _money(target + shortfall)
+                raise ValueError(
+                    f"Cannot decrease {selected_segment.title()} book cap to ₹{target:,.2f}: "
+                    f"open exposure or realised losses require at least ₹{min_required:,.2f}."
+                )
+
+        connection.execute(
+            """
+            UPDATE paper_account
+            SET initial_cash = ?,
+                intraday_initial_cash = ?,
+                delivery_initial_cash = ?,
+                legacy_initial_cash = ?
+            WHERE id = 1
+            """,
+            (
+                new_total,
+                updated["INTRADAY"],
+                updated["DELIVERY"],
+                updated["LEGACY"],
+            ),
+        )
+    return updated
+
+
+def adjust_book_capital(
+    segment: str,
+    delta: float,
+    market_prices: dict[str, float] | None = None,
+) -> dict[str, float]:
+    """Increase or decrease a book's cap by delta rupees without erasing fills."""
+    change = float(delta)
+    if not math.isfinite(change):
+        raise ValueError("Book cap adjustment must be a finite rupee amount.")
+    selected_segment = str(segment or "").strip().upper()
+    if selected_segment not in BOOK_CAP_COLUMNS:
+        raise ValueError("Segment must be INTRADAY, DELIVERY or LEGACY.")
+    account = get_account()
+    if not account:
+        raise RuntimeError("Paper account is not initialized.")
+    current_cap = _segment_capitals_from_account(account)[selected_segment]
+    target = _money(current_cap + change)
+    if target < 0:
+        raise ValueError(
+            f"Cannot decrease {selected_segment.title()} book cap by ₹{abs(change):,.2f} "
+            f"below ₹0.00 (current cap: ₹{current_cap:,.2f})."
+        )
+    return update_book_capital(selected_segment, target, market_prices=market_prices)
 
 
 def update_segment_capital_allocations(
@@ -408,14 +572,24 @@ def update_cost_settings(fee_bps: float, slippage_bps: float) -> None:
             raise RuntimeError("Paper account is not initialized.")
 
 
-def reset_account(initial_cash: float) -> None:
+def reset_account(
+    initial_cash: float,
+    intraday_margin_multiplier: float | None = None,
+) -> None:
     capital = float(initial_cash)
     if not math.isfinite(capital) or capital <= 0:
         raise ValueError("Starting capital must be a positive finite amount.")
     with _connection() as connection:
-        account = connection.execute("SELECT fee_bps, slippage_bps FROM paper_account WHERE id = 1").fetchone()
+        account = connection.execute(
+            "SELECT fee_bps, slippage_bps, intraday_margin_multiplier FROM paper_account WHERE id = 1"
+        ).fetchone()
         if not account:
             raise RuntimeError("Paper account is not initialized.")
+        leverage = (
+            _validate_margin_multiplier(intraday_margin_multiplier)
+            if intraday_margin_multiplier is not None
+            else _validate_margin_multiplier(float(account["intraday_margin_multiplier"] or 1.0))
+        )
         connection.execute("DELETE FROM paper_fills")
         intraday_capital = min(DEFAULT_INTRADAY_ALLOCATION, capital)
         delivery_capital = capital - intraday_capital
@@ -424,10 +598,11 @@ def reset_account(initial_cash: float) -> None:
             UPDATE paper_account
             SET initial_cash = ?, created_at = ?,
                 intraday_initial_cash = ?, delivery_initial_cash = ?,
-                legacy_initial_cash = 0
+                legacy_initial_cash = 0,
+                intraday_margin_multiplier = ?
             WHERE id = 1
             """,
-            (capital, _now_ist(), intraday_capital, delivery_capital),
+            (capital, _now_ist(), intraday_capital, delivery_capital, leverage),
         )
 
 
@@ -454,14 +629,18 @@ def calculate_portfolio(
     initial_cash: float,
     fills: list[dict],
     market_prices: dict[str, float] | None = None,
+    margin_multiplier: float = 1.0,
 ) -> dict:
     """Rebuild a netted long/short portfolio from immutable BUY/SELL fills.
 
     BUY covers an existing short before opening a long. SELL closes an existing
     long before opening a short. Entry charges are capitalised into position
-    basis; exit charges reduce realised P&L. Short-sale proceeds remain in cash
-    but are encumbered by the initial-margin reserve.
+    basis; exit charges reduce realised P&L. At 1x, longs are 100% cash-funded
+    and shorts reserve INITIAL_SHORT_MARGIN_RATE against cash; at >1x (e.g. 5x
+    Groww intraday margin), both long and short exposure require 1/margin_multiplier
+    of gross exposure against book equity.
     """
+    leverage = _validate_margin_multiplier(margin_multiplier)
     cash = float(initial_cash)
     positions: dict[str, dict[str, float]] = {}
     realised = 0.0
@@ -571,9 +750,21 @@ def calculate_portfolio(
         }
 
     equity = cash + long_market_value - short_liability
-    initial_margin = short_liability * INITIAL_SHORT_MARGIN_RATE
-    maintenance_margin = short_liability * MAINTENANCE_SHORT_MARGIN_RATE
-    available_cash = cash - initial_margin
+    gross_exposure = long_market_value + short_liability
+    if leverage > 1.0:
+        margin_rate = 1.0 / leverage
+        maintenance_rate = 0.5 * margin_rate
+        initial_margin = gross_exposure * margin_rate
+        maintenance_margin = gross_exposure * maintenance_rate
+        available_cash = equity - initial_margin
+        buying_power = max(0.0, available_cash) * leverage
+        in_margin_call = gross_exposure > 0 and (equity - maintenance_margin) < -0.005
+    else:
+        initial_margin = short_liability * INITIAL_SHORT_MARGIN_RATE
+        maintenance_margin = short_liability * MAINTENANCE_SHORT_MARGIN_RATE
+        available_cash = cash - initial_margin
+        buying_power = max(0.0, available_cash)
+        in_margin_call = short_liability > 0 and (equity - maintenance_margin) < -0.005
     margin_excess = equity - maintenance_margin
     return {
         "starting_capital": float(initial_cash),
@@ -587,8 +778,10 @@ def calculate_portfolio(
         "initial_margin_required": initial_margin,
         "maintenance_margin_required": maintenance_margin,
         "available_cash": available_cash,
+        "buying_power": buying_power,
+        "margin_multiplier": leverage,
         "margin_excess": margin_excess,
-        "margin_status": "CALL" if short_liability > 0 and margin_excess < -0.005 else "OK",
+        "margin_status": "CALL" if in_margin_call else "OK",
     }
 
 
@@ -597,6 +790,7 @@ def calculate_segmented_portfolio(
     fills: list[dict],
     market_prices: dict[str, float] | None = None,
     segment_capitals: dict[str, float] | None = None,
+    segment_margins: dict[str, float] | None = None,
 ) -> dict:
     """Calculate isolated books and aggregate their cash and equity.
 
@@ -621,11 +815,16 @@ def calculate_segmented_portfolio(
         if abs(sum(capital_map.values()) - float(initial_cash)) > 0.01:
             raise ValueError("Strategy allocations must equal total starting capital.")
 
+    margin_map = {
+        name: _validate_margin_multiplier(float((segment_margins or {}).get(name, 1.0)))
+        for name in TRADING_SEGMENTS
+    }
     segment_states = {
         name: calculate_portfolio(
             capital_map[name] if capital_map is not None else 0.0,
             rows,
             market_prices=market_prices,
+            margin_multiplier=margin_map[name],
         )
         for name, rows in grouped.items()
     }
@@ -644,8 +843,18 @@ def calculate_segmented_portfolio(
     initial_margin = sum(state["initial_margin_required"] for state in segment_states.values())
     maintenance_margin = sum(state["maintenance_margin_required"] for state in segment_states.values())
     equity = cash + long_market_value - short_liability
-    available_cash = cash - initial_margin
+    available_cash = (
+        sum(state["available_cash"] for state in segment_states.values())
+        if capital_map is not None
+        else starting_capital + sum(state["available_cash"] for state in segment_states.values())
+    )
+    buying_power = (
+        sum(state["buying_power"] for state in segment_states.values())
+        if capital_map is not None
+        else max(0.0, available_cash)
+    )
     margin_excess = equity - maintenance_margin
+    in_call = any(state["margin_status"] == "CALL" for state in segment_states.values())
     return {
         "starting_capital": round(starting_capital, 2),
         "cash": _money(cash),
@@ -658,8 +867,9 @@ def calculate_segmented_portfolio(
         "initial_margin_required": _money(initial_margin),
         "maintenance_margin_required": _money(maintenance_margin),
         "available_cash": _money(available_cash),
+        "buying_power": _money(buying_power),
         "margin_excess": _money(margin_excess),
-        "margin_status": "CALL" if short_liability > 0 and margin_excess < -0.005 else "OK",
+        "margin_status": "CALL" if in_call else "OK",
     }
 
 
@@ -675,12 +885,19 @@ def place_order(
     prediction: dict | None = None,
     market_prices: dict[str, float] | None = None,
     segment: str = "DELIVERY",
+    margin_multiplier: float | None = None,
 ) -> dict:
     """Create a simulated fill in the selected strategy book."""
     root = normalize_symbol(symbol)
     selected_segment = str(segment).strip().upper()
     if selected_segment not in {"INTRADAY", "DELIVERY"}:
         raise ValueError("New fills must belong to INTRADAY or DELIVERY.")
+    if margin_multiplier is not None:
+        explicit_margin = _validate_margin_multiplier(margin_multiplier)
+        if selected_segment == "DELIVERY" and explicit_margin > 1.0:
+            raise ValueError("Leverage >1x is available for INTRADAY orders only; DELIVERY uses 1x cash.")
+    else:
+        explicit_margin = None
     direction = str(side).strip().upper()
     if direction not in {"BUY", "SELL"}:
         raise ValueError("Side must be BUY or SELL.")
@@ -714,11 +931,16 @@ def place_order(
         ]
         initial_cash = float(current_account["initial_cash"])
         segment_capitals = _segment_capitals_from_account(dict(current_account))
+        segment_margins = _segment_margins_from_account(dict(current_account))
+        if explicit_margin is not None:
+            segment_margins[selected_segment] = explicit_margin
+        active_leverage = segment_margins[selected_segment]
         mark_prices = dict(market_prices or {})
         mark_prices[root] = fill_price
         before = calculate_segmented_portfolio(
             initial_cash, fills, market_prices=mark_prices,
             segment_capitals=segment_capitals,
+            segment_margins=segment_margins,
         )
         before_book = before["segments"][selected_segment]
         before_qty = int(before_book["positions"].get(root, {}).get("quantity", 0))
@@ -739,6 +961,7 @@ def place_order(
             fills + [candidate],
             market_prices=mark_prices,
             segment_capitals=segment_capitals,
+            segment_margins=segment_margins,
         )
         after_book = after["segments"][selected_segment]
         after_qty = int(after_book["positions"].get(root, {}).get("quantity", 0))
@@ -746,8 +969,15 @@ def place_order(
         increased_short = max(-after_qty, 0) > max(-before_qty, 0)
 
         # Existing positions can always be reduced or closed, including during
-        # a margin call. New long or short exposure must fit available cash.
+        # a margin call. New long or short exposure must fit available margin/cash.
         if (increased_long or increased_short) and after_book["available_cash"] < -0.005:
+            if active_leverage > 1.0:
+                raise ValueError(
+                    f"Insufficient free margin in the {selected_segment.title()} book at {active_leverage:g}x leverage. "
+                    f"Book equity: ₹{after_book['equity']:,.2f}; "
+                    f"required margin: ₹{after_book['initial_margin_required']:,.2f}; "
+                    f"free margin: ₹{after_book['available_cash']:,.2f}."
+                )
             raise ValueError(
                 f"Insufficient free cash in the {selected_segment.title()} book after "
                 "reserving initial short margin. "
@@ -755,9 +985,9 @@ def place_order(
                 f"required reserve: ₹{after_book['initial_margin_required']:,.2f}; "
                 f"free cash: ₹{after_book['available_cash']:,.2f}."
             )
-        if increased_short and after_book["margin_excess"] < -0.005:
+        if (increased_short or (active_leverage > 1.0 and increased_long)) and after_book["margin_excess"] < -0.005:
             raise ValueError(
-                f"Short order rejected: projected {selected_segment.title()} equity "
+                f"Order rejected: projected {selected_segment.title()} equity "
                 "would fall below its maintenance-margin requirement by "
                 f"₹{abs(after_book['margin_excess']):,.2f}."
             )
@@ -1037,8 +1267,9 @@ def calculate_margin_utilization(book_state: dict) -> dict[str, float]:
     short_val = max(0.0, float(book_state.get("short_liability") or 0.0))
     initial_margin = max(0.0, float(book_state.get("initial_margin_required") or 0.0))
     available_cash = float(book_state.get("available_cash") or 0.0)
+    leverage = float(book_state.get("margin_multiplier") or 1.0)
     gross_exposure = long_val + short_val
-    used_capital = long_val + initial_margin
+    used_capital = initial_margin if leverage > 1.0 else long_val + initial_margin
     denominator = max(equity, used_capital + max(0.0, available_cash), 1.0)
     utilization_pct = min(100.0, max(0.0, (used_capital / denominator) * 100.0)) if used_capital > 0 else 0.0
     return {
@@ -1057,8 +1288,10 @@ def estimate_max_affordable_quantity(
     slippage_bps: float,
     current_qty: int = 0,
     cash_fraction: float = 1.0,
+    margin_multiplier: float = 1.0,
 ) -> int:
     """Estimate maximum integer shares affordable within the active book's cash/margin."""
+    leverage = _validate_margin_multiplier(margin_multiplier)
     price = _finite_or_none(execution_price)
     if price is None or price <= 0 or available_cash <= 0:
         return 0
@@ -1069,6 +1302,38 @@ def estimate_max_affordable_quantity(
     fill_price = price * (1.0 + slip) if direction == "BUY" else price * (1.0 - slip)
     if fill_price <= 0:
         return 0
+
+    if leverage > 1.0:
+        margin_rate = 1.0 / leverage
+        if direction == "SELL" and fraction >= 0.999 and int(current_qty) > 0:
+            return int(current_qty)
+        cover_qty = abs(int(current_qty)) if (direction == "BUY" and int(current_qty) < 0 and fraction >= 0.999) else 0
+        if cover_qty > 0:
+            upper = cover_qty + max(1, int((float(available_cash) + cover_qty * fill_price * margin_rate) / max(0.01, fill_price * margin_rate)))
+            low, high = 0, upper
+            while low < high:
+                mid = (low + high + 1) // 2
+                turnover = round(mid * fill_price, 2)
+                charges = float(calculate_trade_charges(segment, direction, turnover, fee_bps)["total_charges"])
+                covered = min(mid, cover_qty)
+                new_long = max(0, mid - cover_qty)
+                net_margin = (new_long - covered) * fill_price * margin_rate
+                if net_margin + charges <= float(available_cash) + 0.01:
+                    low = mid
+                else:
+                    high = mid - 1
+            return max(0, low)
+        upper = max(1, int(budget / max(0.01, fill_price * margin_rate)))
+        low, high = 0, upper
+        while low < high:
+            mid = (low + high + 1) // 2
+            turnover = round(mid * fill_price, 2)
+            charges = float(calculate_trade_charges(segment, direction, turnover, fee_bps)["total_charges"])
+            if turnover * margin_rate + charges <= budget + 0.01:
+                low = mid
+            else:
+                high = mid - 1
+        return max(0, low)
 
     if direction == "BUY":
         if int(current_qty) < 0 and fraction >= 0.999:
@@ -1176,13 +1441,24 @@ def render_paper_trading(
         st.info("Create a virtual trading account to start. No real money is involved.")
         with st.form("paper_create_account"):
             capital = st.number_input("Starting virtual capital (₹)", min_value=1_000.0, value=DEFAULT_CAPITAL, step=10_000.0)
-            c1, c2 = st.columns(2)
+            c1, c2, c3 = st.columns(3)
             fee = c1.number_input("Brokerage (bps)", min_value=0.0, max_value=500.0, value=DEFAULT_FEE_BPS, step=1.0)
             slippage = c2.number_input("Slippage (bps)", min_value=0.0, max_value=500.0, value=DEFAULT_SLIPPAGE_BPS, step=1.0)
+            initial_margin = c3.selectbox(
+                "Intraday Margin (Groww)",
+                options=list(reversed(INTRADAY_MARGIN_OPTIONS)),
+                index=0,
+                format_func=lambda v: "5x (Groww Intraday)" if v == 5.0 else (f"{int(v)}x (Cash Only)" if v == 1.0 else f"{int(v)}x"),
+            )
             submitted = st.form_submit_button("Open Paper Account", type="primary")
         if submitted:
             try:
-                create_account(capital, fee, slippage)
+                create_account(
+                    capital,
+                    fee,
+                    slippage,
+                    intraday_margin_multiplier=float(initial_margin),
+                )
                 st.success("Paper account opened.")
                 st.rerun()
             except Exception as exc:
@@ -1277,11 +1553,14 @@ def render_paper_trading(
     fills = list_fills()
     market_prices = _fetch_live_market_marks(fills, snapshot, snapshot_loader, revision)
     segment_capitals = _segment_capitals_from_account(account)
+    segment_margins = _segment_margins_from_account(account)
+    active_leverage = float(segment_margins[segment])
     state = calculate_segmented_portfolio(
         float(account["initial_cash"]),
         fills,
         market_prices=market_prices,
         segment_capitals=segment_capitals,
+        segment_margins=segment_margins,
     )
     selected_book_state = state["segments"][segment]
     selected_book_capital = float(segment_capitals[segment])
@@ -1307,6 +1586,11 @@ def render_paper_trading(
             else '<span class="pill pill-buy">MARGIN OK</span>'
         )
     )
+    leverage_badge = (
+        f'<span class="pill pill-live">{active_leverage:g}x MARGIN</span>'
+        if active_leverage > 1.0
+        else '<span class="pill pill-closed">1x CASH</span>'
+    )
     bar_color = "#dc2626" if util["utilization_pct"] >= 85 else ("#d97706" if util["utilization_pct"] >= 60 else "#10b981")
 
     kpi1, kpi2, kpi3, kpi4 = st.columns(4)
@@ -1314,7 +1598,7 @@ def render_paper_trading(
         st.markdown(
             f"""
             <div class="terminal-card terminal-card-info">
-              <div class="terminal-label">{html.escape(segment.title())} Net Equity</div>
+              <div class="terminal-label">{html.escape(segment.title())} Net Equity {leverage_badge}</div>
               <div class="terminal-value">₹{selected_book_state['equity']:,.2f}</div>
               <div class="terminal-sub">Book Cap ₹{selected_book_capital:,.0f} · Combined ₹{state['equity']:,.2f}</div>
             </div>
@@ -1322,13 +1606,19 @@ def render_paper_trading(
             unsafe_allow_html=True,
         )
     with kpi2:
+        kpi2_sub = (
+            f"Buying Power ({active_leverage:g}x) ₹{selected_book_state['buying_power']:,.0f} · "
+            f"Used ₹{selected_book_state['initial_margin_required']:,.0f} ({util['utilization_pct']:.1f}%)"
+            if active_leverage > 1.0
+            else f"Utilization {util['utilization_pct']:.1f}% · Cash ₹{selected_book_state['cash']:,.2f}"
+        )
         st.markdown(
             f"""
             <div class="terminal-card">
-              <div class="terminal-label">Available Cash / Margin {margin_badge}</div>
+              <div class="terminal-label">{'Available Margin' if active_leverage > 1.0 else 'Available Cash / Margin'} {margin_badge}</div>
               <div class="terminal-value">₹{selected_book_state['available_cash']:,.2f}</div>
               <div class="margin-bar-track"><div class="margin-bar-fill" style="width:{util['utilization_pct']:.1f}%;background:{bar_color};"></div></div>
-              <div class="terminal-sub">Utilization {util['utilization_pct']:.1f}% · Cash ₹{selected_book_state['cash']:,.2f}</div>
+              <div class="terminal-sub">{kpi2_sub}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1356,13 +1646,118 @@ def render_paper_trading(
             unsafe_allow_html=True,
         )
 
+    feedback = st.session_state.pop("paper_desk_feedback", None)
+    if isinstance(feedback, tuple) and len(feedback) == 2:
+        fb_level, fb_msg = feedback
+        if fb_level == "success":
+            st.success(fb_msg)
+        else:
+            st.info(fb_msg)
+
+    # ---- Quick Book Cap (+/-) & Groww-Style Margin Controls ----
+    with st.container(border=True):
+        cap_col, margin_col = st.columns([1.45, 1.0], gap="medium")
+        with cap_col:
+            st.caption(
+                f"{segment.title()} Book Cap: **₹{selected_book_capital:,.2f}** "
+                f"(Total Capital: ₹{float(account['initial_cash']):,.2f})"
+            )
+            b_dec5, b_dec1, b_inc1, b_inc5, b_custom = st.columns(5)
+            for btn_col, delta_val, btn_label in (
+                (b_dec5, -5_000.0, "-₹5k"),
+                (b_dec1, -1_000.0, "-₹1k"),
+                (b_inc1, 1_000.0, "+₹1k"),
+                (b_inc5, 5_000.0, "+₹5k"),
+            ):
+                if btn_col.button(
+                    btn_label,
+                    key=f"paper_cap_adj_{segment}_{int(delta_val)}",
+                    use_container_width=True,
+                    disabled=(delta_val < 0 and selected_book_capital <= 0),
+                ):
+                    try:
+                        updated_caps = adjust_book_capital(
+                            segment, delta_val, market_prices=market_prices
+                        )
+                        st.session_state["paper_desk_feedback"] = (
+                            "success",
+                            f"{segment.title()} Book Cap updated to ₹{updated_caps[segment]:,.2f}.",
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Book Cap update rejected: {exc}")
+            with b_custom.popover("Set Cap", use_container_width=True):
+                with st.form(f"paper_custom_cap_form_{segment}"):
+                    custom_cap_val = st.number_input(
+                        f"{segment.title()} Book Cap (₹)",
+                        min_value=0.0,
+                        value=float(selected_book_capital),
+                        step=1_000.0,
+                    )
+                    apply_custom_cap = st.form_submit_button("Apply Cap", type="primary", use_container_width=True)
+                if apply_custom_cap:
+                    try:
+                        updated_caps = update_book_capital(
+                            segment, custom_cap_val, market_prices=market_prices
+                        )
+                        st.session_state["paper_desk_feedback"] = (
+                            "success",
+                            f"{segment.title()} Book Cap set to ₹{updated_caps[segment]:,.2f}.",
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Book Cap update rejected: {exc}")
+
+        with margin_col:
+            if segment == "INTRADAY":
+                st.caption("Groww Intraday Margin Leverage (20% margin at 5x)")
+                if "paper_intraday_margin_control" not in st.session_state:
+                    current_m = float(segment_margins["INTRADAY"])
+                    st.session_state["paper_intraday_margin_control"] = (
+                        current_m if current_m in INTRADAY_MARGIN_OPTIONS else DEFAULT_INTRADAY_MARGIN_MULTIPLIER
+                    )
+                chosen_margin = st.segmented_control(
+                    "Intraday Margin Leverage",
+                    list(INTRADAY_MARGIN_OPTIONS),
+                    key="paper_intraday_margin_control",
+                    label_visibility="collapsed",
+                    width="stretch",
+                    format_func=lambda v: "5x Groww" if v == 5.0 else f"{int(v)}x",
+                )
+                if chosen_margin is not None and abs(float(chosen_margin) - float(segment_margins["INTRADAY"])) > 1e-6:
+                    try:
+                        update_margin_multiplier(float(chosen_margin))
+                        st.session_state["paper_desk_feedback"] = (
+                            "success",
+                            f"Intraday margin updated to {int(chosen_margin)}x "
+                            f"(buying power: {int(chosen_margin)}x available margin).",
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not update margin: {exc}")
+            else:
+                st.caption("Delivery Margin")
+                st.info("Delivery uses 1x cash (5x Groww leverage applies to Intraday).")
+
     if margin_status == "CALL":
-        st.error(
-            f"{segment.title()} MARGIN CALL: net liquidation equity (₹{selected_book_state['equity']:,.2f}) "
-            f"is below maintenance margin (₹{selected_book_state['maintenance_margin_required']:,.2f}). Cover shorts to restore margin."
-        )
+        if active_leverage > 1.0:
+            st.error(
+                f"{segment.title()} MARGIN CALL: net equity (₹{selected_book_state['equity']:,.2f}) "
+                f"is below maintenance margin (₹{selected_book_state['maintenance_margin_required']:,.2f}). "
+                "Square off positions or increase Book Cap to restore margin."
+            )
+        else:
+            st.error(
+                f"{segment.title()} MARGIN CALL: net liquidation equity (₹{selected_book_state['equity']:,.2f}) "
+                f"is below maintenance margin (₹{selected_book_state['maintenance_margin_required']:,.2f}). Cover shorts to restore margin."
+            )
     elif selected_book_state["available_cash"] < -0.005:
-        if selected_book_state["short_liability"] > 0:
+        if active_leverage > 1.0:
+            st.warning(
+                f"{segment.title()} margin deficit at {active_leverage:g}x leverage: required margin exceeds book equity. "
+                "Reduce positions or increase Book Cap."
+            )
+        elif selected_book_state["short_liability"] > 0:
             st.warning("Initial short-margin reserve exceeds cash balance in this track.")
         else:
             st.warning("This track has a cash funding deficit. New risk-increasing orders are blocked.")
@@ -1585,8 +1980,9 @@ def render_paper_trading(
             )
             strip_cls = "ticket-strip-buy" if side == "BUY" else "ticket-strip-sell"
             strip_action = "BUY · LONG / COVER" if side == "BUY" else "SELL · EXIT / SHORT"
+            strip_leverage = f" · {active_leverage:g}x" if active_leverage > 1.0 else ""
             st.markdown(
-                f'<div class="{strip_cls}"><span>{strip_action}</span><span>{html.escape(symbol or "SYMBOL")} · {html.escape(segment)}</span></div>',
+                f'<div class="{strip_cls}"><span>{strip_action}</span><span>{html.escape(symbol or "SYMBOL")} · {html.escape(segment)}{strip_leverage}</span></div>',
                 unsafe_allow_html=True,
             )
 
@@ -1602,21 +1998,29 @@ def render_paper_trading(
             current_pos_qty = int(selected_book_state["positions"].get(symbol, {}).get("quantity", 0)) if symbol else 0
 
             # Quick quantity & capital-sizing presets (broker style!)
-            st.caption("Quick size presets (% of active book available cash)")
+            if active_leverage > 1.0:
+                st.caption(
+                    f"Quick size presets (% of {active_leverage:g}x buying power ₹{selected_book_state['buying_power']:,.0f})"
+                )
+            else:
+                st.caption("Quick size presets (% of active book available cash)")
             q25 = estimate_max_affordable_quantity(
                 side, selected_book_state["available_cash"], execution_price,
                 segment, float(account["fee_bps"]), float(account["slippage_bps"]),
                 current_qty=current_pos_qty, cash_fraction=0.25,
+                margin_multiplier=active_leverage,
             )
             q50 = estimate_max_affordable_quantity(
                 side, selected_book_state["available_cash"], execution_price,
                 segment, float(account["fee_bps"]), float(account["slippage_bps"]),
                 current_qty=current_pos_qty, cash_fraction=0.50,
+                margin_multiplier=active_leverage,
             )
             qmax = estimate_max_affordable_quantity(
                 side, selected_book_state["available_cash"], execution_price,
                 segment, float(account["fee_bps"]), float(account["slippage_bps"]),
                 current_qty=current_pos_qty, cash_fraction=1.0,
+                margin_multiplier=active_leverage,
             )
             pbtn1, pbtn2, pbtn3, pbtn4 = st.columns(4)
             pbtn1.button("10 qty", key="preset_q_10", use_container_width=True, on_click=_set_order_qty, args=(10,))
@@ -1681,6 +2085,20 @@ def render_paper_trading(
                 + estimated_costs["ipft_charges"]
             )
             projected_cash = float(selected_book_state["cash"]) + estimated_cash_flow
+            if active_leverage > 1.0:
+                margin_required = _money(estimated_turnover / active_leverage)
+                margin_row_label = f"Margin Required ({active_leverage:g}x)"
+                margin_plus_charges = _money(margin_required + estimated_charges)
+                summary_footer = (
+                    f'<div style="display:flex;justify-content:space-between;"><span>{margin_row_label}</span><strong>₹{margin_required:,.2f}</strong></div>'
+                    f'<div style="display:flex;justify-content:space-between;color:#475569;"><span>Est. Margin + Charges</span><span>₹{margin_plus_charges:,.2f}</span></div>'
+                    f'<div style="display:flex;justify-content:space-between;color:#475569;"><span>Projected Book Cash</span><span>₹{projected_cash:,.2f}</span></div>'
+                )
+            else:
+                summary_footer = (
+                    f'<div style="display:flex;justify-content:space-between;"><span>{"Cash Required" if side == "BUY" else "Proceeds Credit"}</span><strong>₹{abs(estimated_cash_flow):,.2f}</strong></div>'
+                    f'<div style="display:flex;justify-content:space-between;color:#475569;"><span>Projected Book Cash</span><span>₹{projected_cash:,.2f}</span></div>'
+                )
 
             st.markdown(
                 f"""
@@ -1693,8 +2111,7 @@ def render_paper_trading(
                   <div style="display:flex;justify-content:space-between;color:#475569;"><span>NSE + SEBI + IPFT / GST</span><span>₹{exchange_sebi_ipft:,.2f} / ₹{estimated_costs['gst']:,.2f}</span></div>
                   <div style="display:flex;justify-content:space-between;margin-top:.25rem;"><strong>Total Est. Charges</strong><strong>₹{estimated_charges:,.2f}</strong></div>
                   <hr style="margin:.45rem 0;border:none;border-top:1px solid #cbd5e1;" />
-                  <div style="display:flex;justify-content:space-between;"><span>{'Cash Required' if side == 'BUY' else 'Proceeds Credit'}</span><strong>₹{abs(estimated_cash_flow):,.2f}</strong></div>
-                  <div style="display:flex;justify-content:space-between;color:#475569;"><span>Projected Book Cash</span><span>₹{projected_cash:,.2f}</span></div>
+                  {summary_footer}
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -1744,6 +2161,7 @@ def render_paper_trading(
                                 prediction=attached_prediction,
                                 market_prices=current_market_prices,
                                 segment=segment,
+                                margin_multiplier=active_leverage,
                             )
                             st.success(
                                 f"Simulated Fill: {fill['side']} {fill['quantity']} {fill['symbol']} @ "
@@ -1829,9 +2247,11 @@ def render_paper_trading(
                 book_summary_rows.append(
                     {
                         "Book": bname,
+                        "Leverage": f"{float(segment_margins[bname]):g}x",
                         "Allocated (₹)": float(segment_capitals[bname]),
                         "Cash (₹)": float(bs["cash"]),
                         "Available Margin (₹)": float(bs["available_cash"]),
+                        "Buying Power (₹)": float(bs["buying_power"]),
                         "Long Value (₹)": float(bs["long_market_value"]),
                         "Short Liability (₹)": float(bs["short_liability"]),
                         "Realised P&L (₹)": float(bs["realised_pnl"]),
@@ -1931,9 +2351,59 @@ def render_paper_trading(
                 )
 
     with tab_settings:
-        st.markdown("**Strategy Cash Allocations**")
+        st.markdown("**Increase or Decrease Individual Book Cap Values**")
         st.caption(
-            f"Allocate ₹{float(account['initial_cash']):,.2f} across Intraday, Delivery, and Legacy. "
+            "Adjust Intraday or Delivery Book Cap independently without erasing trade history. "
+            f"Combined starting capital is currently ₹{float(account['initial_cash']):,.2f}."
+        )
+        cap_set1, cap_set2 = st.columns(2)
+        with cap_set1:
+            with st.form("paper_update_intraday_cap"):
+                new_intraday_cap = st.number_input(
+                    "Intraday Book Cap (₹)",
+                    min_value=0.0,
+                    value=float(segment_capitals["INTRADAY"]),
+                    step=1_000.0,
+                )
+                save_intraday_cap = st.form_submit_button("Update Intraday Book Cap", type="primary")
+            if save_intraday_cap:
+                try:
+                    updated_caps = update_book_capital(
+                        "INTRADAY", new_intraday_cap, market_prices=market_prices
+                    )
+                    st.session_state["paper_desk_feedback"] = (
+                        "success",
+                        f"Intraday Book Cap updated to ₹{updated_caps['INTRADAY']:,.2f}.",
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not update Intraday Book Cap: {type(exc).__name__}: {exc}")
+        with cap_set2:
+            with st.form("paper_update_delivery_cap"):
+                new_delivery_cap = st.number_input(
+                    "Delivery Book Cap (₹)",
+                    min_value=0.0,
+                    value=float(segment_capitals["DELIVERY"]),
+                    step=5_000.0,
+                )
+                save_delivery_cap = st.form_submit_button("Update Delivery Book Cap", type="primary")
+            if save_delivery_cap:
+                try:
+                    updated_caps = update_book_capital(
+                        "DELIVERY", new_delivery_cap, market_prices=market_prices
+                    )
+                    st.session_state["paper_desk_feedback"] = (
+                        "success",
+                        f"Delivery Book Cap updated to ₹{updated_caps['DELIVERY']:,.2f}.",
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not update Delivery Book Cap: {type(exc).__name__}: {exc}")
+
+        st.divider()
+        st.markdown("**Rebalance Strategy Cash Allocations (Fixed Total)**")
+        st.caption(
+            f"Reallocate ₹{float(account['initial_cash']):,.2f} across Intraday, Delivery, and Legacy. "
             "Amounts must sum exactly to starting capital without erasing fill history."
         )
         with st.form("paper_capital_allocations"):
@@ -1950,7 +2420,7 @@ def render_paper_trading(
                 "Legacy starting cash (₹)", min_value=0.0,
                 value=float(segment_capitals["LEGACY"]), step=500.0,
             )
-            save_allocations = st.form_submit_button("Save cash allocations", type="primary")
+            save_allocations = st.form_submit_button("Save cash allocations")
         if save_allocations:
             try:
                 update_segment_capital_allocations(
@@ -2002,8 +2472,14 @@ def render_paper_trading(
                     except Exception as exc:
                         st.error(f"Could not reset account: {type(exc).__name__}: {exc}")
 
+    intraday_margin_note = (
+        f"Intraday margin: {segment_margins['INTRADAY']:g}x ({100.0 / segment_margins['INTRADAY']:.0f}% initial / "
+        f"{50.0 / segment_margins['INTRADAY']:.0f}% maintenance)"
+        if segment_margins["INTRADAY"] > 1.0
+        else f"Short margin: {INITIAL_SHORT_MARGIN_RATE:.0%} initial / {MAINTENANCE_SHORT_MARGIN_RATE:.0%} maintenance"
+    )
     st.caption(
-        f"Simulation only · NSE cash-equity long/short accounting (Short margin: {INITIAL_SHORT_MARGIN_RATE:.0%} initial / "
-        f"{MAINTENANCE_SHORT_MARGIN_RATE:.0%} maintenance) · Est. brokerage {float(account['fee_bps']):g} bps + "
-        f"slippage {float(account['slippage_bps']):g} bps + NSE statutory charges. No live broker orders are placed."
+        f"Simulation only · NSE cash-equity long/short accounting ({intraday_margin_note}) · "
+        f"Est. brokerage {float(account['fee_bps']):g} bps + slippage {float(account['slippage_bps']):g} bps + "
+        "NSE statutory charges. No live broker orders are placed."
     )
