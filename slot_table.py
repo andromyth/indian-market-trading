@@ -30,15 +30,16 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
     session-close target. A slot whose own actual quote was missing is still a
     stored cycle: capture infers it from the previous predicted close and emits
     ``reference_price_source = PREVIOUS_PREDICTED_CLOSE``, which this table
-    labels ``CHAINED``. Every forecast targets the same session close, so a
-    slot that has not been captured yet may instead carry the newest stored
-    forecast forward (``carried_prediction``); those rows are labelled
-    ``LATEST · HH:MM`` so they are never mistaken for a fresh per-slot
-    prediction. Carried slots preserve the latest predicted session close
-    instead of compounding the full-to-close return step-by-step, and update
-    the remaining expected return from each slot's live actual price (when
-    available) or scale it by the remaining horizon to 15:30 IST. Slots with
-    neither stay in the table with an explicit status:
+    labels ``CHAINED``. Uncaptured lagging and future slots may instead carry a
+    direct multi-horizon 5-minute model forecast (``forecast_prediction``),
+    labelled ``FORECAST · HH:MM``, or fall back to carrying the newest stored
+    forecast forward (``carried_prediction``), labelled ``LATEST · HH:MM`` so
+    they are never mistaken for a persisted cycle. Fallback carried slots
+    preserve the latest predicted session close instead of compounding the
+    full-to-close return step-by-step, and update the remaining expected return
+    from each slot's live actual price (when available) or scale it by the
+    remaining horizon to 15:30 IST. Slots with neither stay in the table with an
+    explicit status:
 
     ``PENDING``   upcoming or recently elapsed slot still being inferred,
     ``MISSING``   older elapsed slot with no persisted prediction (gap),
@@ -57,13 +58,16 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
     anchor_horizon: float | None = None
     for slot in slots or []:
         pred = slot.get("prediction") or {}
+        forecast_from = None
         carried_from = None
-        if not pred and slot.get("carried_prediction"):
+        if not pred and slot.get("forecast_prediction"):
+            pred = slot["forecast_prediction"]
+            forecast_from = str(slot.get("forecast_from_label") or "").strip() or "model"
+        elif not pred and slot.get("carried_prediction"):
             pred = slot["carried_prediction"]
             carried_from = str(slot.get("carried_from_label") or "").strip() or "latest"
-        if carried_from:
-            # The carried forecast was made at an earlier slot; the row's own
-            # horizon (time left from this slot) belongs in the Horizon column.
+        if forecast_from or carried_from:
+            # Future/projected rows use the slot's own remaining horizon.
             horizon = np.nan
         else:
             horizon = pd.to_numeric(pred.get("horizon_minutes"), errors="coerce")
@@ -88,7 +92,21 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
                 if pd.notna(ref_price) and pd.notna(exp_ret) else np.nan
             )
 
-        if carried_from:
+        if forecast_from:
+            fc_price = pred_fc_price
+            if pd.notna(fc_price) and float(fc_price) > 0:
+                carried_target_close = float(fc_price)
+                base_price = (
+                    float(actual_price)
+                    if pd.notna(actual_price) and float(actual_price) > 0
+                    else (float(ref_price) if pd.notna(ref_price) and float(ref_price) > 0 else None)
+                )
+                if base_price is not None:
+                    anchor_price = base_price
+                if pd.notna(horizon) and float(horizon) > 0:
+                    anchor_horizon = float(horizon)
+            status = f"FORECAST · {forecast_from}"
+        elif carried_from:
             fc_price = carried_target_close if carried_target_close is not None else pred_fc_price
             if pd.notna(fc_price) and float(fc_price) > 0:
                 carried_target_close = float(fc_price)

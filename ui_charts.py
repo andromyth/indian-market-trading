@@ -464,7 +464,7 @@ def build_slot_trajectory_chart(slots: list[dict[str, Any]] | None) -> alt.Chart
         return None
     rows = []
     for item in slots:
-        pred = item.get("prediction") or {}
+        pred = item.get("prediction") or item.get("forecast_prediction") or {}
         exp_ret = pd.to_numeric(pred.get("expected_return"), errors="coerce")
         prob = pd.to_numeric(pred.get("probability_up"), errors="coerce")
         if pd.isna(exp_ret) and pd.isna(prob):

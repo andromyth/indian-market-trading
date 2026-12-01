@@ -28,6 +28,10 @@ from ui_charts import (
     signal_pill_html,
 )
 from slot_table import build_slot_table_rows
+from intraday_slot_forecast import (
+    forecast_unpredicted_slots,
+    normalize_5m_ohlcv,
+)
 
 # INDstocks credentials and API access are reserved for the singleton Cloud Run worker.
 os.environ["INDSTOCKS_AUTH_MODE"] = "disabled"
@@ -506,6 +510,86 @@ def _cached_latest_all_nse_5m_snapshot(
 
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def _cached_drive_5m_parquet(remote_parts: tuple[str, ...]) -> pd.DataFrame:
+    """Download and normalize one 5-minute OHLCV parquet from Google Drive."""
+    try:
+        from persistent_store import GoogleDriveStore
+
+        store = GoogleDriveStore()
+        parent = store.root_id
+        for part in remote_parts[:-1]:
+            hit = store._find_child(parent, part, "application/vnd.google-apps.folder")
+            if not hit:
+                return pd.DataFrame()
+            parent = hit["id"]
+        file_item = store._find_child(parent, remote_parts[-1])
+        if not file_item:
+            return pd.DataFrame()
+        raw = store.service.files().get_media(fileId=file_item["id"]).execute()
+        payload = raw.read() if hasattr(raw, "read") else bytes(raw)
+        return normalize_5m_ohlcv(pd.read_parquet(io.BytesIO(payload)))
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _cached_symbol_5m_history(canonical_symbol: str) -> pd.DataFrame:
+    """Load recent 5-minute OHLCV history for one symbol from Drive + recent 5m feed."""
+    sym = str(canonical_symbol or "").strip().upper().replace(".NS", "").replace(".BO", "")
+    if not sym:
+        return pd.DataFrame()
+    parts: list[pd.DataFrame] = []
+    drive_df = _cached_drive_5m_parquet((
+        "production_data",
+        "nse_official",
+        "intraday_seed",
+        "olo_5m_archive",
+        "symbols",
+        f"symbol={sym}",
+        f"{sym}.parquet",
+    ))
+    if not drive_df.empty:
+        parts.append(drive_df)
+    try:
+        recent_df = normalize_5m_ohlcv(get_historical(f"{sym}.NS", period="60d", interval="5m"))
+        if not recent_df.empty:
+            parts.append(recent_df)
+    except Exception:
+        pass
+    if not parts:
+        return pd.DataFrame()
+    combined = pd.concat(parts).sort_index()
+    return combined.loc[~combined.index.duplicated(keep="last")].tail(60 * 78)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _cached_nifty_5m_history() -> pd.DataFrame:
+    """Load 5-minute NIFTY 50 context from Drive or recent 5m feed."""
+    parts: list[pd.DataFrame] = []
+    drive_df = _cached_drive_5m_parquet((
+        "production_data",
+        "nse_official",
+        "intraday_seed",
+        "olo_5m_archive",
+        "symbols",
+        "symbol=__NIFTY50__",
+        "nifty50_5m_merged_close_only.parquet",
+    ))
+    if not drive_df.empty:
+        parts.append(drive_df)
+    try:
+        recent_df = normalize_5m_ohlcv(get_historical("^NSEI", period="60d", interval="5m"))
+        if not recent_df.empty:
+            parts.append(recent_df)
+    except Exception:
+        pass
+    if not parts:
+        return pd.DataFrame()
+    combined = pd.concat(parts).sort_index()
+    return combined.loc[~combined.index.duplicated(keep="last")].tail(60 * 78)
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def _cached_all_nse_session_close_predictions(
     selected_symbol: str, refresh_revision: int = 0
@@ -728,17 +812,32 @@ def _cached_all_nse_session_close_predictions(
         })
         slot += pd.Timedelta(minutes=5)
 
-    # Every forecast targets the same 15:30 close. Stored predictions stay
-    # visible for later slots by carrying the newest stored forecast forward
-    # (labelled LATEST · HH:MM · CHAINED) until that slot's own prediction is
-    # persisted. Underlying prediction computation chains each cycle's reference
-    # price to the previous cycle's actual or predicted close (see
-    # AllNSEMinutePredictor).
+    # Lagging and future slots without a stored cycle are evaluated with the
+    # direct multi-horizon 5-minute model (trained on the symbol's historical
+    # 5-minute sessions and anchored to the latest observed intraday state).
+    # Only if insufficient 5m history exists do unpredicted slots fall back to
+    # carrying the latest stored forecast forward.
+    forecast_meta: dict[str, Any] = {}
+    try:
+        symbol_5m = _cached_symbol_5m_history(canonical)
+        nifty_5m = _cached_nifty_5m_history()
+        forecast_meta = forecast_unpredicted_slots(
+            symbol_5m,
+            slots,
+            market_df=nifty_5m if not nifty_5m.empty else None,
+        )
+    except Exception as exc:
+        forecast_meta = {"status": "ERROR", "reason": f"{type(exc).__name__}: {str(exc)[:180]}"}
+
     stored_slots = [item for item in slots if item.get("prediction")]
     latest_stored = stored_slots[-1] if stored_slots else None
     if latest_stored is not None:
         for item in slots:
-            if item["slot_ist"] > latest_stored["slot_ist"]:
+            if (
+                item["slot_ist"] > latest_stored["slot_ist"]
+                and not item.get("prediction")
+                and not item.get("forecast_prediction")
+            ):
                 item["carried_prediction"] = latest_stored["prediction"]
                 item["carried_from_label"] = latest_stored["slot_label"]
 
@@ -749,6 +848,7 @@ def _cached_all_nse_session_close_predictions(
         "session_date": today.isoformat(),
         "slots": slots,
         "total_slots": len(slots),
+        "forecast_meta": forecast_meta,
     }
 
 
@@ -1356,7 +1456,7 @@ def _cached_live_market_context(benchmark_symbol: str) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=20, show_spinner=False)
-def _live_5m_price_frame(symbol: str) -> tuple[pd.DataFrame, str]:
+def _live_5m_price_frame(symbol: str, force_refresh: bool = False) -> tuple[pd.DataFrame, str]:
     """Get live 1-minute bars with broker-first routing when INDstocks is configured."""
     root = str(symbol).replace(".NS", "").replace(".BO", "").upper()
 
@@ -2021,23 +2121,30 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
     st.markdown(f"#### 5-Minute Session Slots · {selected_symbol} ({session_date})")
 
     stored_slots = [slot for slot in slots if slot.get("prediction")]
-    carried_count = sum(1 for slot in slots if slot.get("carried_prediction"))
+    forecast_count = sum(1 for slot in slots if not slot.get("prediction") and slot.get("forecast_prediction"))
+    carried_count = sum(1 for slot in slots if not slot.get("prediction") and not slot.get("forecast_prediction") and slot.get("carried_prediction"))
     chained_count = sum(
         1 for slot in stored_slots
         if str(
             (slot.get("prediction") or {}).get("reference_price_source") or ""
         ).upper() == "PREVIOUS_PREDICTED_CLOSE"
     )
-    if stored_slots:
-        latest_label = stored_slots[-1].get("slot_label", "—")
-        st.caption(
-            f"{len(stored_slots)} stored cycle(s) · latest {latest_label} · "
-            f"{chained_count} slot(s) chained to the previous predicted close "
-            "because their own actual quote was missing · "
-            f"{carried_count} later slot(s) show that live forecast "
-            f"(status LATEST · {latest_label}) until their own 5-minute "
-            "capture is persisted."
-        )
+    if stored_slots or forecast_count:
+        parts = [f"{len(stored_slots)} stored cycle(s)"]
+        if stored_slots:
+            latest_label = stored_slots[-1].get("slot_label", "—")
+            parts.append(f"latest {latest_label}")
+        if chained_count:
+            parts.append(f"{chained_count} chained missing-quote cycle(s)")
+        if forecast_count:
+            parts.append(
+                f"{forecast_count} forward slot(s) predicted via multi-horizon 5m model (status FORECAST)"
+            )
+        if carried_count:
+            parts.append(
+                f"{carried_count} fallback slot(s) carried (status LATEST)"
+            )
+        st.caption(" · ".join(parts) + ".")
     else:
         st.info(
             "No stored 5-minute prediction is available for this symbol in the "

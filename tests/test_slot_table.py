@@ -180,6 +180,42 @@ def test_slot_table_scales_future_expected_return_without_compounding_target_clo
     assert table.loc[6, "Status"] == "LATEST · 12:25 IST"
 
 
+def test_slot_table_renders_direct_model_forecasts_without_carry_override():
+    table = build_slot_table_rows([
+        {
+            "slot_label": "13:55 IST",
+            "horizon_minutes": 95,
+            "actual_price": 308.45,
+            "prediction": {
+                "prediction_status": "PREDICTED",
+                "signal": "HOLD",
+                "probability_up": 0.4681,
+                "expected_return": -0.00003,
+                "predicted_price": 308.44,
+            },
+        },
+        {
+            "slot_label": "14:00 IST",
+            "horizon_minutes": 90,
+            "actual_price": 308.65,
+            "forecast_from_label": "14:00 IST",
+            "forecast_prediction": {
+                "prediction_status": "MODEL_FORECAST",
+                "signal": "BUY",
+                "probability_up": 0.625,
+                "expected_return": 0.0032,
+                "predicted_price": 309.64,
+            },
+        },
+    ])
+
+    assert table.loc[1, "Status"] == "FORECAST · 14:00 IST"
+    assert table.loc[1, "Signal"] == "BUY"
+    assert table.loc[1, "P(up)"] == pytest.approx(62.5)
+    assert table.loc[1, "Exp. return (%)"] == "+0.32%"
+    assert table.loc[1, "Target close"] == "₹309.64"
+
+
 def test_slot_table_uses_chained_previous_predicted_close_as_base():
     table = build_slot_table_rows([
         {
