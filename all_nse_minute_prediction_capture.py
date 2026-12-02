@@ -134,7 +134,7 @@ def _latest_completed_fno_context(
 
     out: dict[str, dict[str, Any]] = {}
     for _, row in x.iterrows():
-        out[str(row["symbol"])] = {
+        entry = {
             "pcr": first_value(row, "fno_pcr", "pcr"),
             "oi_change": first_value(row, "fno_oi_change", "oi_change"),
             "fut_return": first_value(row, "fno_fut_return", "fut_return"),
@@ -142,6 +142,15 @@ def _latest_completed_fno_context(
             "basis": first_value(row, "fno_fut_basis", "fno_basis", "basis"),
             "source_date": row["_fno_date"].isoformat(),
         }
+        # Every other numeric column rides along under its own name (fno_atm_iv, fno_iv_change, ...). Models that were
+        # not trained on them ignore the keys; v2 bundles read them as ctx_<name>.
+        for name in row.index:
+            if name in ("symbol", "date", "_fno_date") or name in entry:
+                continue
+            value = _safe_float(row.get(name))
+            if value is not None:
+                entry[str(name)] = value
+        out[str(row["symbol"])] = entry
     return out
 
 
@@ -1872,6 +1881,48 @@ class AllNSEMinutePredictor:
             )
             return False
 
+    def _merge_daily_context(
+        self,
+        fno_context: dict[str, dict[str, Any]],
+        decision_minute: pd.Timestamp,
+        symbols: Any,
+    ) -> dict[str, dict[str, Any]]:
+        """Add ctx_* keys (global cues, news, delivery) to each symbol's context dict, only for v2 bundles that use them.
+
+        Best effort by design: a missing or unreadable context table leaves the keys absent (NaN features), never an error."""
+        try:
+            wants = any(str(n).startswith("ctx_") for n in _model_feature_names(self._model_api))
+        except Exception:
+            wants = False
+        if not wants:
+            return fno_context
+        try:
+            import daily_context as daily_ctx
+
+            day = decision_minute.date()
+            if getattr(self, "_daily_ctx_day", None) != day or getattr(self, "_daily_ctx_raw", None) is None:
+                import all_nse_intraday_model as model
+
+                path = self.root / "daily_context.parquet"
+                staging = path.with_suffix(".download")
+                staging.unlink(missing_ok=True)
+                model._drive_download(daily_ctx.CONTEXT_REMOTE, staging)
+                if not staging.is_file() or staging.stat().st_size == 0:
+                    raise RuntimeError("daily context download was empty")
+                staging.replace(path)
+                self._daily_ctx_raw = pd.read_parquet(path)
+                self._daily_ctx_day = day
+            glob, per_symbol = daily_ctx.latest_completed_context(self._daily_ctx_raw, day)
+        except Exception as exc:  # noqa: BLE001
+            self._daily_ctx_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+            return fno_context
+        merged = {symbol: dict(values) for symbol, values in fno_context.items()}
+        for symbol in symbols:
+            entry = merged.setdefault(str(symbol), {})
+            entry.update(glob)
+            entry.update(per_symbol.get(str(symbol).upper(), {}))
+        return merged
+
     def _load_completed_fno_context(
         self,
         decision_minute: pd.Timestamp,
@@ -2911,6 +2962,7 @@ class AllNSEMinutePredictor:
                 fno_context_status,
                 fno_context_source_max_date,
             ) = self._load_completed_fno_context(minute)
+            fno_context_by_symbol = self._merge_daily_context(fno_context_by_symbol, minute, symbols)
 
         current_rows: list[dict[str, Any]] = []
         feature_rows: list[dict[str, float]] = []
@@ -3104,8 +3156,11 @@ class AllNSEMinutePredictor:
                         predicted_return if np.isfinite(predicted_return) else None
                     )
                     readiness = float(x.iloc[idx].notna().mean())
+                    # The model's minutes_to_close feature is measured from the CLOSED decision bar (exact 5-minute
+                    # grid). The quote observation time jitters by up to a minute, so measuring the stored horizon from
+                    # it printed 339/334/329 beside a model that saw 340/335/330. Use the bar when the row has one.
                     decision_ts = _as_ist_timestamp(
-                        row.get("actual_observed_at_ist"),
+                        row.get("decision_bar_ist") or row.get("actual_observed_at_ist"),
                         fallback=minute,
                     )
                     target = session_close_timestamp(decision_ts)

@@ -26,6 +26,7 @@ from probability_calibration import apply_probability_calibration
 import daily_cycle as D
 import pretrain_pipeline as P
 from features_5m import DEFAULT_WARMUP, FEATURES_5M, FNO_COLS, make_features_5m, market_features_5m
+import features_5m_v2 as F2
 
 FEATURES = list(FEATURES_5M)
 _LOCK = threading.Lock()
@@ -73,6 +74,11 @@ def champion_changed() -> bool:
     return _STATE["stamp"] != _STATE["served_stamp"]
 
 
+def _declared(ms: dict) -> list[str]:
+    """Feature contract of the bundle (v1 = 42 columns; v2 adds factors and ctx_* columns)."""
+    return list(ms.get("features") or FEATURES_5M)
+
+
 def _target():
     _refresh()
     if _STATE["bundle"] is None:
@@ -102,7 +108,10 @@ def serving_mode() -> str:
 
 
 def active_feature_names() -> list[str]:
-    return list(FEATURES_5M)
+    try:
+        return _declared(_target()[1])
+    except Exception:                                        # noqa: BLE001 - before the champion is bound
+        return list(FEATURES_5M)
 
 
 def model_status() -> dict[str, Any]:
@@ -117,9 +126,10 @@ def model_status() -> dict[str, Any]:
             "artifact_feature_module": champ.get("feature_module"),
             "artifact_feature_count": champ.get("feature_count"),
             "artifact_features": list(ms.get("features") or []),
+            "feature_set": ms.get("feature_set", "v1"), "target_mode": ms.get("target_mode", "sign"),
             "prediction_horizon": HORIZON_NAME, "model_version": f"{champ['version']}__{champ['bundle_sha256'][:12]}",
-            "trained_through": champ["trained_through"], "feature_count": len(FEATURES_5M), "manifest_feature_count": len(FEATURES_5M),
-            "features": list(FEATURES_5M), "feature_contract_match": True, "target_contract_match": True,
+            "trained_through": champ["trained_through"], "feature_count": len(_declared(ms)), "manifest_feature_count": len(_declared(ms)),
+            "features": _declared(ms), "feature_contract_match": True, "target_contract_match": True,
             "manifest_sha256_match": True, "training_symbols": ms.get("training_symbols", []),
             "probability_calibration_method": (ms.get("calibration") or {}).get("method"),
             "serving_mode": pol["mode"], "serving_reason": pol["reason"]}
@@ -129,7 +139,7 @@ class _EnsembleClassifier:
     def __init__(self, ms): self._ms = ms
 
     def predict_proba(self, X):
-        p, _ = P.predict_raw(self._ms, X[FEATURES_5M].astype("float32"))      # RAW: calibrate_probability() is applied once, by the capture
+        p, _ = P.predict_raw(self._ms, X[_declared(self._ms)].astype("float32"))      # RAW: calibrate_probability() is applied once, by the capture
         return np.column_stack([1.0 - p, p])
 
 
@@ -137,7 +147,7 @@ class _EnsembleRegressor:
     def __init__(self, ms): self._ms = ms
 
     def predict(self, X):
-        return P.predict_raw(self._ms, X[FEATURES_5M].astype("float32"))[1]
+        return P.predict_raw(self._ms, X[_declared(self._ms)].astype("float32"))[1]
 
 
 def _models():
@@ -193,6 +203,23 @@ def _norm(df: pd.DataFrame | None) -> pd.DataFrame:
     return x[["Open", "High", "Low", "Close", "Volume"]].astype(float).sort_index()
 
 
+def _fno_overrides(row: pd.Series, fno: dict[str, Any] | None, ctx_columns: list[str]) -> pd.Series:
+    """Point-in-time daily context supplied by the capture as one dict per symbol (F&O keys, plus ctx_* keys)."""
+    if not fno:
+        return row
+    for name, keys in (("fno_pcr", ("pcr", "fno_pcr")), ("fno_oi_change", ("oi_change", "fno_oi_change")),
+                       ("fno_fut_return", ("fut_return", "fno_fut_return")), ("fno_fut_oi", ("fut_oi", "fno_fut_oi")),
+                       ("fno_basis", ("basis", "fno_basis", "fno_fut_basis"))):
+        v = next((fno[k] for k in keys if k in fno and fno[k] is not None), np.nan)
+        row[name] = pd.to_numeric(v, errors="coerce")
+    row["fno_available"] = float(any(np.isfinite(row[c]) for c in FNO_COLS))
+    for c in ctx_columns:
+        bare = c[4:] if c.startswith("ctx_") else c
+        v = next((fno[k] for k in (c, bare) if k in fno and fno[k] is not None), np.nan)
+        row[c] = pd.to_numeric(v, errors="coerce")
+    return row
+
+
 def _latest_features(price_df: pd.DataFrame, market_df: pd.DataFrame | None = None, fno: dict[str, Any] | None = None,
                      decision_timestamp: Any = None, feature_names: list[str] | None = None) -> dict[str, float]:
     x = _norm(price_df)
@@ -202,18 +229,37 @@ def _latest_features(price_df: pd.DataFrame, market_df: pd.DataFrame | None = No
     ts = ts.tz_localize("Asia/Kolkata") if ts.tzinfo is None else ts.tz_convert("Asia/Kolkata")
     x = x.loc[x.index <= ts]
     _, ms = _target()
-    mkt = market_features_5m(_norm(market_df)) if market_df is not None and len(market_df) else None
-    f = make_features_5m(x, mkt, None, int(ms.get("feature_warmup", DEFAULT_WARMUP)))
+    warm = int(ms.get("feature_warmup", DEFAULT_WARMUP))
+    mdf = _norm(market_df) if market_df is not None and len(market_df) else None
+    if ms.get("feature_set") == "v2":
+        ctx_cols = list(ms.get("ctx_columns") or [])
+        mkt = F2.market_features_5m_v2(mdf) if mdf is not None else None
+        f = F2.make_features_5m_v2(x, mkt, None, warm, None, ctx_cols, True, include_open=False)
+    else:
+        ctx_cols = []
+        mkt = market_features_5m(mdf) if mdf is not None else None
+        f = make_features_5m(x, mkt, None, warm)
     if ts not in f.index:
         raise ValueError("Feature row unavailable: the decision bar must be a closed 5-minute candle on the grid, with "
                          "enough contiguous history, an on-time session start, and a stamp <= 15:25")
-    row = f.loc[ts].copy()
-    if fno:                                                  # capture supplies the point-in-time daily F&O context as a dict
-        for name, keys in (("fno_pcr", ("pcr", "fno_pcr")), ("fno_oi_change", ("oi_change", "fno_oi_change")),
-                           ("fno_fut_return", ("fut_return", "fno_fut_return")), ("fno_fut_oi", ("fut_oi", "fno_fut_oi")),
-                           ("fno_basis", ("basis", "fno_basis", "fno_fut_basis"))):
-            v = next((fno[k] for k in keys if k in fno and fno[k] is not None), np.nan)
-            row[name] = pd.to_numeric(v, errors="coerce")
-        row["fno_available"] = float(any(np.isfinite(row[c]) for c in FNO_COLS))
-    names = list(feature_names) if feature_names else list(FEATURES_5M)
+    row = _fno_overrides(f.loc[ts].copy(), fno, ctx_cols)
+    names = list(feature_names) if feature_names else _declared(ms)
     return {n: float(row[n]) for n in names}
+
+
+def predict_open(prior_bars: pd.DataFrame, session_date: Any, open_price: float, fno: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Probability and expected return for the 09:15 slot, before any bar of the session has closed.
+
+    Only available when the champion is a v2 bundle trained with ``--include-open``; otherwise raises RuntimeError so the
+    table shows the slot as unavailable instead of inventing a value."""
+    _, ms = _target()
+    if ms.get("feature_set") != "v2" or not ms.get("include_open"):
+        raise RuntimeError("Champion was not trained with 09:15 open rows (needs --feature-set v2 --include-open)")
+    names = _declared(ms)
+    ctx_cols = list(ms.get("ctx_columns") or [])
+    feats = F2.open_features_from_history(_norm(prior_bars), pd.Timestamp(session_date), float(open_price), fno,
+                                          {c: (fno or {}).get(c, (fno or {}).get(c[4:])) for c in ctx_cols}, ctx_cols, names)
+    X = pd.DataFrame([feats], columns=names).astype("float32")
+    p, er = P.predict(ms, X)
+    return {"probability_up": float(p[0]), "expected_return": float(er[0]), "features": feats,
+            "readiness": float(X.notna().mean(axis=1).iloc[0])}

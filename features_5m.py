@@ -74,7 +74,9 @@ def _session_info(idx: pd.DatetimeIndex, warmup: int = DEFAULT_WARMUP):
     first_ts = ts.groupby(sess).transform("first")
     on_time = (first_ts.dt.hour * 60 + first_ts.dt.minute <= 9 * 60 + 20).to_numpy()
     wclass = max([w for w in (1, 3, 6, 12) if w <= max(warmup, 1)])
-    valid = (pos >= warmup) & contig[wclass] & on_time
+    # warmup=0 lets the session's FIRST bar (09:20 stamp) be a decision row. It has no 5-minute predecessor in the
+    # same session, so contiguity is waived for pos==0 only; every windowed feature is still NaN-masked there.
+    valid = (pos >= warmup) & (contig[wclass] | (pos == 0)) & on_time
     return sess, pos, valid, contig
 
 

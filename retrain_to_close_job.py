@@ -30,6 +30,8 @@ from market_session_guard import is_nse_trading_day, latest_completed_nse_sessio
 
 ARCHIVE_REL = "production_data/nse_official/intraday_seed/olo_5m_archive/symbols"
 FNO_REL = "production_data/nse_official/fno"
+CONTEXT_REL = "production_data/nse_official/context"
+CONTEXT_FILES = ("daily_context.parquet",)
 NIFTY_SYMBOL = "__NIFTY50__"
 NIFTY_FILES = (
     "nifty50_5m_merged_close_only.parquet",
@@ -472,6 +474,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Continue even when the archive is stale or a five-minute slot is missing",
     )
+    parser.add_argument(
+        "--v2",
+        action="store_true",
+        help="train the v2 candidate: extra price-structure factors, 09:15 open row, z-score target, flat rows dropped, "
+        "F&O ATM IV / IV change and (if present on Drive) daily_context.parquet; also reports the v1 baseline on the same rows",
+    )
     parser.add_argument("--stride", type=int, default=3)
     parser.add_argument("--n-splits", type=int, default=4)
     parser.add_argument("--max-train-rows", type=int, default=2_500_000)
@@ -727,6 +735,31 @@ def main(argv: list[str] | None = None) -> int:
             "--max-train-rows",
             str(args.max_train_rows),
         ]
+        if args.v2:
+            ctx_path = None
+            try:
+                ctx_path = (
+                    _local_first(data_root, CONTEXT_REL, CONTEXT_FILES)
+                    if args.drive_root
+                    else _remote_first(store, CONTEXT_REL, CONTEXT_FILES)
+                )
+            except Exception:  # noqa: BLE001 - context is optional; the F&O columns still apply
+                ctx_path = None
+            status["daily_context"] = str(ctx_path) if ctx_path else "ABSENT: global cues, news and delivery factors not used"
+            write_status()
+            warm_at = train_cmd.index("--warmup-bars") + 1
+            train_cmd[warm_at] = "0"
+            train_cmd += [
+                "--feature-set", "v2", "--target-mode", "zscore", "--drop-flat", "--include-open", "--ab",
+                "--context-parquet", f"{fno_path}:trade_date",
+            ]
+            include = ["fno_atm_iv", "fno_iv_change"]
+            if ctx_path:
+                train_cmd += ["--context-parquet", str(ctx_path)]
+                import pandas as _pd  # column names only; the file is small
+
+                include += [c for c in _pd.read_parquet(ctx_path).columns if c not in ("date", "symbol")]
+            train_cmd += ["--context-include", ",".join(include)]
         if _run(train_cmd, log_dir / "train.log") != 0:
             write_status(status="TRAINING_FAILED")
             return finish(1)

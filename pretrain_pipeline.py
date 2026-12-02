@@ -39,6 +39,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from features_5m import DEFAULT_WARMUP, FEATURES_5M, build_training_table_5m
+import features_5m_v2 as F2
 
 IST = "Asia/Kolkata"
 OHLCV = ["Open", "High", "Low", "Close", "Volume"]
@@ -163,16 +164,32 @@ def coverage_report(tbl: pd.DataFrame) -> dict:
             "fno_available_by_month": by_month.to_dict()}
 
 
-def prepare_target(tbl: pd.DataFrame, features: list[str], *, max_abs_return: float = 0.20) -> pd.DataFrame:
-    """Single to-close target from the wide table. Label is same-session by construction."""
-    z = tbl.loc[tbl["fr_close"].notna()].copy()
-    z["future_return"] = z["fr_close"].astype(float)
+def prepare_target(tbl: pd.DataFrame, features: list[str], *, max_abs_return: float = 0.20,
+                   drop_flat: bool = False, label_col: str = "fr_close", scale_col: str = "exp_move_to_close",
+                   extra_cols: tuple[str, ...] = ()) -> pd.DataFrame:
+    """Single target from the wide table. Label is same-session by construction.
+
+    label_col: the realised return column ("fr_close" for the to-close model, "fr_slot" for the multi-horizon model).
+    drop_flat: remove rows whose label is exactly zero. On a Rs 300 stock the 0.05 tick makes "unchanged" a real
+    outcome; counting it as DOWN pulls every P(up) under 50% and makes a symmetric BUY>=t / SELL<=1-t rule lean toward
+    SELL. Dropping it makes P(up) mean "up, given that the price moved".
+    z_target: return divided by ``scale_col`` (the one-sigma move over the same horizon), clipped to +-5; NaN when the table
+    has no such column (v1)."""
+    z = tbl.loc[tbl[label_col].notna()].copy()
+    z["future_return"] = z[label_col].astype(float)
     z = z.loc[z["future_return"].abs() <= max_abs_return]     # NSE circuit limit; beyond is a bad tick
+    if drop_flat:
+        z = z.loc[z["future_return"] != 0.0]
     z["decision_ts"] = _ist(z["decision_ts"])
     z["session"] = z["decision_ts"].dt.floor("D")
     z["target"] = (z["future_return"] > 0).astype(int)
     z["sess_id"] = pd.factorize(z["session"], sort=True)[0]
     cols = ["symbol", "decision_ts", "session", "sess_id", "future_return", "target", *features]
+    cols += [c for c in extra_cols if c in z.columns and c not in cols]
+    if scale_col in z.columns:
+        em = z[scale_col].astype(float)
+        z["z_target"] = (z["future_return"] / em.where(em > 0)).clip(-5, 5)
+        cols.append("z_target")
     return z[cols].sort_values(["session", "decision_ts"]).reset_index(drop=True)
 
 
@@ -194,9 +211,19 @@ def _imp():
     return SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)
 
 
-def fit_models(X: pd.DataFrame, y: np.ndarray, fr: np.ndarray, w: np.ndarray, seed: int) -> dict:
-    lo, hi = np.nanquantile(fr, [0.005, 0.995])
-    frc = np.clip(fr, lo, hi)
+def fit_models(X: pd.DataFrame, y: np.ndarray, fr: np.ndarray, w: np.ndarray, seed: int,
+               zt: np.ndarray | None = None, scale_col: str = "exp_move_to_close") -> dict:
+    """Fit the classifier pair and the return pair. With ``zt`` (z-score target) the regressors learn the standardised
+    move and serving multiplies by ``exp_move_to_close``; without it they learn the raw return as before."""
+    zmode = zt is not None
+    if zmode:
+        ok = np.isfinite(zt)
+        tgt = np.clip(zt, -4.0, 4.0)
+    else:
+        ok = np.ones(len(fr), bool)
+        lo, hi = np.nanquantile(fr, [0.005, 0.995])
+        tgt = np.clip(fr, lo, hi)
+    reg_loss = "squared_error" if zmode else "absolute_error"
     m = {
         "classifier_hgb": Pipeline([("imputer", _imp()), ("model", HistGradientBoostingClassifier(
             max_iter=200, learning_rate=0.04, max_leaf_nodes=15, min_samples_leaf=400,
@@ -204,29 +231,116 @@ def fit_models(X: pd.DataFrame, y: np.ndarray, fr: np.ndarray, w: np.ndarray, se
         "classifier_logistic": Pipeline([("imputer", _imp()), ("scale", StandardScaler()),
                                          ("model", LogisticRegression(max_iter=3000, class_weight="balanced", random_state=seed))]),
         "regressor_hgb": Pipeline([("imputer", _imp()), ("model", HistGradientBoostingRegressor(
-            loss="absolute_error", max_iter=200, learning_rate=0.04, max_leaf_nodes=15,
+            loss=reg_loss, max_iter=200, learning_rate=0.04, max_leaf_nodes=15,
             min_samples_leaf=400, l2_regularization=5.0, random_state=seed))]),
         "regressor_ridge": Pipeline([("imputer", _imp()), ("scale", StandardScaler()), ("model", Ridge(alpha=5.0))]),
     }
     m["classifier_hgb"].fit(X, y, model__sample_weight=w)
     m["classifier_logistic"].fit(X, y, model__sample_weight=w)
-    m["regressor_hgb"].fit(X, frc)
-    m["regressor_ridge"].fit(X, frc)
+    m["regressor_hgb"].fit(X.loc[ok] if hasattr(X, "loc") else X[ok], tgt[ok])
+    m["regressor_ridge"].fit(X.loc[ok] if hasattr(X, "loc") else X[ok], tgt[ok])
     up, dn = fr[fr > 0], fr[fr < 0]
     m["blend"] = {"classifier_hgb_weight": 0.5, "regressor_hgb_weight": 0.5, "return_alpha": 1.0,
                   "return_beta_direction": 0.0,
                   "direction_up_return": float(up.mean()) if len(up) else 0.001,
-                  "direction_down_return": float(dn.mean()) if len(dn) else -0.001}
+                  "direction_down_return": float(dn.mean()) if len(dn) else -0.001,
+                  "target_mode": "zscore" if zmode else "sign", "scale_col": scale_col}
     return m
+
+
+SHRINK_KNOTS = (1, 3, 6, 12, 24, 48, 75)      # steps ahead at which the return head's reliability is measured
+
+
+def fit_return_shrink(z_hat: np.ndarray, z_true: np.ndarray, k_steps: np.ndarray, min_rows: int = 2000) -> dict | None:
+    """Per-horizon reliability of the z-score return head, from OUT-OF-FOLD predictions.
+
+    For each knot the slope through the origin of realised z on predicted z, over rows within a factor of sqrt(2) of that horizon,
+    clipped to [0, 1.5]. Where a horizon carries no usable signal the slope falls toward 0 and the forecast return shrinks to
+    nothing instead of showing a confident-looking number that is pure noise. Interpolated in log(steps) at serving."""
+    ok = np.isfinite(z_hat) & np.isfinite(z_true) & np.isfinite(k_steps)
+    if ok.sum() < min_rows:
+        return None
+    zh, zt, k = z_hat[ok], np.clip(z_true[ok], -4, 4), k_steps[ok]
+    glob = float(np.clip(np.sum(zh * zt) / max(np.sum(zh * zh), 1e-12), 0.0, 1.5))
+    betas = []
+    for c in SHRINK_KNOTS:
+        m = (k >= c / np.sqrt(2)) & (k <= c * np.sqrt(2))
+        betas.append(float(np.clip(np.sum(zh[m] * zt[m]) / max(np.sum(zh[m] ** 2), 1e-12), 0.0, 1.5)) if m.sum() >= min_rows else glob)
+    return {"log_k": [float(np.log(c)) for c in SHRINK_KNOTS], "beta": betas}
+
+
+def apply_shrink(spec: dict | None, z_hat: np.ndarray, k_steps: np.ndarray | None) -> np.ndarray:
+    if not spec or k_steps is None:
+        return z_hat
+    return z_hat * np.interp(np.log(np.clip(np.asarray(k_steps, float), 1.0, None)), spec["log_k"], spec["beta"])
+
+
+def predict_components(m: dict, X: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(classifier probability, expected return, z_hat). z_hat is NaN unless the model is a z-score model."""
+    b = m["blend"]
+    cw, rw = b["classifier_hgb_weight"], b["regressor_hgb_weight"]
+    p = cw * m["classifier_hgb"].predict_proba(X)[:, 1] + (1 - cw) * m["classifier_logistic"].predict_proba(X)[:, 1]
+    reg = rw * m["regressor_hgb"].predict(X) + (1 - rw) * m["regressor_ridge"].predict(X)
+    if b.get("target_mode") == "zscore":
+        scale = np.asarray(X[b.get("scale_col", "exp_move_to_close")], dtype=float)
+        reg = apply_shrink(m.get("return_shrink"), reg, np.asarray(X["k_steps"], float) if "k_steps" in X.columns else None)
+        return np.clip(p, 0, 1), reg * scale, reg
+    return np.clip(p, 0, 1), reg, np.full(len(reg), np.nan)
+
+
+def _logit(p: np.ndarray) -> np.ndarray:
+    p = np.clip(np.asarray(p, float), 1e-4, 1 - 1e-4)
+    return np.log(p / (1 - p))
+
+
+def fit_stacker(p_cls: np.ndarray, z_hat: np.ndarray, y: np.ndarray) -> dict | None:
+    """Two-input logistic stack on OUT-OF-FOLD (logit classifier probability, z_hat).
+
+    It makes the displayed P(up) and the expected return come from one view of the data, so the table no longer shows
+    P(up)=47% beside a positive expected return. Returns None when there is too little data."""
+    ok = np.isfinite(p_cls) & np.isfinite(z_hat)
+    if ok.sum() < 2000 or len(np.unique(y[ok])) < 2:
+        return None
+    lr = LogisticRegression(C=1.0, max_iter=1000)
+    lr.fit(np.column_stack([_logit(p_cls[ok]), np.clip(z_hat[ok], -4, 4)]), y[ok])
+    return {"w_logit": float(lr.coef_[0][0]), "w_z": float(lr.coef_[0][1]), "intercept": float(lr.intercept_[0])}
+
+
+def apply_stacker(st: dict | None, p_cls: np.ndarray, z_hat: np.ndarray) -> np.ndarray:
+    if not st:
+        return p_cls
+    z = np.clip(np.where(np.isfinite(z_hat), z_hat, 0.0), -4, 4)
+    return 1.0 / (1.0 + np.exp(-(st["intercept"] + st["w_logit"] * _logit(p_cls) + st["w_z"] * z)))
 
 
 def predict_raw(m: dict, X: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
     """Blended probability BEFORE calibration, and expected return. The serving adapter uses this."""
-    b = m["blend"]
-    cw, rw = b["classifier_hgb_weight"], b["regressor_hgb_weight"]
-    p = cw * m["classifier_hgb"].predict_proba(X)[:, 1] + (1 - cw) * m["classifier_logistic"].predict_proba(X)[:, 1]
-    er = rw * m["regressor_hgb"].predict(X) + (1 - rw) * m["regressor_ridge"].predict(X)
-    return np.clip(p, 0, 1), er
+    p, er, zh = predict_components(m, X)
+    return np.clip(apply_stacker(m.get("stacker"), p, zh), 0, 1), er
+
+
+P_FLOOR, P_CEIL = 0.02, 0.98     # no to-close probability is ever certain; also stops isotonic tails reading 0 or 1
+
+
+def fit_calibration(p: np.ndarray, y: np.ndarray, method: str = "isotonic") -> dict:
+    """Calibration spec in the repo's ``{"method": "isotonic", "x": [...], "y": [...]}`` format (applied by np.interp).
+
+    isotonic: the classic step function. With a weak signal it fits noise and returns a handful of repeated values
+              (the exported table shows one P(up) repeated nine times) and can reach 0 or 1 in thin tails.
+    platt:    two-parameter logistic on logit(p), written out as a dense monotone table so no serving code changes.
+              If the fitted slope is not positive the model carries no usable ordering, so the spec is the constant base rate
+              (signals then cannot fire and the table shows HOLD, which is the honest answer)."""
+    p = np.clip(np.asarray(p, float), 1e-6, 1 - 1e-6)
+    y = np.asarray(y, float)
+    if method == "platt":
+        lr = LogisticRegression(C=1e6, max_iter=1000).fit(_logit(p).reshape(-1, 1), y.astype(int))
+        slope, icpt = float(lr.coef_[0][0]), float(lr.intercept_[0])
+        xs = np.unique(np.concatenate([np.linspace(0.001, 0.999, 199), np.quantile(p, np.linspace(0.005, 0.995, 100))]))
+        ys = (1.0 / (1.0 + np.exp(-(icpt + slope * _logit(xs)))) if slope > 0 else np.full(len(xs), float(y.mean())))
+        ys = np.maximum.accumulate(np.clip(ys, P_FLOOR, P_CEIL))
+        return {"method": "isotonic", "x": xs.tolist(), "y": ys.tolist(), "fit": "platt", "slope": slope, "intercept": icpt}
+    iso = IsotonicRegression(out_of_bounds="clip", y_min=P_FLOOR, y_max=P_CEIL).fit(p, y)
+    return {"method": "isotonic", "x": iso.X_thresholds_.tolist(), "y": iso.y_thresholds_.tolist(), "fit": "isotonic"}
 
 
 def calibrate(p: np.ndarray, spec: dict | None) -> np.ndarray:
@@ -320,38 +434,87 @@ def choose_threshold(p, er, fr, sessions, cost: float, min_trades: int, min_sess
     return best
 
 
-def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace) -> tuple[dict, dict]:
-    """Walk-forward, threshold choice, holdout gate and deployment refit for the single to-close target."""
+def horizon_bucket_auc(p, y, sessions, horizon_min) -> dict:
+    """Session-mean AUC by how far ahead the target slot is."""
+    out = {}
+    for name, lo, hi in (("5_to_15m", 0, 15), ("20_to_60m", 15, 60), ("65_to_180m", 60, 180), ("over_180m", 180, 1e9)):
+        m = (horizon_min > lo) & (horizon_min <= hi)
+        out[name] = session_auc(p[m], y[m], sessions[m], min_rows=100) if m.sum() else None
+    return out
+
+
+def horizon_calibration(p, y, horizon_min) -> dict:
+    """Mean predicted P(up) against realised up-rate by horizon bucket (a calibrated model has the two close)."""
+    out = {}
+    for name, lo, hi in (("5_to_15m", 0, 15), ("20_to_60m", 15, 60), ("65_to_180m", 60, 180), ("over_180m", 180, 1e9)):
+        m = (horizon_min > lo) & (horizon_min <= hi)
+        out[name] = {"mean_p": float(np.mean(p[m])), "up_rate": float(np.mean(y[m])), "rows": int(m.sum())} if m.sum() else None
+    return out
+
+
+def session_ic(er: np.ndarray, fr: np.ndarray, sessions: np.ndarray, min_rows: int = 100) -> dict:
+    """Mean per-session Spearman correlation between predicted and realised return (does the SIZE of the call carry information)."""
+    from scipy.stats import spearmanr
+    vals = []
+    for sid in np.unique(sessions):
+        m = (sessions == sid) & np.isfinite(er) & np.isfinite(fr)
+        if m.sum() > min_rows and np.std(er[m]) > 0:
+            vals.append(spearmanr(er[m], fr[m])[0])
+    vals = np.array([v for v in vals if np.isfinite(v)])
+    if len(vals) < 5:
+        return {"mean": np.nan, "lower": np.nan, "sessions": int(len(vals))}
+    se = vals.std(ddof=1) / np.sqrt(len(vals))
+    return {"mean": float(vals.mean()), "lower": float(vals.mean() - tcrit(len(vals)) * se), "sessions": int(len(vals))}
+
+
+def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, evaluate_only: bool = False) -> tuple[dict, dict]:
+    """Walk-forward, threshold choice, holdout gate and deployment refit for the single to-close target.
+
+    a.target_mode == "zscore" (needs ``exp_move_to_close`` in ``features`` and ``z_target`` in ``z``) trains the return
+    heads on the standardised move and stacks (classifier, z_hat) into one probability. evaluate_only skips the final refit."""
     h = "close"
     n_sess = int(z["sess_id"].max()) + 1
     if n_sess <= a.holdout_sessions + a.min_train_sessions + 10:
         raise ValueError(f"to-close: {n_sess} sessions is too few for holdout={a.holdout_sessions}, min_train={a.min_train_sessions}")
+    scale_col = getattr(a, "scale_col", "exp_move_to_close")
+    weight_col = getattr(a, "weight_col", "minutes_to_close")
+    zmode = bool(getattr(a, "target_mode", "sign") == "zscore" and scale_col in features and "z_target" in z.columns)
     cv_n = n_sess - a.holdout_sessions - 1                     # one embargo session before holdout
     sid = z["sess_id"].to_numpy()
     cv = z[sid < cv_n]
     ho = z[sid >= n_sess - a.holdout_sessions]
 
     def xy(df):
-        return df[features].astype("float32"), df["target"].to_numpy(int), df["future_return"].to_numpy(float)
+        zt = df["z_target"].to_numpy(float) if zmode else None
+        return df[features].astype("float32"), df["target"].to_numpy(int), df["future_return"].to_numpy(float), zt
 
     def cap(df):
         return df.sample(a.max_train_rows, random_state=7) if len(df) > a.max_train_rows else df
 
     oof = []
-    fold_rows = []
     for k, (tr_s, te_s) in enumerate(make_folds(cv_n, a.n_splits, a.min_train_sessions)):
         tr = cap(cv[cv["sess_id"].isin(tr_s)])
         te = cv[cv["sess_id"].isin(te_s)]
-        Xt, yt, ft = xy(tr)
-        m = fit_models(Xt, yt, ft, train_weights(ft, tr["sess_id"].to_numpy(), a.half_life, tr["minutes_to_close"].to_numpy()), seed=20261100 + k)
-        Xe, ye, fe = xy(te)
-        p, er = predict(m, Xe)
-        oof.append(pd.DataFrame({"p": p, "er": er, "fr": fe, "y": ye, "sid": te["sess_id"].to_numpy(), "fold": k}))
+        Xt, yt, ft, zt_ = xy(tr)
+        m = fit_models(Xt, yt, ft, train_weights(ft, tr["sess_id"].to_numpy(), a.half_life, tr[weight_col].to_numpy()),
+                       seed=20261100 + k, zt=zt_, scale_col=scale_col)
+        Xe, ye, fe, _ = xy(te)
+        pc, er, zh = predict_components(m, Xe)
+        oof.append(pd.DataFrame({"p_cls": pc, "zh": zh, "er": er, "fr": fe, "y": ye, "sid": te["sess_id"].to_numpy(), "fold": k,
+                                 "z": te["z_target"].to_numpy(float) if zmode else np.nan,
+                                 "ks": te["k_steps"].to_numpy(float) if "k_steps" in te.columns else np.nan,
+                                 "scale": te[scale_col].to_numpy(float) if zmode else np.nan}))
     oof = pd.concat(oof, ignore_index=True)
+    shrink = None
+    if zmode and "k_steps" in features:
+        shrink = fit_return_shrink(oof["zh"].to_numpy(), oof["z"].to_numpy(), oof["ks"].to_numpy())
+        oof["zh"] = apply_shrink(shrink, oof["zh"].to_numpy(), oof["ks"].to_numpy())
+        oof["er"] = oof["zh"] * oof["scale"]
+    stacker = fit_stacker(oof["p_cls"].to_numpy(), oof["zh"].to_numpy(), oof["y"].to_numpy()) if zmode else None
+    oof["p"] = np.clip(apply_stacker(stacker, oof["p_cls"].to_numpy(), oof["zh"].to_numpy()), 0, 1)
     # Probability calibration on out-of-fold predictions only. The weighted, class-balanced models are
     # overconfident; thresholds and the served `probability_up` must both be on the calibrated scale.
-    iso = IsotonicRegression(out_of_bounds="clip", y_min=0.0, y_max=1.0).fit(oof["p"], oof["y"])
-    cal = {"method": "isotonic", "x": iso.X_thresholds_.tolist(), "y": iso.y_thresholds_.tolist()}   # repo spec format
+    cal = fit_calibration(oof["p"].to_numpy(), oof["y"].to_numpy(), "platt" if zmode else "isotonic")   # repo spec format
     oof["p"] = calibrate(oof["p"].to_numpy(), cal)
 
     thr = choose_threshold(oof["p"].to_numpy(), oof["er"].to_numpy(), oof["fr"].to_numpy(),
@@ -360,20 +523,30 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace) -> t
 
     # Frozen chain on the untouched holdout: models fit on CV sessions only.
     tr = cap(cv)
-    Xt, yt, ft = xy(tr)
-    m_eval = fit_models(Xt, yt, ft, train_weights(ft, tr["sess_id"].to_numpy(), a.half_life, tr["minutes_to_close"].to_numpy()), seed=20261199)
+    Xt, yt, ft, zt_ = xy(tr)
+    m_eval = fit_models(Xt, yt, ft, train_weights(ft, tr["sess_id"].to_numpy(), a.half_life, tr[weight_col].to_numpy()),
+                        seed=20261199, zt=zt_, scale_col=scale_col)
+    m_eval["stacker"] = stacker
+    m_eval["return_shrink"] = shrink
     m_eval["calibration"] = cal
-    Xh, yh, fh = xy(ho)
+    Xh, yh, fh, _ = xy(ho)
     ph, erh = predict(m_eval, Xh)
     sh = ho["sess_id"].to_numpy()
 
     res = {"horizon": h, "cv_sessions": int(cv_n), "holdout_sessions": int(a.holdout_sessions),
            "cv_rows": int(len(cv)), "holdout_rows": int(len(ho)),
+           "target_mode": "zscore" if zmode else "sign", "feature_count": len(features),
            "oof_auc_overall": float(roc_auc_score(oof["y"], oof["p"])),
            "holdout_auc": session_auc(ph, yh, sh),
            "holdout_brier": float(brier_score_loss(yh, ph)),
            "holdout_brier_baseline": float(brier_score_loss(yh, np.full(len(yh), cv["target"].mean()))),   # training base rate, not the oracle holdout rate
            "holdout_auc_by_time_left": bucket_auc(ph, yh, sh, ho["minutes_to_close"].to_numpy()),
+           **({"holdout_auc_by_horizon": horizon_bucket_auc(ph, yh, sh, ho["horizon_min"].to_numpy()),
+               "holdout_calibration_by_horizon": horizon_calibration(ph, yh, ho["horizon_min"].to_numpy())}
+              if "horizon_min" in ho.columns else {}),
+           "holdout_return_ic": session_ic(erh, fh, sh),
+           "holdout_sign_agreement": float(np.mean(np.sign(ph - 0.5) == np.sign(erh))),
+           "holdout_p_range": [float(np.min(ph)), float(np.max(ph))],
            "cost_assumed": a.cost, "cv_threshold": thr}
     gate = {"auc_lower_gt_0.5": bool(np.isfinite(res["holdout_auc"]["lower"]) and res["holdout_auc"]["lower"] > 0.5)}
     if thr is None:
@@ -390,8 +563,8 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace) -> t
         pos = []
         for k in sorted(oof["fold"].unique()):
             f = oof[oof["fold"] == k]
-            s = _cluster_stat(signal_net(f["p"].to_numpy(), f["er"].to_numpy(), f["fr"].to_numpy(), thr["t_buy"], a.cost, ue), f["sid"].to_numpy())
-            pos.append(bool(np.isfinite(s["mean"]) and s["mean"] > 0))
+            s_ = _cluster_stat(signal_net(f["p"].to_numpy(), f["er"].to_numpy(), f["fr"].to_numpy(), thr["t_buy"], a.cost, ue), f["sid"].to_numpy())
+            pos.append(bool(np.isfinite(s_["mean"]) and s_["mean"] > 0))
         res["cv_folds_positive"] = f"{sum(pos)}/{len(pos)}"
         gate["net_expectancy_lower_gt_0"] = bool(np.isfinite(st["lower"]) and st["lower"] > 0)
         gate["min_trades"] = st["n"] >= a.min_trades_holdout
@@ -399,11 +572,26 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace) -> t
         gate["cv_fold_stability"] = (sum(pos) / len(pos)) >= 0.6
     res["gate"] = gate
     res["verdict"] = "PASS" if all(gate.values()) else "FAIL"
+    if evaluate_only:
+        # the frozen holdout model (fit on CV sessions only) with the same metadata a deployed bundle carries, so it can be
+        # scored on sessions it never saw (scripts/intraday_slot_ab.py)
+        m_eval["thresholds"] = {"buy_p": thr["t_buy"] if thr else None, "sell_p": round(1 - thr["t_buy"], 3) if thr else None,
+                                "min_edge": a.cost if getattr(a, "use_edge", True) else None}
+        m_eval.update({"gate": res["verdict"], "features": features, "scale_col": scale_col, "feature_set": "v2" if "exp_move_to_close" in features else "v1",
+                       "target_mode": res["target_mode"], "ctx_columns": [f for f in features if f.startswith("ctx_")],
+                       "include_open": bool(getattr(a, "include_open", False)), "feature_warmup": int(getattr(a, "warmup_bars", DEFAULT_WARMUP)),
+                       "horizon_model": "horizon_min" in z.columns})
+        if "horizon_min" in z.columns:
+            m_eval["base_features"] = [f for f in features if f not in F2.HORIZON_FEATURES]
+        return res, m_eval
 
     # Deployment refit on every session (CV + holdout) with the frozen recipe.
     allz = cap(z)
-    Xa, ya, fa = xy(allz)
-    deploy = fit_models(Xa, ya, fa, train_weights(fa, allz["sess_id"].to_numpy(), a.half_life, allz["minutes_to_close"].to_numpy()), seed=20261299)
+    Xa, ya, fa, za = xy(allz)
+    deploy = fit_models(Xa, ya, fa, train_weights(fa, allz["sess_id"].to_numpy(), a.half_life, allz[weight_col].to_numpy()),
+                        seed=20261299, zt=za, scale_col=scale_col)
+    deploy["stacker"] = stacker
+    deploy["return_shrink"] = shrink
     deploy["calibration"] = cal
     deploy["training_symbols"] = sorted(z["symbol"].unique().tolist())
     deploy["feature_warmup"] = int(getattr(a, "warmup_bars", DEFAULT_WARMUP))
@@ -411,7 +599,17 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace) -> t
                             "min_edge": a.cost if getattr(a, "use_edge", True) else None}
     deploy["gate"] = res["verdict"]
     deploy["features"] = features
-    deploy["feature_module"] = "features_5m"
+    horizon_model = "horizon_min" in z.columns
+    deploy["feature_module"] = "features_5m_v2" if features and "exp_move_to_close" in features else "features_5m"
+    deploy["horizon_model"] = horizon_model
+    deploy["scale_col"] = scale_col
+    if horizon_model:
+        deploy["base_features"] = [f for f in features if f not in F2.HORIZON_FEATURES]
+    deploy["feature_set"] = "v2" if deploy["feature_module"] == "features_5m_v2" else "v1"
+    deploy["target_mode"] = res["target_mode"]
+    deploy["ctx_columns"] = [f for f in features if f.startswith("ctx_")]
+    deploy["include_open"] = bool(getattr(a, "include_open", False))
+    deploy["drop_flat"] = bool(getattr(a, "drop_flat", False))
     return res, deploy
 
 
@@ -445,6 +643,22 @@ def main() -> None:
     ap.add_argument("--warmup-bars", type=int, default=DEFAULT_WARMUP, help="12 = strict (first decision 10:20); 3 = NaN warm-up, first decision 09:35")
     ap.add_argument("--no-edge-rule", dest="use_edge", action="store_false", help="probability-only signals (matches the capture as it is today)")
     ap.add_argument("--stamp", choices=["close", "open"], default="close", help="are the bar timestamps bar-close or bar-open times")
+    ap.add_argument("--feature-set", choices=["v1", "v2"], default="v1",
+                    help="v2 = extra price-structure factors, 09:15 open rows and daily context (features_5m_v2)")
+    ap.add_argument("--target-mode", choices=["sign", "zscore"], default="sign",
+                    help="zscore = regress the move divided by its one-sigma size and stack it into P(up) (needs v2)")
+    ap.add_argument("--drop-flat", action="store_true", help="drop rows whose close equals the decision price exactly")
+    ap.add_argument("--horizon-model", action="store_true",
+                    help="v2 + zscore: train ONE model that forecasts the price at every later 5-minute slot, not just the close")
+    ap.add_argument("--horizons-per-row", type=int, default=3, help="target slots sampled per decision row (the close is always one)")
+    ap.add_argument("--include-open", action="store_true", help="v2: add a 09:15 open-prior row per session")
+    ap.add_argument("--context-parquet", action="append", default=[],
+                    help="daily context table (date[, symbol], numeric columns). Repeatable. Append ':trade_date' if the "
+                         "date is the NSE trade date (EOD data, usable from the next session); otherwise date = first usable session")
+    ap.add_argument("--context-include", default="",
+                    help="comma-separated context column names to use (default: every numeric column). Use it to keep level-like "
+                         "columns such as futures prices out of the model")
+    ap.add_argument("--ab", action="store_true", help="also evaluate v1 features + sign target on the same rows and report both")
     ap.add_argument("--out", required=True)
     ap.add_argument("--stride", type=int, default=3, help="keep every k-th 5m decision bar")
     ap.add_argument("--max-train-rows", type=int, default=2_500_000)
@@ -464,12 +678,47 @@ def main() -> None:
     bars, rep_a = unify_bars(bf, lv, stamp=a.stamp)
     market = load_market(a.market_parquet)
     fno = pd.read_parquet(a.fno_parquet) if a.fno_parquet else None
-    tbl = build_training_table_5m(bars, market, fno, stride=a.stride, warmup=a.warmup_bars)
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    z = prepare_target(tbl, FEATURES_5M)
-    res, deploy = run_target(z, list(FEATURES_5M), a)
+    ctx_frames = []
+    for spec in a.context_parquet:
+        path, _, mode = spec.partition(":")
+        frame = pd.read_parquet(path)
+        ctx_frames.append(F2.shift_trade_date_to_valid_from(frame) if mode == "trade_date" else frame)
+    if a.feature_set == "v2":
+        ctx_cols = F2.discover_ctx_columns(ctx_frames, include=[c for c in a.context_include.split(",") if c.strip()])
+        features = [*F2.FEATURES_5M_V2, *ctx_cols]
+        if a.horizon_model:
+            if a.target_mode != "zscore":
+                raise SystemExit("--horizon-model needs --target-mode zscore")
+            features = [*features, *F2.HORIZON_FEATURES]
+            tbl = F2.build_horizon_table_5m_v2(bars, market, fno, ctx_frames or None, ctx_cols, True, a.stride, a.warmup_bars,
+                                               a.include_open, a.horizons_per_row, a.max_train_rows)
+        else:
+            tbl = F2.build_training_table_5m_v2(bars, market, fno, ctx_frames or None, ctx_cols, True, a.stride, a.warmup_bars,
+                                                a.include_open)
+        if a.target_mode == "zscore" and "exp_move_to_close" not in features:
+            raise SystemExit("--target-mode zscore needs --feature-set v2")
+    else:
+        if a.target_mode == "zscore" or a.include_open or ctx_frames:
+            raise SystemExit("--target-mode zscore, --include-open and --context-parquet need --feature-set v2")
+        features = list(FEATURES_5M)
+        tbl = build_training_table_5m(bars, market, fno, stride=a.stride, warmup=a.warmup_bars)
+
+    if getattr(a, "horizon_model", False):
+        a.scale_col, a.weight_col = "exp_move_h", "horizon_min"
+        z = prepare_target(tbl, features, drop_flat=a.drop_flat, label_col="fr_slot", scale_col="exp_move_h",
+                           extra_cols=("horizon_min", "minutes_to_close"))
+    else:
+        z = prepare_target(tbl, features, drop_flat=a.drop_flat)
+    res, deploy = run_target(z, list(features), a)
+    if a.ab and a.feature_set == "v2" and not getattr(a, "horizon_model", False):
+        base_args = argparse.Namespace(**{**vars(a), "target_mode": "sign"})
+        res_b, _ = run_target(z, list(FEATURES_5M), base_args, evaluate_only=True)
+        res["ab_baseline_v1_features_sign_target"] = {k: res_b.get(k) for k in (
+            "holdout_auc", "holdout_brier", "holdout_auc_by_time_left", "holdout_return_ic", "holdout_sign_agreement",
+            "holdout_p_range", "holdout_trading", "verdict")}
     joblib.dump({"close": deploy}, out / "candidate_bundle.joblib")
     (out / "training_report.json").write_text(json.dumps({"data": rep_a, "table_rows": int(len(tbl)), "coverage": coverage_report(tbl),
                                                           "result": res}, indent=2, default=str))
