@@ -58,3 +58,14 @@ jobs:
             args+=(--market-window)
           fi
           python -u market_news_pit_collector.py "${args[@]}"
+
+      - name: Refresh daily_context.parquet with live news for intraday models
+        if: success()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if [ -s /tmp/Indian_Market_Research/processed/live_news/website_news_pit_2026.parquet ]; then
+            python -u build_daily_context.py --drive-root /tmp/Indian_Market_Research --from-drive --upload
+          else
+            echo "SKIP_DAILY_CONTEXT_REFRESH: collector skipped outside trading window"
+          fi

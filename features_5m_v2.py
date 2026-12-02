@@ -131,30 +131,53 @@ def shift_trade_date_to_valid_from(ctx: pd.DataFrame) -> pd.DataFrame:
 
 
 def discover_ctx_columns(frames, min_share: float = 0.2, include: list[str] | None = None) -> list[str]:
-    """Prefixed numeric context columns with at least ``min_share`` non-null rows in their own table.
+    """Prefixed numeric context columns with at least ``min_share`` non-null rows in their active scope.
 
-    ``include`` (names with or without the ``ctx_`` prefix) restricts the result; an empty list means every column."""
+    Global columns (on ``symbol == '*'`` rows) and stock columns (on per-symbol rows) are evaluated against their own
+    row subsets so global cues are not diluted by 500x per-symbol rows. When ``include`` explicitly lists columns,
+    ``min_share`` is checked over that column's active window (from its first non-null row onward) so recently-started
+    live news archives are preserved alongside multi-year cues.
+    """
     if frames is None:
         return []
     if isinstance(frames, pd.DataFrame):
         frames = [frames]
+    want = {i if i.startswith("ctx_") else f"ctx_{i}" for i in (x.strip() for x in include) if i} if include else None
     names: list[str] = []
     for f in frames:
         if f is None or len(f) == 0:
             continue
         lower = {str(c).strip().lower(): c for c in f.columns}
         skip = {lower.get(k) for k in ("date", "valid_from", "trade_date", "symbol")} - {None}
+        sc = lower.get("symbol")
+        if sc is not None:
+            sym = f[sc].astype(str).str.upper().str.strip()
+            is_glob = sym.isin(["*", "", "ALL", "NAN", "NONE"])
+        else:
+            is_glob = pd.Series(True, index=f.index)
         for c in f.columns:
             if c in skip:
                 continue
+            n = c if str(c).startswith("ctx_") else f"ctx_{c}"
+            if want is not None and n not in want:
+                continue
             v = pd.to_numeric(f[c], errors="coerce")
-            if v.notna().mean() >= min_share:
-                n = c if str(c).startswith("ctx_") else f"ctx_{c}"
-                if n not in names:
-                    names.append(n)
-    if include:
-        want = {i if i.startswith("ctx_") else f"ctx_{i}" for i in (x.strip() for x in include)}
-        names = [n for n in names if n in want]
+            shares = [float(v.notna().mean())]
+            if is_glob.any():
+                shares.append(float(v[is_glob].notna().mean()))
+            if (~is_glob).any():
+                shares.append(float(v[~is_glob].notna().mean()))
+            if want is not None and v.notna().any():
+                sub = v.loc[v.first_valid_index():]
+                shares.append(float(sub.notna().mean()))
+                if is_glob.any() and v[is_glob].notna().any():
+                    sg = v[is_glob]
+                    shares.append(float(sg.loc[sg.first_valid_index():].notna().mean()))
+                if (~is_glob).any() and v[~is_glob].notna().any():
+                    ss = v[~is_glob]
+                    shares.append(float(ss.loc[ss.first_valid_index():].notna().mean()))
+            if max(shares) >= min_share and n not in names:
+                names.append(n)
     return names
 
 

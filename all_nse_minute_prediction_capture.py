@@ -1900,27 +1900,37 @@ class AllNSEMinutePredictor:
             import daily_context as daily_ctx
 
             day = decision_minute.date()
-            if getattr(self, "_daily_ctx_day", None) != day or getattr(self, "_daily_ctx_raw", None) is None:
+            now_mono = time.monotonic()
+            stale = (now_mono - float(getattr(self, "_daily_ctx_fetched_at", 0.0) or 0.0)) >= 900.0
+            if getattr(self, "_daily_ctx_day", None) != day or getattr(self, "_daily_ctx_raw", None) is None or stale:
                 import all_nse_intraday_model as model
 
                 path = self.root / "daily_context.parquet"
                 staging = path.with_suffix(".download")
                 staging.unlink(missing_ok=True)
-                model._drive_download(daily_ctx.CONTEXT_REMOTE, staging)
-                if not staging.is_file() or staging.stat().st_size == 0:
-                    raise RuntimeError("daily context download was empty")
-                staging.replace(path)
-                self._daily_ctx_raw = pd.read_parquet(path)
-                self._daily_ctx_day = day
+                try:
+                    model._drive_download(daily_ctx.CONTEXT_REMOTE, staging)
+                    if not staging.is_file() or staging.stat().st_size == 0:
+                        raise RuntimeError("daily context download was empty")
+                    staging.replace(path)
+                    self._daily_ctx_raw = pd.read_parquet(path)
+                    self._daily_ctx_day = day
+                    self._daily_ctx_fetched_at = now_mono
+                except Exception as dl_exc:  # noqa: BLE001 - keep existing same-day copy if transient refresh fails
+                    self._daily_ctx_error = f"{type(dl_exc).__name__}: {str(dl_exc)[:160]}"
+                    if getattr(self, "_daily_ctx_raw", None) is None:
+                        return fno_context
             glob, per_symbol = daily_ctx.latest_completed_context(self._daily_ctx_raw, day)
         except Exception as exc:  # noqa: BLE001
             self._daily_ctx_error = f"{type(exc).__name__}: {str(exc)[:160]}"
             return fno_context
         merged = {symbol: dict(values) for symbol, values in fno_context.items()}
+        clean_glob = {k: v for k, v in glob.items() if v is not None and np.isfinite(float(v))}
         for symbol in symbols:
             entry = merged.setdefault(str(symbol), {})
-            entry.update(glob)
-            entry.update(per_symbol.get(str(symbol).upper(), {}))
+            entry.update(clean_glob)
+            sym_ctx = per_symbol.get(str(symbol).upper(), {})
+            entry.update({k: v for k, v in sym_ctx.items() if v is not None and np.isfinite(float(v))})
         return merged
 
     def _load_completed_fno_context(

@@ -624,7 +624,7 @@ def _cached_drive_raw_parquet(remote_parts: tuple[str, ...]) -> pd.DataFrame | N
         return None
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def _cached_v2_auxiliary_context() -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
     """Optional F&O + daily_context tables used by v2 horizon bundles."""
     ctx_df = _cached_drive_raw_parquet(("production_data", "nse_official", "context", "daily_context.parquet"))
