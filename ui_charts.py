@@ -655,3 +655,84 @@ def build_realised_equity_curve_chart(
         .configure_axis(gridColor="#e2e8f0", gridOpacity=0.55, domainColor="#cbd5e1")
         .configure_view(strokeWidth=0)
     )
+
+
+def build_daily_history_chart(
+    history_rows: list[dict[str, Any]] | None,
+) -> alt.Chart | None:
+    """Plot daily net balance/equity trajectory and daily P&L bars across trading days."""
+    if not history_rows:
+        return None
+    records = []
+    for item in history_rows:
+        day = str(item.get("trading_date") or "").strip()[:10]
+        if not day:
+            continue
+        equity = pd.to_numeric(item.get("ending_equity"), errors="coerce")
+        daily_pnl = pd.to_numeric(item.get("daily_pnl"), errors="coerce")
+        total_pnl = pd.to_numeric(item.get("total_pnl"), errors="coerce")
+        starting_cap = pd.to_numeric(item.get("starting_capital"), errors="coerce")
+        if pd.isna(equity):
+            continue
+        dpnl = float(daily_pnl) if pd.notna(daily_pnl) else 0.0
+        records.append(
+            {
+                "trading_date": day,
+                "ending_equity": round(float(equity), 2),
+                "starting_capital": round(float(starting_cap), 2) if pd.notna(starting_cap) else round(float(equity), 2),
+                "daily_pnl": round(dpnl, 2),
+                "total_pnl": round(float(total_pnl), 2) if pd.notna(total_pnl) else 0.0,
+                "trades_count": int(item.get("trades_count") or 0),
+                "pnl_dir": "Gain" if dpnl >= 0 else "Loss",
+            }
+        )
+    if not records:
+        return None
+
+    df = pd.DataFrame(records).sort_values("trading_date").reset_index(drop=True)
+    equity_area = (
+        alt.Chart(df)
+        .mark_area(
+            line={"color": "#0f766e", "width": 2.4},
+            color="#0f766e",
+            opacity=0.16,
+            point={"color": "#0f766e", "size": 52},
+        )
+        .encode(
+            x=alt.X("trading_date:N", title=None, sort=None, axis=alt.Axis(labelAngle=-25)),
+            y=alt.Y("ending_equity:Q", title="Ending Balance (₹)", scale=alt.Scale(zero=False)),
+            tooltip=[
+                alt.Tooltip("trading_date:N", title="Date (IST)"),
+                alt.Tooltip("ending_equity:Q", title="Balance / Equity (₹)", format=",.2f"),
+                alt.Tooltip("total_pnl:Q", title="Cumulative P&L (₹)", format="+,.2f"),
+                alt.Tooltip("daily_pnl:Q", title="Day P&L (₹)", format="+,.2f"),
+                alt.Tooltip("trades_count:Q", title="Trades"),
+            ],
+        )
+        .properties(height=190)
+    )
+    pnl_bars = (
+        alt.Chart(df)
+        .mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
+        .encode(
+            x=alt.X("trading_date:N", title="Trading Date (IST)", sort=None, axis=alt.Axis(labelAngle=-25)),
+            y=alt.Y("daily_pnl:Q", title="Daily P&L (₹)"),
+            color=alt.Color(
+                "pnl_dir:N",
+                scale=alt.Scale(domain=["Gain", "Loss"], range=["#10b981", "#ef4444"]),
+                legend=None,
+            ),
+            tooltip=[
+                alt.Tooltip("trading_date:N", title="Date (IST)"),
+                alt.Tooltip("daily_pnl:Q", title="Day P&L (₹)", format="+,.2f"),
+                alt.Tooltip("total_pnl:Q", title="Cumulative P&L (₹)", format="+,.2f"),
+                alt.Tooltip("trades_count:Q", title="Trades"),
+            ],
+        )
+        .properties(height=130)
+    )
+    return (
+        alt.vconcat(equity_area, pnl_bars, spacing=8)
+        .configure_axis(gridColor="#e2e8f0", gridOpacity=0.55, domainColor="#cbd5e1", labelColor="#475569")
+        .configure_view(strokeWidth=0)
+    )

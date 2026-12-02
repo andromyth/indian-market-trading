@@ -831,3 +831,282 @@ def test_legacy_account_migration_adds_5x_intraday_margin_column(tmp_path, monke
         "DELIVERY": 1.0,
         "LEGACY": 1.0,
     }
+
+
+def test_daily_history_consolidates_multi_day_trades_and_mark_to_market(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper.sqlite3"))
+    day1_ts = "2026-11-28T10:15:00+05:30"
+    day3_ts = "2026-11-30T14:20:00+05:30"
+    monkeypatch.setattr(paper, "_now_ist", lambda: day1_ts)
+    monkeypatch.setattr(paper, "_today_ist", lambda: "2026-11-28")
+    paper.init_db()
+    paper.create_account(100_000, fee_bps=0, slippage_bps=0, intraday_margin_multiplier=5.0)
+    account = paper.get_account()
+
+    paper.place_order("SBIN", "BUY", 50, 100, account, segment="INTRADAY")
+    paper.place_order("SBIN", "SELL", 50, 104, account, segment="INTRADAY")
+    paper.place_order("RELIANCE", "BUY", 10, 1000, account, segment="DELIVERY")
+
+    day1_rows = paper.consolidate_daily_history(
+        market_prices={"RELIANCE": 1020.0},
+        as_of_date="2026-11-28",
+        sync_drive=False,
+    )
+    assert [r["trading_date"] for r in day1_rows] == ["2026-11-28"]
+    d1 = day1_rows[0]
+    assert d1["valuation_source"] == "LIVE_MARK"
+    assert d1["trades_count"] == 3
+    assert d1["buy_count"] == 2
+    assert d1["sell_count"] == 1
+    assert d1["cumulative_realised_pnl"] == pytest.approx(200.0, abs=30.0)
+    assert d1["unrealised_pnl"] > 0
+    expected_d1_equity = d1["ending_equity"]
+    expected_d1_total_pnl = d1["total_pnl"]
+
+    # Day 2: no trades, only live quote fetch -> Day 1 LIVE_MARK must stay intact
+    monkeypatch.setattr(paper, "_today_ist", lambda: "2026-11-29")
+    paper.consolidate_daily_history(
+        market_prices={"RELIANCE": 1050.0},
+        as_of_date="2026-11-29",
+        sync_drive=False,
+    )
+    combined_d2 = paper.get_daily_history("COMBINED", consolidate=False)
+    by_date = {r["trading_date"]: r for r in combined_d2}
+    assert by_date["2026-11-28"]["ending_equity"] == pytest.approx(expected_d1_equity)
+    assert by_date["2026-11-29"]["trades_count"] == 0
+    assert by_date["2026-11-29"]["opening_equity"] == pytest.approx(expected_d1_equity)
+    assert by_date["2026-11-29"]["daily_pnl"] == pytest.approx(300.0)
+    assert by_date["2026-11-29"]["total_pnl"] == pytest.approx(expected_d1_total_pnl + 300.0)
+
+    # Day 3: sell RELIANCE @ 1040 -> close position and lock realised P&L
+    monkeypatch.setattr(paper, "_now_ist", lambda: day3_ts)
+    monkeypatch.setattr(paper, "_today_ist", lambda: "2026-11-30")
+    paper.place_order("RELIANCE", "SELL", 10, 1040, account, segment="DELIVERY")
+    paper.consolidate_daily_history(
+        market_prices={"RELIANCE": 1040.0},
+        as_of_date="2026-11-30",
+        sync_drive=False,
+    )
+    combined_d3 = paper.get_daily_history("COMBINED", consolidate=False)
+    by_date = {r["trading_date"]: r for r in combined_d3}
+    assert by_date["2026-11-30"]["open_positions_count"] == 0
+    assert by_date["2026-11-30"]["unrealised_pnl"] == pytest.approx(0.0)
+    assert sum(r["daily_pnl"] for r in combined_d3) == pytest.approx(by_date["2026-11-30"]["total_pnl"])
+    assert sum(r["daily_realised_pnl"] for r in combined_d3) == pytest.approx(
+        by_date["2026-11-30"]["cumulative_realised_pnl"]
+    )
+    intraday_hist = paper.get_daily_history("INTRADAY", consolidate=False)
+    delivery_hist = paper.get_daily_history("DELIVERY", consolidate=False)
+    assert len(intraday_hist) == 3
+    assert len(delivery_hist) == 3
+
+
+def test_book_cap_adjustment_preserves_daily_pnl_and_updates_memory_json(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper.sqlite3"))
+    paper.init_db()
+    paper.create_account(100_000, fee_bps=0, slippage_bps=0)
+    account = paper.get_account()
+    paper.place_order("SBIN", "BUY", 10, 100, account, segment="INTRADAY")
+    paper.place_order("SBIN", "SELL", 10, 110, account, segment="INTRADAY")
+
+    before = paper.get_daily_history("COMBINED", consolidate=False)[0]
+    paper.adjust_book_capital("INTRADAY", 5_000)
+    after = paper.get_daily_history("COMBINED", consolidate=False)[0]
+
+    assert after["starting_capital"] == pytest.approx(105_000.0)
+    assert after["ending_equity"] == pytest.approx(before["ending_equity"] + 5_000.0)
+    assert after["daily_pnl"] == pytest.approx(before["daily_pnl"])
+    assert after["total_pnl"] == pytest.approx(before["total_pnl"])
+
+    mem_path = tmp_path / "paper_memory.json"
+    assert mem_path.exists()
+    import json
+    exported = json.loads(mem_path.read_text(encoding="utf-8"))
+    assert exported["schema_version"] == paper.MEMORY_SCHEMA_VERSION
+    assert len(exported["fills"]) == 2
+    assert len(exported["daily_history"]) >= 4
+
+
+def test_account_memory_restores_from_local_json_and_google_drive_after_sqlite_wipe(tmp_path, monkeypatch):
+    db_path = tmp_path / "paper.sqlite3"
+    mem_path = tmp_path / "paper_memory.json"
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(db_path))
+
+    # Fake Google Drive store in memory
+    remote_files: dict[str, bytes] = {}
+    import persistent_store
+
+    class FakeDriveStore:
+        root_id = "root"
+        service = object()
+
+        def _find_child(self, parent, name, mime_type=None):
+            if mime_type == "application/vnd.google-apps.folder":
+                return {"id": f"dir:{name}", "name": name}
+            if name == "paper_trading_memory.json" and paper.REMOTE_MEMORY_PATH in remote_files:
+                return {"id": "file:memory", "name": name}
+            return None
+
+        def upload_or_update(self, local_path, remote_relative_path, mime_type="application/json"):
+            remote_files[remote_relative_path] = local_path.read_bytes()
+            return {"status": "OK", "remote_path": remote_relative_path}
+
+    def fake_download(service, file_id, destination, operation):
+        destination.write_bytes(remote_files[paper.REMOTE_MEMORY_PATH])
+        return destination
+
+    monkeypatch.setattr(persistent_store, "GoogleDriveStore", FakeDriveStore)
+    monkeypatch.setattr(persistent_store, "download_drive_file_with_retry", fake_download)
+    monkeypatch.setattr(persistent_store, "gdrive_config", lambda: {"configured": True})
+
+    paper.init_db()
+    paper.create_account(100_000, fee_bps=0, slippage_bps=0)
+    account = paper.get_account()
+    paper.place_order("SBIN", "BUY", 10, 100, account, segment="INTRADAY")
+    sync_out = paper.sync_account_memory(sync_drive=True)
+    assert sync_out["persist"]["drive_synced"] is True
+    assert paper.REMOTE_MEMORY_PATH in remote_files
+
+    # Wipe SQLite only -> local JSON restores full memory
+    db_path.unlink()
+    restored_local = paper.get_account_memory(sync_drive=False)
+    assert restored_local["account"]["initial_cash"] == pytest.approx(100_000.0)
+    assert restored_local["fills_count"] == 1
+    assert restored_local["days_recorded"] >= 1
+
+    # Wipe BOTH SQLite and local JSON -> Google Drive restores full memory
+    db_path.unlink()
+    mem_path.unlink()
+    hydrate_res = paper.hydrate_account_memory(force=True, sync_drive=True)
+    assert hydrate_res["hydrated"] is True
+    assert hydrate_res["source"] == "drive"
+    restored_drive = paper.get_account_memory(hydrate=False, sync_drive=False)
+    assert restored_drive["fills_count"] == 1
+    assert restored_drive["daily_history"][0]["trades_count"] == 1
+
+
+def test_reset_account_clears_history_and_blocks_stale_remote_resurrection(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper.sqlite3"))
+    monkeypatch.setattr(paper, "_now_ist", lambda: "2026-12-01T10:00:00+05:30")
+    paper.init_db()
+    paper.create_account(100_000, fee_bps=0, slippage_bps=0)
+    paper.place_order("SBIN", "BUY", 10, 100, paper.get_account(), segment="INTRADAY")
+    old_snapshot = paper.export_account_memory()
+
+    monkeypatch.setattr(paper, "_now_ist", lambda: "2026-12-02T09:15:00+05:30")
+    paper.reset_account(50_000)
+
+    assert paper.list_fills() == []
+    history = paper.get_daily_history("COMBINED", consolidate=False)
+    assert len(history) == 1
+    assert history[0]["starting_capital"] == pytest.approx(50_000.0)
+    assert history[0]["trades_count"] == 0
+
+    res = paper.import_account_memory(old_snapshot, mode="merge_if_newer")
+    assert res["imported"] is False
+    assert res["reason"] == "LOCAL_RESET_NEWER"
+    assert paper.list_fills() == []
+
+
+def test_init_db_backfills_daily_history_for_legacy_sqlite_fills(tmp_path, monkeypatch):
+    import sqlite3
+
+    db_path = tmp_path / "paper.sqlite3"
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(db_path))
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            """CREATE TABLE paper_account (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                initial_cash REAL NOT NULL,
+                fee_bps REAL NOT NULL,
+                slippage_bps REAL NOT NULL,
+                created_at TEXT NOT NULL
+            )"""
+        )
+        connection.execute(
+            "INSERT INTO paper_account VALUES (1, 10000, 0, 0, '2026-11-01T09:00:00+05:30')"
+        )
+        connection.execute(
+            """CREATE TABLE paper_fills (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_ist TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                quantity INTEGER NOT NULL,
+                reference_price REAL NOT NULL,
+                fill_price REAL NOT NULL,
+                gross REAL NOT NULL,
+                charges REAL NOT NULL
+            )"""
+        )
+        connection.execute(
+            """INSERT INTO paper_fills(
+                timestamp_ist, symbol, side, quantity, reference_price, fill_price, gross, charges
+            ) VALUES ('2026-11-02T10:00:00+05:30', 'SBIN', 'BUY', 5, 100, 100, 500, 0)"""
+        )
+        connection.execute(
+            """INSERT INTO paper_fills(
+                timestamp_ist, symbol, side, quantity, reference_price, fill_price, gross, charges
+            ) VALUES ('2026-11-03T14:00:00+05:30', 'SBIN', 'SELL', 5, 120, 120, 600, 0)"""
+        )
+
+    paper.init_db()
+    history = paper.get_daily_history("COMBINED", consolidate=False)
+    dates = {row["trading_date"]: row for row in history}
+    assert "2026-11-01" in dates
+    assert "2026-11-02" in dates
+    assert "2026-11-03" in dates
+    assert dates["2026-11-03"]["cumulative_realised_pnl"] == pytest.approx(100.0)
+    assert dates["2026-11-03"]["ending_equity"] == pytest.approx(10_100.0)
+
+
+def test_execute_position_action_handles_square_off_reverse_exit_and_short_cover(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper.sqlite3"))
+    paper.init_db()
+    paper.create_account(100_000, fee_bps=0, slippage_bps=0, intraday_margin_multiplier=5.0)
+    account = paper.get_account()
+
+    # Open LONG 10 SBIN
+    paper.place_order("SBIN", "BUY", 10, 100, account, segment="INTRADAY")
+    fresh_sbin = {"symbol": "SBIN", "price": 110.0, "price_fresh": True, "source": "NSE", "quote_timestamp": "2026-12-02T14:00:00+05:30"}
+
+    # 1. Reverse LONG 10 -> SHORT 10
+    rev = paper.execute_position_action(
+        "SBIN", 10, action="reverse", account=account, segment="INTRADAY", snapshot=fresh_sbin
+    )
+    assert rev["executed"] is True
+    assert rev["side"] == "SELL"
+    assert rev["quantity"] == 20
+    state = paper.calculate_segmented_portfolio(
+        account["initial_cash"], paper.list_fills(), segment_capitals=paper._segment_capitals_from_account(account)
+    )
+    assert state["segments"]["INTRADAY"]["positions"]["SBIN"]["quantity"] == -10
+
+    # 2. Exit SHORT 10 (must BUY 10 to cover, not SELL 10!)
+    exit_res = paper.execute_position_action(
+        "SBIN", -10, action="exit", account=account, segment="INTRADAY",
+        snapshot_loader=lambda sym, rev_id, intra: {"symbol": "SBIN", "price": 105.0, "price_fresh": True, "source": "NSE"},
+    )
+    assert exit_res["executed"] is True
+    assert exit_res["side"] == "BUY"
+    assert exit_res["quantity"] == 10
+    state_after = paper.calculate_segmented_portfolio(
+        account["initial_cash"], paper.list_fills(), segment_capitals=paper._segment_capitals_from_account(account)
+    )
+    assert "SBIN" not in state_after["segments"]["INTRADAY"]["positions"]
+
+    # 3. Stale quote without override falls back to prefill metadata; allow_stale executes Square off
+    paper.place_order("IDEA", "BUY", 5, 50, account, segment="INTRADAY")
+    stale_idea = {"symbol": "IDEA", "price": 52.0, "price_fresh": False, "source": "YFINANCE"}
+    prefill_only = paper.execute_position_action(
+        "IDEA", 5, action="square_off", account=account, segment="INTRADAY", snapshot=stale_idea, allow_stale=False
+    )
+    assert prefill_only["executed"] is False
+    assert prefill_only["side"] == "SELL"
+    assert prefill_only["quantity"] == 5
+
+    sq_stale = paper.execute_position_action(
+        "IDEA", 5, action="square_off", account=account, segment="INTRADAY", snapshot=stale_idea, allow_stale=True
+    )
+    assert sq_stale["executed"] is True
+    assert sq_stale["fill"]["fill_price"] == pytest.approx(52.0)

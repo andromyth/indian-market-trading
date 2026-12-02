@@ -78,6 +78,15 @@ def test_breadth_buzz_and_portfolio_charts_serialize_cleanly():
     )
     assert curve is not None and "mark" in curve.to_dict()
 
+    assert ui_charts.build_daily_history_chart([]) is None
+    daily_chart = ui_charts.build_daily_history_chart(
+        [
+            {"trading_date": "2026-11-28", "ending_equity": 100250.0, "starting_capital": 100000.0, "daily_pnl": 250.0, "total_pnl": 250.0, "trades_count": 2},
+            {"trading_date": "2026-11-29", "ending_equity": 100100.0, "starting_capital": 100000.0, "daily_pnl": -150.0, "total_pnl": 100.0, "trades_count": 1},
+        ]
+    )
+    assert daily_chart is not None and "vconcat" in daily_chart.to_dict()
+
 
 def test_app_has_no_clutter_or_1m_regressions():
     from pathlib import Path

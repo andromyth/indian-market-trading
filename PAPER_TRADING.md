@@ -35,14 +35,19 @@ The Intraday prediction is a same-session 15:30 IST close forecast, refreshed by
 
 Brokerage is an editable estimate and is not asserted to match a particular broker's tariff, per-order cap or free-delivery rules. DP/depository charges, auto square-off fees, penalties, borrow fees, and other broker-specific items are not modelled. Entry charges are included in open-position cost basis; exit charges are deducted from realised P&L when shares are closed. Short-margin percentages are illustrative simulator assumptions, not exchange, SEBI or broker requirements. The MVP does not model order-book depth, queue priority, partial fills, borrow availability/fees, corporate-action recalls or market impact.
 
-## Ledger and persistence
+## Ledger, Daily History Consolidation, and Account Memory
 
-The account, settings, and immutable simulated fills are stored in SQLite, independently of the production prediction and actuals ledgers. Each fill has a `segment` tag (`INTRADAY`, `DELIVERY`, or `LEGACY`). A schema-only migration adds that tag to an existing database; previous untagged rows receive `LEGACY` and remain intact.
+The account, settings, immutable simulated fills, and consolidated daily balance & P&L snapshots (`paper_daily_history`) are stored in SQLite, independently of the production prediction and actuals ledgers. Each fill has a `segment` tag (`INTRADAY`, `DELIVERY`, or `LEGACY`). A schema-only migration adds that tag to an existing database; previous untagged rows receive `LEGACY` and remain intact, and unrecorded fill dates are automatically backfilled into daily history.
 
-Default local path:
+Every IST trading day's consolidated opening balance, ending cash, long market value, short liability, net equity (ending balance), daily/cumulative realised P&L, unrealised P&L, daily/total P&L, turnover, and charges are tracked both per book (`INTRADAY`, `DELIVERY`, `LEGACY`) and `COMBINED`. Whenever a paper trade is executed or the paper trading desk/memory is fetched (`get_account_memory`, `get_daily_history`, `consolidate_daily_history`, or opening the Paper Trading UI), today's daily consolidation is updated and saved to a portable JSON memory snapshot (`data/paper_trading_memory.json` by default, or `PAPER_TRADING_MEMORY_PATH`).
+
+When Google Drive persistence is configured via `persistent_store`, account memory is automatically mirrored to `production_data/paper_trading/paper_trading_memory.json` on execution/updates and hydrated back into SQLite on fresh container starts or refreshes so multi-day balances and P&L history remain durable across ephemeral restarts.
+
+Default local paths:
 
 ```text
 data/paper_trading.sqlite3
+data/paper_trading_memory.json
 ```
 
 Set `PAPER_TRADING_DB_PATH` to a mounted persistent path when the hosting filesystem is ephemeral, for example:

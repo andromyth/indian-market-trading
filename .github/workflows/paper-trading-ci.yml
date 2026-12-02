@@ -8,6 +8,7 @@ on:
     paths:
       - "app.py"
       - "paper_trading.py"
+      - "ui_charts.py"
       - "tests/test_paper_trading.py"
       - ".github/workflows/paper-trading-ci.yml"
   pull_request:
@@ -16,6 +17,7 @@ on:
     paths:
       - "app.py"
       - "paper_trading.py"
+      - "ui_charts.py"
       - "tests/test_paper_trading.py"
       - ".github/workflows/paper-trading-ci.yml"
   workflow_dispatch:
@@ -37,6 +39,6 @@ jobs:
       - name: Install focused test dependencies
         run: python -m pip install --upgrade pip pandas streamlit pytest
       - name: Compile application and simulator
-        run: python -m compileall -q app.py paper_trading.py
+        run: python -m compileall -q app.py paper_trading.py ui_charts.py
       - name: Run paper-trading tests
         run: python -m pytest -q tests/test_paper_trading.py

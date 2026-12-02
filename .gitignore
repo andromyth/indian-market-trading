@@ -10,8 +10,9 @@ google_drive_oauth_token.json
 client_secret*.json
 oauth_client_secret*.json
 
-# Local paper-trading account and SQLite WAL files
+# Local paper-trading account, SQLite WAL files, and JSON memory backup
 data/paper_trading.sqlite3*
+data/paper_trading_memory.json*
 
 # Python bytecode and test caches
 __pycache__/

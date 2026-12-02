@@ -5,10 +5,12 @@ The ledger records simulated fills in SQLite. It never submits broker orders.
 from __future__ import annotations
 
 import html
+import json
 import math
 import os
 import re
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
@@ -19,6 +21,7 @@ import pandas as pd
 import streamlit as st
 
 from ui_charts import (
+    build_daily_history_chart,
     build_delivery_candlestick_forecast_chart,
     build_intraday_price_chart,
     build_portfolio_allocation_chart,
@@ -43,6 +46,9 @@ DEFAULT_INTRADAY_MARGIN_MULTIPLIER = 5.0
 MAX_INTRADAY_MARGIN_MULTIPLIER = 5.0
 INTRADAY_MARGIN_OPTIONS = (1.0, 2.0, 3.0, 4.0, 5.0)
 TRADING_SEGMENTS = ("INTRADAY", "DELIVERY", "LEGACY")
+DAILY_HISTORY_SEGMENTS = ("COMBINED", "INTRADAY", "DELIVERY", "LEGACY")
+REMOTE_MEMORY_PATH = "production_data/paper_trading/paper_trading_memory.json"
+MEMORY_SCHEMA_VERSION = "paper-account-memory-v1"
 BOOK_CAP_COLUMNS = {
     "INTRADAY": "intraday_initial_cash",
     "DELIVERY": "delivery_initial_cash",
@@ -55,6 +61,77 @@ def _database_path() -> Path:
     path = Path(configured) if configured else Path(__file__).resolve().parent / "data" / "paper_trading.sqlite3"
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _memory_snapshot_path() -> Path:
+    configured = os.getenv("PAPER_TRADING_MEMORY_PATH", "").strip()
+    if configured:
+        path = Path(configured)
+    else:
+        db_path = _database_path()
+        path = db_path.with_name(f"{db_path.stem}_memory.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _drive_sync_enabled(sync_drive: bool | None = None) -> bool:
+    if sync_drive is False:
+        return False
+    if sync_drive is True:
+        return True
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return False
+    flag = os.getenv("PAPER_TRADING_DRIVE_SYNC", "").strip().lower()
+    if flag in {"0", "false", "no", "off"}:
+        return False
+    try:
+        from persistent_store import gdrive_config
+
+        return bool(gdrive_config().get("configured"))
+    except Exception:
+        return False
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True, default=str)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def _today_ist() -> str:
+    return datetime.now(IST).strftime("%Y-%m-%d")
+
+
+def _extract_ist_date(value: object) -> str | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        return raw
+    try:
+        parsed = datetime.fromisoformat(raw)
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(IST)
+        return parsed.strftime("%Y-%m-%d")
+    except Exception:
+        pass
+    try:
+        ts = pd.Timestamp(raw)
+        if pd.isna(ts):
+            return None
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert(IST)
+        return ts.strftime("%Y-%m-%d")
+    except Exception:
+        return None
 
 
 def _connect() -> sqlite3.Connection:
@@ -331,11 +408,716 @@ def init_db() -> None:
                     (int(row["id"]),),
                 )
 
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS paper_daily_history (
+                trading_date TEXT NOT NULL,
+                segment TEXT NOT NULL CHECK (segment IN ('COMBINED', 'INTRADAY', 'DELIVERY', 'LEGACY')),
+                starting_capital REAL NOT NULL,
+                opening_equity REAL NOT NULL,
+                ending_cash REAL NOT NULL,
+                long_market_value REAL NOT NULL,
+                short_liability REAL NOT NULL,
+                ending_equity REAL NOT NULL,
+                available_cash REAL NOT NULL,
+                daily_realised_pnl REAL NOT NULL,
+                cumulative_realised_pnl REAL NOT NULL,
+                unrealised_pnl REAL NOT NULL,
+                daily_pnl REAL NOT NULL,
+                total_pnl REAL NOT NULL,
+                day_turnover REAL NOT NULL,
+                day_charges REAL NOT NULL,
+                cumulative_charges REAL NOT NULL,
+                trades_count INTEGER NOT NULL,
+                buy_count INTEGER NOT NULL,
+                sell_count INTEGER NOT NULL,
+                open_positions_count INTEGER NOT NULL,
+                valuation_source TEXT NOT NULL DEFAULT '',
+                updated_at_ist TEXT NOT NULL,
+                PRIMARY KEY (trading_date, segment)
+            )
+            """
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_paper_daily_history_seg_date ON paper_daily_history(segment, trading_date)"
+        )
+        has_account = connection.execute("SELECT 1 FROM paper_account WHERE id = 1").fetchone() is not None
+        has_history = connection.execute("SELECT 1 FROM paper_daily_history LIMIT 1").fetchone() is not None
+        if has_account and not has_history:
+            _consolidate_daily_history_conn(connection)
 
-def get_account() -> dict | None:
+
+_DAILY_HISTORY_UPSERT_SQL = """
+INSERT INTO paper_daily_history (
+    trading_date, segment, starting_capital, opening_equity,
+    ending_cash, long_market_value, short_liability, ending_equity,
+    available_cash, daily_realised_pnl, cumulative_realised_pnl,
+    unrealised_pnl, daily_pnl, total_pnl, day_turnover, day_charges,
+    cumulative_charges, trades_count, buy_count, sell_count,
+    open_positions_count, valuation_source, updated_at_ist
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(trading_date, segment) DO UPDATE SET
+    starting_capital = excluded.starting_capital,
+    opening_equity = excluded.opening_equity,
+    ending_cash = excluded.ending_cash,
+    long_market_value = excluded.long_market_value,
+    short_liability = excluded.short_liability,
+    ending_equity = excluded.ending_equity,
+    available_cash = excluded.available_cash,
+    daily_realised_pnl = excluded.daily_realised_pnl,
+    cumulative_realised_pnl = excluded.cumulative_realised_pnl,
+    unrealised_pnl = excluded.unrealised_pnl,
+    daily_pnl = excluded.daily_pnl,
+    total_pnl = excluded.total_pnl,
+    day_turnover = excluded.day_turnover,
+    day_charges = excluded.day_charges,
+    cumulative_charges = excluded.cumulative_charges,
+    trades_count = excluded.trades_count,
+    buy_count = excluded.buy_count,
+    sell_count = excluded.sell_count,
+    open_positions_count = excluded.open_positions_count,
+    valuation_source = excluded.valuation_source,
+    updated_at_ist = excluded.updated_at_ist
+"""
+
+
+def _daily_history_row_params(row: dict) -> tuple:
+    return (
+        str(row["trading_date"]),
+        str(row["segment"]),
+        float(row["starting_capital"]),
+        float(row["opening_equity"]),
+        float(row["ending_cash"]),
+        float(row["long_market_value"]),
+        float(row["short_liability"]),
+        float(row["ending_equity"]),
+        float(row["available_cash"]),
+        float(row["daily_realised_pnl"]),
+        float(row["cumulative_realised_pnl"]),
+        float(row["unrealised_pnl"]),
+        float(row["daily_pnl"]),
+        float(row["total_pnl"]),
+        float(row["day_turnover"]),
+        float(row["day_charges"]),
+        float(row["cumulative_charges"]),
+        int(row["trades_count"]),
+        int(row["buy_count"]),
+        int(row["sell_count"]),
+        int(row["open_positions_count"]),
+        str(row.get("valuation_source") or ""),
+        str(row["updated_at_ist"]),
+    )
+
+
+def _consolidate_daily_history_conn(
+    connection: sqlite3.Connection,
+    market_prices: dict[str, float] | None = None,
+    as_of_date: str | None = None,
+) -> list[dict]:
+    """Consolidate every IST trading day's ending balance, cash, and P&L into memory."""
+    account_row = connection.execute("SELECT * FROM paper_account WHERE id = 1").fetchone()
+    if not account_row:
+        return []
+    account = dict(account_row)
+    initial_cash = float(account["initial_cash"])
+    segment_capitals = _segment_capitals_from_account(account)
+    segment_margins = _segment_margins_from_account(account)
+    target_date = _extract_ist_date(as_of_date) if as_of_date else _today_ist()
+    if not target_date:
+        target_date = _today_ist()
+    now_ist = _now_ist()
+
+    all_fills = [
+        dict(row)
+        for row in connection.execute("SELECT * FROM paper_fills ORDER BY id").fetchall()
+    ]
+    fills_by_date: dict[str, list[dict]] = {}
+    for fill in all_fills:
+        fill_date = _extract_ist_date(fill.get("timestamp_ist")) or target_date
+        if fill_date <= target_date:
+            fills_by_date.setdefault(fill_date, []).append(fill)
+
+    existing_rows = [
+        dict(row)
+        for row in connection.execute(
+            "SELECT * FROM paper_daily_history ORDER BY trading_date, segment"
+        ).fetchall()
+    ]
+    existing_by_key: dict[tuple[str, str], dict] = {
+        (str(row["trading_date"]), str(row["segment"])): row
+        for row in existing_rows
+    }
+
+    candidate_dates: set[str] = {target_date}
+    candidate_dates.update(fills_by_date.keys())
+    for day, _seg in existing_by_key:
+        if day <= target_date:
+            candidate_dates.add(day)
+    created_date = _extract_ist_date(account.get("created_at"))
+    if created_date and created_date <= target_date:
+        candidate_dates.add(created_date)
+
+    live_clean: dict[str, float] = {}
+    if market_prices:
+        for raw_sym, raw_px in market_prices.items():
+            px = _finite_or_none(raw_px)
+            if px is None or px <= 0:
+                continue
+            try:
+                live_clean[normalize_symbol(raw_sym)] = float(px)
+            except ValueError:
+                continue
+
+    cumulative_fills: list[dict] = []
+    last_fill_prices: dict[str, float] = {}
+    cum_charges: dict[str, float] = {seg: 0.0 for seg in DAILY_HISTORY_SEGMENTS}
+    prev_by_seg: dict[str, dict] = {}
+    combined_rows: list[dict] = []
+
+    for date_str in sorted(candidate_dates):
+        day_fills = fills_by_date.get(date_str, [])
+        cumulative_fills.extend(day_fills)
+
+        day_stats: dict[str, dict[str, float | int]] = {
+            seg: {"trades": 0, "buys": 0, "sells": 0, "turnover": 0.0, "charges": 0.0}
+            for seg in DAILY_HISTORY_SEGMENTS
+        }
+        for fill in day_fills:
+            sym = normalize_symbol(fill["symbol"])
+            px = _finite_or_none(fill.get("fill_price"))
+            if px is not None and px > 0:
+                last_fill_prices[sym] = float(px)
+            seg = str(fill.get("segment") or "LEGACY").strip().upper()
+            if seg not in TRADING_SEGMENTS:
+                seg = "LEGACY"
+            side = str(fill.get("side") or "").strip().upper()
+            gross = float(fill.get("gross") or 0.0)
+            charges = float(fill.get("charges") or 0.0)
+            for bucket in (seg, "COMBINED"):
+                day_stats[bucket]["trades"] += 1
+                if side == "BUY":
+                    day_stats[bucket]["buys"] += 1
+                elif side == "SELL":
+                    day_stats[bucket]["sells"] += 1
+                day_stats[bucket]["turnover"] += gross
+                day_stats[bucket]["charges"] += charges
+
+        for seg in DAILY_HISTORY_SEGMENTS:
+            cum_charges[seg] = _money(cum_charges[seg] + float(day_stats[seg]["charges"]))
+
+        existing_complete = (
+            date_str < target_date
+            and all((date_str, seg) in existing_by_key for seg in DAILY_HISTORY_SEGMENTS)
+        )
+        if existing_complete:
+            stored_combined = existing_by_key[(date_str, "COMBINED")]
+            if (
+                int(stored_combined["trades_count"]) == int(day_stats["COMBINED"]["trades"])
+                and abs(float(stored_combined["cumulative_charges"]) - cum_charges["COMBINED"]) <= 0.01
+            ):
+                for seg in DAILY_HISTORY_SEGMENTS:
+                    preserved = dict(existing_by_key[(date_str, seg)])
+                    prev = prev_by_seg.get(seg)
+                    expected_open = (
+                        _money(float(prev["ending_equity"]))
+                        if prev is not None
+                        else _money(float(preserved["starting_capital"]))
+                    )
+                    expected_daily_realised = (
+                        _money(float(preserved["cumulative_realised_pnl"]) - float(prev["cumulative_realised_pnl"]))
+                        if prev is not None
+                        else _money(float(preserved["cumulative_realised_pnl"]))
+                    )
+                    expected_daily_pnl = (
+                        _money(float(preserved["total_pnl"]) - float(prev["total_pnl"]))
+                        if prev is not None
+                        else _money(float(preserved["total_pnl"]))
+                    )
+                    if (
+                        abs(float(preserved["opening_equity"]) - expected_open) > 0.005
+                        or abs(float(preserved["daily_realised_pnl"]) - expected_daily_realised) > 0.005
+                        or abs(float(preserved["daily_pnl"]) - expected_daily_pnl) > 0.005
+                    ):
+                        preserved["opening_equity"] = expected_open
+                        preserved["daily_realised_pnl"] = expected_daily_realised
+                        preserved["daily_pnl"] = expected_daily_pnl
+                        preserved["updated_at_ist"] = now_ist
+                        connection.execute(_DAILY_HISTORY_UPSERT_SQL, _daily_history_row_params(preserved))
+                    prev_by_seg[seg] = preserved
+                    if seg == "COMBINED":
+                        combined_rows.append(preserved)
+                continue
+
+        if date_str == target_date and market_prices is not None:
+            marks = {**last_fill_prices, **live_clean}
+        else:
+            marks = dict(last_fill_prices)
+
+        portfolio = calculate_segmented_portfolio(
+            initial_cash,
+            cumulative_fills,
+            market_prices=marks,
+            segment_capitals=segment_capitals,
+            segment_margins=segment_margins,
+        )
+        open_symbols = {
+            sym
+            for seg in TRADING_SEGMENTS
+            for sym in portfolio["segments"][seg]["positions"]
+        }
+        if date_str == target_date and market_prices is not None:
+            if not open_symbols or open_symbols.issubset(live_clean.keys()):
+                valuation_source = "LIVE_MARK"
+            elif open_symbols.intersection(live_clean.keys()):
+                valuation_source = "PARTIAL_LIVE_MARK"
+            else:
+                valuation_source = "FILL_PRICE_REPLAY"
+        else:
+            valuation_source = "FILL_PRICE_REPLAY"
+
+        for seg in DAILY_HISTORY_SEGMENTS:
+            if seg == "COMBINED":
+                snap = portfolio
+                start_cap = _money(initial_cash)
+                open_pos_count = sum(
+                    len(portfolio["segments"][book]["positions"])
+                    for book in TRADING_SEGMENTS
+                )
+            else:
+                snap = portfolio["segments"][seg]
+                start_cap = _money(segment_capitals[seg])
+                open_pos_count = len(snap["positions"])
+
+            cum_realised = _money(float(snap["realised_pnl"]))
+            unrealised = _money(float(snap["unrealised_pnl"]))
+            total_pnl = _money(cum_realised + unrealised)
+            prev = prev_by_seg.get(seg)
+            opening_equity = _money(float(prev["ending_equity"])) if prev is not None else start_cap
+            daily_realised = (
+                _money(cum_realised - float(prev["cumulative_realised_pnl"]))
+                if prev is not None
+                else cum_realised
+            )
+            daily_pnl = (
+                _money(total_pnl - float(prev["total_pnl"]))
+                if prev is not None
+                else total_pnl
+            )
+            stats = day_stats[seg]
+            row_dict = {
+                "trading_date": date_str,
+                "segment": seg,
+                "starting_capital": start_cap,
+                "opening_equity": opening_equity,
+                "ending_cash": _money(float(snap["cash"])),
+                "long_market_value": _money(float(snap["long_market_value"])),
+                "short_liability": _money(float(snap["short_liability"])),
+                "ending_equity": _money(float(snap["equity"])),
+                "available_cash": _money(float(snap["available_cash"])),
+                "daily_realised_pnl": daily_realised,
+                "cumulative_realised_pnl": cum_realised,
+                "unrealised_pnl": unrealised,
+                "daily_pnl": daily_pnl,
+                "total_pnl": total_pnl,
+                "day_turnover": _money(float(stats["turnover"])),
+                "day_charges": _money(float(stats["charges"])),
+                "cumulative_charges": cum_charges[seg],
+                "trades_count": int(stats["trades"]),
+                "buy_count": int(stats["buys"]),
+                "sell_count": int(stats["sells"]),
+                "open_positions_count": int(open_pos_count),
+                "valuation_source": valuation_source,
+                "updated_at_ist": now_ist,
+            }
+            connection.execute(_DAILY_HISTORY_UPSERT_SQL, _daily_history_row_params(row_dict))
+            prev_by_seg[seg] = row_dict
+            if seg == "COMBINED":
+                combined_rows.append(row_dict)
+
+    return combined_rows
+
+
+def _export_account_memory_conn(connection: sqlite3.Connection) -> dict:
+    account_row = connection.execute("SELECT * FROM paper_account WHERE id = 1").fetchone()
+    fills = [
+        dict(row)
+        for row in connection.execute("SELECT * FROM paper_fills ORDER BY id").fetchall()
+    ]
+    daily_history = [
+        dict(row)
+        for row in connection.execute(
+            "SELECT * FROM paper_daily_history ORDER BY trading_date, segment"
+        ).fetchall()
+    ]
+    return {
+        "schema_version": MEMORY_SCHEMA_VERSION,
+        "exported_at_ist": _now_ist(),
+        "account": dict(account_row) if account_row else None,
+        "fills": fills,
+        "daily_history": daily_history,
+    }
+
+
+def export_account_memory() -> dict:
+    """Export the full paper-trading account, fills, and consolidated daily history."""
+    init_db()
+    with _connection() as connection:
+        return _export_account_memory_conn(connection)
+
+
+def _persist_account_memory_snapshot(sync_drive: bool | None = None) -> dict:
+    """Persist local JSON memory and mirror to Google Drive when configured."""
+    payload = export_account_memory()
+    memory_path = _memory_snapshot_path()
+    _atomic_write_json(memory_path, payload)
+    result = {
+        "local_path": str(memory_path),
+        "local_saved": True,
+        "drive_configured": False,
+        "drive_synced": False,
+        "drive_error": None,
+        "exported_at_ist": payload["exported_at_ist"],
+    }
+    if not _drive_sync_enabled(sync_drive):
+        return result
+    result["drive_configured"] = True
+    try:
+        from persistent_store import GoogleDriveStore
+
+        upload = GoogleDriveStore().upload_or_update(
+            memory_path,
+            REMOTE_MEMORY_PATH,
+            mime_type="application/json",
+        )
+        result["drive_synced"] = upload.get("status") == "OK"
+        if not result["drive_synced"]:
+            result["drive_error"] = str(upload)
+    except Exception as exc:
+        result["drive_error"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
+def _download_drive_memory_payload() -> tuple[dict | None, str | None]:
+    """Download paper-trading account memory from Google Drive when available."""
+    try:
+        from persistent_store import GoogleDriveStore, download_drive_file_with_retry
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    try:
+        store = GoogleDriveStore()
+        parent = store.root_id
+        parts = REMOTE_MEMORY_PATH.strip("/").split("/")
+        for part in parts[:-1]:
+            hit = store._find_child(parent, part, "application/vnd.google-apps.folder")
+            if not hit:
+                return None, None
+            parent = hit["id"]
+        file_item = store._find_child(parent, parts[-1])
+        if not file_item:
+            return None, None
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            dest = Path(tmp_dir) / parts[-1]
+            download_drive_file_with_retry(
+                store.service, file_item["id"], dest, "paper_trading_memory_download"
+            )
+            payload = json.loads(dest.read_text(encoding="utf-8"))
+        return (payload if isinstance(payload, dict) else None), None
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+_FILL_INSERT_COLUMNS = (
+    "id", "timestamp_ist", "symbol", "segment", "side", "quantity",
+    "reference_price", "fill_price", "gross", "charges", "brokerage",
+    "stt", "stamp_duty", "exchange_charges", "sebi_charges", "ipft_charges",
+    "gst", "charge_model_version", "source", "quote_timestamp",
+    "prediction_signal", "prediction_probability_up",
+    "prediction_expected_return", "prediction_model_version",
+    "prediction_decision_timestamp", "prediction_horizon_min",
+)
+
+
+def import_account_memory(payload: dict, mode: str = "merge_if_newer") -> dict:
+    """Restore or merge exported account memory into SQLite."""
+    if mode not in {"merge_if_newer", "replace"}:
+        raise ValueError("Import mode must be 'merge_if_newer' or 'replace'.")
+    if not isinstance(payload, dict) or not isinstance(payload.get("account"), dict):
+        return {"imported": False, "reason": "NO_ACCOUNT_IN_PAYLOAD"}
+
+    remote_account = dict(payload["account"])
+    remote_fills = [dict(row) for row in (payload.get("fills") or []) if isinstance(row, dict)]
+    remote_history = [dict(row) for row in (payload.get("daily_history") or []) if isinstance(row, dict)]
+    remote_created = str(remote_account.get("created_at") or "")
+    init_db()
+
+    imported_fills = 0
+    imported_history = 0
+    replaced = False
+
+    with _connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        local_row = connection.execute("SELECT * FROM paper_account WHERE id = 1").fetchone()
+        if local_row is None or mode == "replace" or remote_created > str(local_row["created_at"] or ""):
+            connection.execute("DELETE FROM paper_daily_history")
+            connection.execute("DELETE FROM paper_fills")
+            connection.execute("DELETE FROM paper_account")
+            capitals = _segment_capitals_from_account(remote_account)
+            margins = _segment_margins_from_account(remote_account)
+            connection.execute(
+                """
+                INSERT INTO paper_account(
+                    id, initial_cash, fee_bps, slippage_bps, created_at,
+                    intraday_initial_cash, delivery_initial_cash, legacy_initial_cash,
+                    intraday_margin_multiplier
+                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    float(remote_account["initial_cash"]),
+                    float(remote_account["fee_bps"]),
+                    float(remote_account["slippage_bps"]),
+                    remote_created or _now_ist(),
+                    capitals["INTRADAY"],
+                    capitals["DELIVERY"],
+                    capitals["LEGACY"],
+                    margins["INTRADAY"],
+                ),
+            )
+            placeholders = ", ".join(["?"] * len(_FILL_INSERT_COLUMNS))
+            col_list = ", ".join(_FILL_INSERT_COLUMNS)
+            for fill in sorted(remote_fills, key=lambda item: int(item.get("id") or 0)):
+                connection.execute(
+                    f"INSERT INTO paper_fills({col_list}) VALUES ({placeholders})",
+                    tuple(fill.get(col) for col in _FILL_INSERT_COLUMNS),
+                )
+                imported_fills += 1
+            for hrow in remote_history:
+                if str(hrow.get("segment") or "") in DAILY_HISTORY_SEGMENTS:
+                    connection.execute(_DAILY_HISTORY_UPSERT_SQL, _daily_history_row_params(hrow))
+                    imported_history += 1
+            if not remote_history:
+                _consolidate_daily_history_conn(connection)
+            replaced = True
+        elif remote_created < str(local_row["created_at"] or ""):
+            return {"imported": False, "reason": "LOCAL_RESET_NEWER"}
+        else:
+            existing_ids = {
+                int(row["id"])
+                for row in connection.execute("SELECT id FROM paper_fills").fetchall()
+            }
+            placeholders = ", ".join(["?"] * len(_FILL_INSERT_COLUMNS))
+            col_list = ", ".join(_FILL_INSERT_COLUMNS)
+            for fill in sorted(remote_fills, key=lambda item: int(item.get("id") or 0)):
+                fill_id = int(fill["id"])
+                if fill_id not in existing_ids:
+                    connection.execute(
+                        f"INSERT INTO paper_fills({col_list}) VALUES ({placeholders})",
+                        tuple(fill.get(col) for col in _FILL_INSERT_COLUMNS),
+                    )
+                    existing_ids.add(fill_id)
+                    imported_fills += 1
+            existing_hist = {
+                (str(row["trading_date"]), str(row["segment"])): str(row["updated_at_ist"])
+                for row in connection.execute(
+                    "SELECT trading_date, segment, updated_at_ist FROM paper_daily_history"
+                ).fetchall()
+            }
+            for hrow in remote_history:
+                seg = str(hrow.get("segment") or "")
+                day = str(hrow.get("trading_date") or "")
+                if seg not in DAILY_HISTORY_SEGMENTS or not day:
+                    continue
+                key = (day, seg)
+                if key not in existing_hist or str(hrow.get("updated_at_ist") or "") > existing_hist[key]:
+                    connection.execute(_DAILY_HISTORY_UPSERT_SQL, _daily_history_row_params(hrow))
+                    imported_history += 1
+            if imported_fills > 0:
+                _consolidate_daily_history_conn(connection)
+
+    changed = replaced or imported_fills > 0 or imported_history > 0
+    if changed:
+        _atomic_write_json(_memory_snapshot_path(), export_account_memory())
+    return {
+        "imported": changed,
+        "replaced": replaced,
+        "imported_fills": imported_fills,
+        "imported_history_rows": imported_history,
+    }
+
+
+def hydrate_account_memory(
+    force: bool = False,
+    sync_drive: bool | None = None,
+) -> dict:
+    """Restore paper account, fills, and daily history from Drive or local JSON backup."""
+    init_db()
+    with _connection() as connection:
+        has_local_account = connection.execute(
+            "SELECT 1 FROM paper_account WHERE id = 1"
+        ).fetchone() is not None
+
+    status = {
+        "hydrated": False,
+        "source": "sqlite" if has_local_account else "none",
+        "drive_configured": _drive_sync_enabled(sync_drive),
+        "drive_error": None,
+    }
+    if has_local_account and not force and not status["drive_configured"]:
+        return status
+
+    local_json = _memory_snapshot_path()
+    if not has_local_account and local_json.exists():
+        try:
+            local_payload = json.loads(local_json.read_text(encoding="utf-8"))
+            res = import_account_memory(local_payload, mode="merge_if_newer")
+            if res.get("imported"):
+                status["hydrated"] = True
+                status["source"] = "local_json"
+                has_local_account = True
+        except Exception:
+            pass
+
+    if status["drive_configured"] and (not has_local_account or force):
+        remote_payload, drive_error = _download_drive_memory_payload()
+        if drive_error:
+            status["drive_error"] = drive_error
+        elif remote_payload is not None:
+            res = import_account_memory(remote_payload, mode="merge_if_newer")
+            if res.get("imported"):
+                status["hydrated"] = True
+                status["source"] = "drive"
+    return status
+
+
+def consolidate_daily_history(
+    market_prices: dict[str, float] | None = None,
+    as_of_date: str | None = None,
+    sync_drive: bool | None = None,
+) -> list[dict]:
+    """Consolidate and persist daily paper-trading balance & P&L snapshots."""
+    init_db()
+    with _connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        rows = _consolidate_daily_history_conn(
+            connection,
+            market_prices=market_prices,
+            as_of_date=as_of_date,
+        )
+    if rows:
+        _persist_account_memory_snapshot(sync_drive=sync_drive)
+    return rows
+
+
+def get_daily_history(
+    segment: str = "COMBINED",
+    limit: int | None = None,
+    consolidate: bool = True,
+    market_prices: dict[str, float] | None = None,
+    as_of_date: str | None = None,
+    sync_drive: bool | None = None,
+) -> list[dict]:
+    """Fetch consolidated daily balance and P&L history for a track or COMBINED."""
+    normalized = str(segment or "COMBINED").strip().upper()
+    if normalized != "ALL" and normalized not in DAILY_HISTORY_SEGMENTS:
+        raise ValueError("Segment must be COMBINED, INTRADAY, DELIVERY, LEGACY or ALL.")
+    init_db()
+    if consolidate:
+        consolidate_daily_history(
+            market_prices=market_prices,
+            as_of_date=as_of_date,
+            sync_drive=sync_drive,
+        )
+    query = "SELECT * FROM paper_daily_history"
+    params: list = []
+    if normalized != "ALL":
+        query += " WHERE segment = ?"
+        params.append(normalized)
+    query += " ORDER BY trading_date DESC, segment ASC"
+    if limit is not None:
+        query += " LIMIT ?"
+        params.append(max(1, int(limit)))
+    with _connection() as connection:
+        rows = connection.execute(query, tuple(params)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def sync_account_memory(
+    market_prices: dict[str, float] | None = None,
+    force_pull: bool = True,
+    sync_drive: bool | None = None,
+) -> dict:
+    """Pull newer remote memory, consolidate today's history, and push snapshot."""
+    hydrate_res = hydrate_account_memory(force=force_pull, sync_drive=sync_drive)
+    rows = consolidate_daily_history(market_prices=market_prices, sync_drive=False)
+    persist_res = _persist_account_memory_snapshot(sync_drive=sync_drive)
+    return {
+        "hydrated": hydrate_res,
+        "days_consolidated": len(rows),
+        "persist": persist_res,
+    }
+
+
+def get_account_memory(
+    market_prices: dict[str, float] | None = None,
+    consolidate: bool = True,
+    hydrate: bool = True,
+    sync_drive: bool | None = None,
+) -> dict:
+    """Fetch full paper trading account memory: account, live portfolio, and daily history."""
+    hydrate_info = (
+        hydrate_account_memory(force=False, sync_drive=sync_drive)
+        if hydrate
+        else {"hydrated": False, "source": "skipped", "drive_configured": _drive_sync_enabled(sync_drive)}
+    )
+    account = get_account(hydrate=False)
+    if account is None:
+        return {
+            "account": None,
+            "portfolio": None,
+            "daily_history": [],
+            "daily_history_by_segment": {seg: [] for seg in DAILY_HISTORY_SEGMENTS},
+            "fills_count": 0,
+            "days_recorded": 0,
+            "memory_path": str(_memory_snapshot_path()),
+            "hydrate": hydrate_info,
+        }
+
+    if consolidate:
+        consolidate_daily_history(market_prices=market_prices, sync_drive=sync_drive)
+
+    fills = list_fills()
+    portfolio = calculate_segmented_portfolio(
+        float(account["initial_cash"]),
+        fills,
+        market_prices=market_prices,
+        segment_capitals=_segment_capitals_from_account(account),
+        segment_margins=_segment_margins_from_account(account),
+    )
+    all_rows = get_daily_history(segment="ALL", consolidate=False)
+    by_segment: dict[str, list[dict]] = {seg: [] for seg in DAILY_HISTORY_SEGMENTS}
+    for row in all_rows:
+        seg = str(row.get("segment") or "")
+        if seg in by_segment:
+            by_segment[seg].append(row)
+    return {
+        "account": account,
+        "portfolio": portfolio,
+        "daily_history": by_segment["COMBINED"],
+        "daily_history_by_segment": by_segment,
+        "fills_count": len(fills),
+        "days_recorded": len(by_segment["COMBINED"]),
+        "memory_path": str(_memory_snapshot_path()),
+        "hydrate": hydrate_info,
+    }
+
+
+def get_account(hydrate: bool = True) -> dict | None:
     init_db()
     with _connection() as connection:
         row = connection.execute("SELECT * FROM paper_account WHERE id = 1").fetchone()
+    if row is None and hydrate:
+        hydrate_account_memory(force=False)
+        with _connection() as connection:
+            row = connection.execute("SELECT * FROM paper_account WHERE id = 1").fetchone()
     return dict(row) if row else None
 
 
@@ -405,6 +1187,8 @@ def create_account(
             """,
             (*values, _now_ist(), intraday_capital, delivery_capital, leverage),
         )
+        _consolidate_daily_history_conn(connection)
+    _persist_account_memory_snapshot()
 
 
 def update_margin_multiplier(intraday_margin_multiplier: float) -> float:
@@ -418,6 +1202,7 @@ def update_margin_multiplier(intraday_margin_multiplier: float) -> float:
         )
         if cursor.rowcount != 1:
             raise RuntimeError("Paper account is not initialized.")
+    _persist_account_memory_snapshot()
     return leverage
 
 
@@ -499,6 +1284,8 @@ def update_book_capital(
                 updated["LEGACY"],
             ),
         )
+        _consolidate_daily_history_conn(connection, market_prices=market_prices)
+    _persist_account_memory_snapshot()
     return updated
 
 
@@ -557,6 +1344,8 @@ def update_segment_capital_allocations(
             """,
             values,
         )
+        _consolidate_daily_history_conn(connection)
+    _persist_account_memory_snapshot()
 
 
 def update_cost_settings(fee_bps: float, slippage_bps: float) -> None:
@@ -570,6 +1359,7 @@ def update_cost_settings(fee_bps: float, slippage_bps: float) -> None:
         )
         if cursor.rowcount != 1:
             raise RuntimeError("Paper account is not initialized.")
+    _persist_account_memory_snapshot()
 
 
 def reset_account(
@@ -590,6 +1380,7 @@ def reset_account(
             if intraday_margin_multiplier is not None
             else _validate_margin_multiplier(float(account["intraday_margin_multiplier"] or 1.0))
         )
+        connection.execute("DELETE FROM paper_daily_history")
         connection.execute("DELETE FROM paper_fills")
         intraday_capital = min(DEFAULT_INTRADAY_ALLOCATION, capital)
         delivery_capital = capital - intraday_capital
@@ -604,6 +1395,8 @@ def reset_account(
             """,
             (capital, _now_ist(), intraday_capital, delivery_capital, leverage),
         )
+        _consolidate_daily_history_conn(connection)
+    _persist_account_memory_snapshot()
 
 
 def list_fills(limit: int | None = None, segment: str | None = None) -> list[dict]:
@@ -1025,13 +1818,16 @@ def place_order(
             ),
         )
         row = connection.execute("SELECT * FROM paper_fills WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        _consolidate_daily_history_conn(connection, market_prices=mark_prices)
         connection.commit()
-        return dict(row)
+        fill_record = dict(row)
     except Exception:
         connection.rollback()
         raise
     finally:
         connection.close()
+    _persist_account_memory_snapshot()
+    return fill_record
 
 
 def _finite_or_none(value):
@@ -1260,6 +2056,89 @@ def build_square_off_order(symbol: str, position_qty: int) -> dict[str, int | st
     }
 
 
+def execute_position_action(
+    symbol: str,
+    position_qty: int,
+    *,
+    action: str,
+    account: dict,
+    segment: str,
+    snapshot: dict | None = None,
+    snapshot_loader=None,
+    revision: int = 0,
+    manual_price: float = 0.0,
+    allow_stale: bool = False,
+    market_prices: dict[str, float] | None = None,
+    prediction: dict | None = None,
+    margin_multiplier: float | None = None,
+) -> dict:
+    """Execute a 1-click exit/square-off or reverse order when a usable price is available."""
+    root = normalize_symbol(symbol)
+    sq = build_square_off_order(root, position_qty)
+    if sq is None:
+        raise ValueError(f"No open position in {root} to {action}.")
+    mode = str(action or "square_off").strip().lower()
+    if mode not in {"square_off", "exit", "reverse"}:
+        raise ValueError("Action must be square_off, exit, or reverse.")
+    side = str(sq["side"])
+    qty = int(sq["quantity"]) * (2 if mode == "reverse" else 1)
+
+    target_snapshot = snapshot if str((snapshot or {}).get("symbol") or "").upper() == root else None
+    if target_snapshot is None and snapshot_loader is not None:
+        try:
+            target_snapshot = snapshot_loader(f"{root}.NS", revision, segment == "INTRADAY") or {}
+        except Exception:
+            target_snapshot = {}
+    target_snapshot = target_snapshot or {}
+
+    live_price = _finite_or_none(target_snapshot.get("price"))
+    live_fresh = bool(target_snapshot.get("price_fresh"))
+    manual_px = float(manual_price or 0.0)
+
+    if manual_px > 0:
+        ref_price = manual_px
+        price_src = "MANUAL_REFERENCE"
+        q_ts = "USER_ENTERED"
+    elif live_price is not None and live_price > 0 and (live_fresh or allow_stale):
+        ref_price = float(live_price)
+        price_src = str(target_snapshot.get("source") or "")
+        q_ts = str(target_snapshot.get("quote_timestamp") or "")
+    else:
+        reason = (
+            "No usable reference price. Enter a manual price in the Order Ticket."
+            if (live_price is None or live_price <= 0)
+            else "Market is stale/closed. Enable 'Allow stale / after-hours LTP' or enter a manual price."
+        )
+        return {
+            "executed": False,
+            "symbol": root,
+            "side": side,
+            "quantity": qty,
+            "reason": reason,
+        }
+
+    fill = place_order(
+        root,
+        side,
+        qty,
+        ref_price,
+        account,
+        source=price_src,
+        quote_timestamp=q_ts,
+        prediction=prediction or {},
+        market_prices=market_prices,
+        segment=segment,
+        margin_multiplier=margin_multiplier,
+    )
+    return {
+        "executed": True,
+        "symbol": root,
+        "side": side,
+        "quantity": qty,
+        "fill": fill,
+    }
+
+
 def calculate_margin_utilization(book_state: dict) -> dict[str, float]:
     """Summarize gross exposure, margin reserve, and utilization percentage for a book."""
     equity = max(0.0, float(book_state.get("equity") or 0.0))
@@ -1420,6 +2299,9 @@ def render_paper_trading(
 ) -> None:
     """Render a broker-style two-column NSE cash-equity paper trading terminal."""
     init_db()
+    if not st.session_state.get("paper_memory_hydrated"):
+        hydrate_account_memory(force=False)
+        st.session_state["paper_memory_hydrated"] = True
     st.markdown(
         """
         <div class="trading-hero">
@@ -1472,6 +2354,10 @@ def render_paper_trading(
     )
     roster_set = set(roster_list)
 
+    pending_prefill = st.session_state.pop("paper_pending_prefill", None)
+    if isinstance(pending_prefill, (tuple, list)) and len(pending_prefill) == 3:
+        _prefill_order_ticket(pending_prefill[0], pending_prefill[1], pending_prefill[2])
+
     if "paper_symbol_input" not in st.session_state:
         st.session_state["paper_symbol_input"] = (
             "SBIN" if (not roster_set or "SBIN" in roster_set) else roster_list[0]
@@ -1505,6 +2391,10 @@ def render_paper_trading(
         refresh_pressed = st.button("↻ Refresh Quotes", type="primary", use_container_width=True)
     if refresh_pressed:
         st.session_state["paper_refresh_revision"] = int(st.session_state.get("paper_refresh_revision", 0)) + 1
+        hydrated_res = hydrate_account_memory(force=True)
+        if hydrated_res.get("hydrated"):
+            st.session_state.pop("paper_memory_last_sync_sig", None)
+            st.rerun()
     revision = int(st.session_state.get("paper_refresh_revision", 0))
 
     # Resolve symbol & fetch current snapshot / forecast early so Top KPI Strip and Order Ticket share live marks.
@@ -1571,6 +2461,19 @@ def render_paper_trading(
     util = calculate_margin_utilization(selected_book_state)
     combined_pnl = _money(float(state["realised_pnl"]) + float(state["unrealised_pnl"]))
     combined_return = (combined_pnl / float(account["initial_cash"]) * 100.0) if float(account["initial_cash"]) > 0 else 0.0
+
+    today_sync_sig = (
+        _today_ist(),
+        len(fills),
+        round(float(state["equity"]), 2),
+        round(float(account["initial_cash"]), 2),
+    )
+    should_sync_drive = st.session_state.get("paper_memory_last_sync_sig") != today_sync_sig
+    combined_daily_history = consolidate_daily_history(
+        market_prices=market_prices,
+        sync_drive=None if should_sync_drive else False,
+    )
+    st.session_state["paper_memory_last_sync_sig"] = today_sync_sig
 
     # ---- Top Portfolio & Margin KPI Strip ----
     pnl_card_cls = "terminal-card-pos" if selected_book_pnl >= 0 else "terminal-card-neg"
@@ -1761,6 +2664,46 @@ def render_paper_trading(
             st.warning("Initial short-margin reserve exceeds cash balance in this track.")
         else:
             st.warning("This track has a cash funding deficit. New risk-increasing orders are blocked.")
+
+    def _trigger_position_action(target_sym: str, signed_qty: int, action_name: str) -> None:
+        try:
+            manual_px = float(st.session_state.get("paper_manual_price") or 0.0) if target_sym == symbol else 0.0
+            res = execute_position_action(
+                target_sym,
+                signed_qty,
+                action=action_name,
+                account=account,
+                segment=segment,
+                snapshot=snapshot,
+                snapshot_loader=snapshot_loader,
+                revision=revision,
+                manual_price=manual_px,
+                allow_stale=bool(st.session_state.get("paper_allow_stale")),
+                market_prices=market_prices,
+                prediction=selected_prediction if (target_sym == symbol and selected_prediction) else {},
+                margin_multiplier=active_leverage,
+            )
+            if res["executed"]:
+                fill = res["fill"]
+                label = "Reversed" if action_name == "reverse" else "Squared off"
+                st.session_state["paper_desk_feedback"] = (
+                    "success",
+                    f"{label} {fill['symbol']}: {fill['side']} {fill['quantity']} @ "
+                    f"₹{fill['fill_price']:,.2f} · Charges ₹{fill['charges']:,.2f}",
+                )
+            else:
+                st.session_state["paper_pending_prefill"] = (
+                    res["symbol"],
+                    res["side"],
+                    res["quantity"],
+                )
+                st.session_state["paper_desk_feedback"] = (
+                    "info",
+                    f"Loaded {res['side']} {res['quantity']} {res['symbol']} into Order Ticket. {res['reason']}",
+                )
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not {action_name.replace('_', ' ')} {target_sym}: {exc}")
 
     # ---- Main Two-Column Broker Trading Desk (Market & Signal Left | Order Ticket Right) ----
     desk_left, desk_right = st.columns([1.42, 1.0], gap="large")
@@ -1953,20 +2896,18 @@ def render_paper_trading(
             sq = build_square_off_order(symbol, pos_qty)
             if sq is not None:
                 act1, act2 = st.columns(2)
-                act1.button(
+                if act1.button(
                     f"Square off 100% ({sq['side']} {sq['quantity']})",
                     key="paper_btn_square_off_card",
                     use_container_width=True,
-                    on_click=_prefill_order_ticket,
-                    args=(symbol, str(sq["side"]), int(sq["quantity"])),
-                )
-                act2.button(
+                ):
+                    _trigger_position_action(symbol, pos_qty, "square_off")
+                if act2.button(
                     f"Reverse position ({sq['side']} {sq['quantity'] * 2})",
                     key="paper_btn_reverse_card",
                     use_container_width=True,
-                    on_click=_prefill_order_ticket,
-                    args=(symbol, str(sq["side"]), int(sq["quantity"]) * 2),
-                )
+                ):
+                    _trigger_position_action(symbol, pos_qty, "reverse")
 
     # ---- Right Column: Broker-Style Order Ticket ----
     with desk_right:
@@ -2173,9 +3114,10 @@ def render_paper_trading(
 
     # ---- Bottom Broker Workspace Tabs ----
     st.divider()
-    tab_positions, tab_ledger, tab_watchlist, tab_settings = st.tabs(
+    tab_positions, tab_history, tab_ledger, tab_watchlist, tab_settings = st.tabs(
         [
             f"Positions ({len(selected_book_state['positions'])})",
+            f"Daily History ({len(combined_daily_history)}d)",
             f"Order Book / Ledger ({len(fills)})",
             "Live Watchlist",
             "Allocations & Settings",
@@ -2205,16 +3147,15 @@ def render_paper_trading(
             action_cols = st.columns(min(4, len(selected_positions_df)))
             for idx, (_, pos_row) in enumerate(selected_positions_df.iterrows()):
                 psym = str(pos_row["Symbol"])
-                pqty = int(pos_row["Quantity"])
-                sq = build_square_off_order(psym, pqty)
+                signed_qty = int((selected_book_state["positions"].get(psym) or {}).get("quantity") or 0)
+                sq = build_square_off_order(psym, signed_qty)
                 if sq is not None:
-                    action_cols[idx % len(action_cols)].button(
+                    if action_cols[idx % len(action_cols)].button(
                         f"Exit {psym} ({sq['side']} {sq['quantity']})",
                         key=f"pos_tab_exit_{segment}_{psym}",
                         use_container_width=True,
-                        on_click=_prefill_order_ticket,
-                        args=(psym, str(sq["side"]), int(sq["quantity"])),
-                    )
+                    ):
+                        _trigger_position_action(psym, signed_qty, "exit")
         else:
             st.info(f"No open positions in the {segment.title()} track.")
 
@@ -2270,6 +3211,125 @@ def render_paper_trading(
                     if "(₹)" in col
                 },
             )
+
+    with tab_history:
+        mem_col1, mem_col2 = st.columns([3.0, 1.0])
+        with mem_col1:
+            drive_active = _drive_sync_enabled()
+            sync_label = (
+                "Google Drive + Local SQLite/JSON Memory"
+                if drive_active
+                else "Local SQLite + JSON Memory"
+            )
+            st.caption(
+                f"Persistent Account Memory ({sync_label}) · "
+                f"{len(combined_daily_history):,} day(s) consolidated · "
+                f"Snapshot `{_memory_snapshot_path().name}`"
+            )
+        with mem_col2:
+            if st.button("Sync Account Memory", key="paper_sync_memory_btn", use_container_width=True):
+                sync_res = sync_account_memory(market_prices=market_prices, force_pull=True)
+                persist_info = sync_res.get("persist") or {}
+                if persist_info.get("drive_error"):
+                    st.warning(f"Saved locally; Drive sync issue: {persist_info['drive_error']}")
+                else:
+                    st.session_state["paper_desk_feedback"] = (
+                        "success",
+                        f"Account memory synced ({sync_res['days_consolidated']} day(s) consolidated).",
+                    )
+                    st.rerun()
+
+        hist_filter = st.radio(
+            "Daily history scope",
+            ["COMBINED", "ACTIVE", "INTRADAY", "DELIVERY", "LEGACY"],
+            horizontal=True,
+            format_func=lambda v: (
+                "Combined Account"
+                if v == "COMBINED"
+                else (f"Active ({segment})" if v == "ACTIVE" else v.title())
+            ),
+            key="paper_daily_history_scope",
+        )
+        hist_segment = segment if hist_filter == "ACTIVE" else hist_filter
+        history_rows = get_daily_history(segment=hist_segment, consolidate=False)
+        if history_rows:
+            latest_day = history_rows[0]
+            best_day_pnl = max(float(row["daily_pnl"]) for row in history_rows)
+            worst_day_pnl = min(float(row["daily_pnl"]) for row in history_rows)
+            h1, h2, h3, h4, h5 = st.columns(5)
+            h1.metric("Days Consolidated", f"{len(history_rows):,}")
+            h2.metric("Latest Balance (Equity)", f"₹{float(latest_day['ending_equity']):,.2f}")
+            h3.metric("Cum. Realised P&L", f"₹{float(latest_day['cumulative_realised_pnl']):+,.2f}")
+            h4.metric("Cum. Total P&L", f"₹{float(latest_day['total_pnl']):+,.2f}")
+            h5.metric(
+                "Best / Worst Day",
+                f"₹{best_day_pnl:+,.0f}",
+                f"Worst ₹{worst_day_pnl:+,.0f}",
+                delta_color="off",
+            )
+
+            hist_fig = build_daily_history_chart(history_rows)
+            if hist_fig is not None:
+                st.altair_chart(hist_fig, width="stretch")
+
+            hist_df = pd.DataFrame(history_rows)
+            hist_visible = {
+                "trading_date": "Date (IST)",
+                "starting_capital": "Starting Cap",
+                "opening_equity": "Opening Balance",
+                "ending_cash": "Ending Cash",
+                "long_market_value": "Long Value",
+                "short_liability": "Short Liability",
+                "ending_equity": "Ending Balance",
+                "daily_realised_pnl": "Daily Realised P&L",
+                "daily_pnl": "Daily P&L",
+                "unrealised_pnl": "Unrealised P&L",
+                "cumulative_realised_pnl": "Cum. Realised P&L",
+                "total_pnl": "Cum. Total P&L",
+                "trades_count": "Trades",
+                "buy_count": "Buys",
+                "sell_count": "Sells",
+                "day_turnover": "Turnover",
+                "day_charges": "Charges",
+                "open_positions_count": "Open Pos",
+                "valuation_source": "Mark Source",
+            }
+            hist_view = hist_df[[c for c in hist_visible if c in hist_df.columns]].rename(columns=hist_visible)
+            rupee_cols = (
+                "Starting Cap", "Opening Balance", "Ending Cash", "Long Value",
+                "Short Liability", "Ending Balance", "Daily Realised P&L",
+                "Daily P&L", "Unrealised P&L", "Cum. Realised P&L",
+                "Cum. Total P&L", "Turnover", "Charges",
+            )
+            st.dataframe(
+                hist_view,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    col: st.column_config.NumberColumn(format="₹%.2f")
+                    for col in rupee_cols
+                    if col in hist_view.columns
+                },
+            )
+            dl1, dl2 = st.columns(2)
+            dl1.download_button(
+                f"Download {hist_segment.lower()} daily history CSV",
+                data=hist_view.to_csv(index=False).encode("utf-8"),
+                file_name=f"paper_daily_history_{hist_segment.lower()}.csv",
+                mime="text/csv",
+                key=f"paper_download_daily_{hist_segment.lower()}",
+                use_container_width=True,
+            )
+            dl2.download_button(
+                "Download full account memory JSON",
+                data=json.dumps(export_account_memory(), indent=2, default=str).encode("utf-8"),
+                file_name="paper_trading_memory.json",
+                mime="application/json",
+                key="paper_download_memory_json",
+                use_container_width=True,
+            )
+        else:
+            st.info("No daily trading history consolidated yet.")
 
     with tab_ledger:
         filter_track = st.radio(
