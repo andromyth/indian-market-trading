@@ -17,9 +17,10 @@ on:
         description: 'Optional last NSE date (YYYY-MM-DD)'
         required: false
         default: ''
-  # Refresh after market close and retry before the next session's pre-open run.
-  # GitHub cron uses UTC: 22:00 IST = 16:30 UTC; 05:30 IST = 00:00 UTC.
+  # Refresh before the 20:15 IST nightly retrain (19:30 IST = 14:00 UTC),
+  # after market close (22:00 IST = 16:30 UTC), and before pre-open (05:30 IST = 00:00 UTC).
   schedule:
+    - cron: "0 14 * * 1-5"
     - cron: "30 16 * * 1-5"
     - cron: "0 0 * * 1-5"
 
