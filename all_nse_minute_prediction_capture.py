@@ -3029,6 +3029,30 @@ class AllNSEMinutePredictor:
                         if _is_closed_5m_bar(candidate) and candidate <= minute:
                             decision_ts = candidate
                     if decision_ts is None:
+                        if (
+                            minute.hour == 9
+                            and minute.minute == 15
+                            and _price_row is not None
+                            and not hist.empty
+                            and hasattr(self._model_api, "open_features")
+                        ):
+                            try:
+                                open_px = float(_price_row["Close"])
+                                model_feature_row = self._model_api.open_features(
+                                    hist,
+                                    minute.date(),
+                                    open_px,
+                                    fno=fno_context_by_symbol.get(symbol),
+                                    feature_names=_model_feature_names(self._model_api),
+                                )
+                                quote_info["history_input_mode"] = "OPEN_PRIOR_FEATURES"
+                                quote_info["decision_bar_ist"] = minute.isoformat()
+                                feature_rows.append(model_feature_row)
+                                feature_symbols.append(symbol)
+                                current_rows.append(quote_info)
+                                continue
+                            except RuntimeError:
+                                pass
                         # A live quote is an observation, not a training-parity
                         # feature bar. Without a closed grid candle for this slot
                         # keep the row warming instead of forcing a synthetic bar.

@@ -1,0 +1,244 @@
+"""Dashboard and live-serving bridge for the pooled multi-horizon v2 bundle.
+
+Loads a promoted horizon bundle from Google Drive (``production_data/all_nse_horizon_champion``
+or ``production_data/all_nse_champion`` if it was trained with ``--horizon-model``) and
+evaluates ``slot_curve.curve_from_features`` + ``session_table_v2.BundleScorer`` into the
+dashboard's slot list format.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+import features_5m_v2 as F2
+import session_table_v2 as T
+import slot_curve
+from intraday_slot_forecast import normalize_5m_ohlcv
+
+HORIZON_CHAMPION_PREFIX = "production_data/all_nse_horizon_champion"
+TO_CLOSE_CHAMPION_PREFIX = "production_data/all_nse_champion"
+IST = T.IST
+
+
+def ensure_close_stamped_5m(df: pd.DataFrame | None) -> pd.DataFrame:
+    """Normalize a 5-minute OHLCV frame and convert OPEN-stamped sessions (09:15 start) to CLOSE-stamped (09:20 start)."""
+    x = normalize_5m_ohlcv(df)
+    if x.empty:
+        return x
+    sess = x.index.tz_convert(IST).normalize()
+    first_min = (x.index.hour * 60 + x.index.minute).to_series(index=x.index).groupby(sess).transform("min")
+    open_stamped = first_min == (9 * 60 + 15)
+    if open_stamped.any():
+        shifted = x.index + pd.Timedelta(minutes=5)
+        x = x.copy()
+        x.index = x.index.where(~open_stamped, shifted)
+        x.index.name = "Datetime"
+        clock = x.index.hour * 60 + x.index.minute
+        x = x.loc[(clock >= 9 * 60 + 20) & (clock <= 15 * 60 + 30)]
+        x = x.sort_index()
+        x = x.loc[~x.index.duplicated(keep="last")]
+    return x
+
+
+def load_horizon_bundle_from_drive(
+    prefixes: tuple[str, ...] = (HORIZON_CHAMPION_PREFIX, TO_CLOSE_CHAMPION_PREFIX),
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
+    """Load the first verified ``horizon_model=True`` champion bundle from Google Drive."""
+    import daily_cycle as D
+
+    last_err = "no horizon champion configured"
+    for prefix in prefixes:
+        try:
+            store = D.make_drive_store(prefix)
+            champ, bundle, err = D.load_champion_bundle(store)
+        except Exception as exc:  # noqa: BLE001 - dashboard must fall back cleanly
+            last_err = f"{prefix}: {type(exc).__name__}: {exc}"
+            continue
+        if err or not bundle or "close" not in bundle:
+            last_err = f"{prefix}: {err or 'missing close model'}"
+            continue
+        deploy = bundle["close"]
+        if not deploy.get("horizon_model"):
+            last_err = f"{prefix}: bundle is to-close only (horizon_model=False)"
+            continue
+        return champ, deploy, "OK"
+    return None, None, last_err
+
+
+def _slice_symbol_frame(
+    frame: pd.DataFrame | None,
+    symbol: str,
+    *,
+    is_context: bool = False,
+    ctx_cols: list[str] | None = None,
+) -> pd.DataFrame | None:
+    if frame is None or len(frame) == 0:
+        return None
+    if is_context:
+        return F2.prepare_ctx_multi([frame], symbol, ctx_cols or None)
+    return F2.prepare_fno(frame, symbol)
+
+
+def forecast_slots_with_horizon_bundle(
+    deploy_bundle: dict[str, Any],
+    history_5m: pd.DataFrame | None,
+    slots: list[dict[str, Any]] | None,
+    *,
+    champion_meta: dict[str, Any] | None = None,
+    symbol: str = "",
+    market_df: pd.DataFrame | None = None,
+    fno_df: pd.DataFrame | None = None,
+    ctx_df: pd.DataFrame | None = None,
+    now_ist: Any = None,
+) -> dict[str, Any]:
+    """Populate unpredicted slots with pooled multi-horizon v2 forecasts (``slot_curve.py``).
+
+    Future slots after the latest closed bar receive each slot's own predicted price in
+    ``predicted_price``, expected return from the anchor bar, calibrated ``probability_up``,
+    and gated signal. Elapsed unpredicted slots receive causal replay (or ``OPEN_PRIOR`` at 09:15)
+    for the 15:30 close.
+    """
+    if not deploy_bundle or not deploy_bundle.get("horizon_model"):
+        return {"status": "NOT_HORIZON_BUNDLE", "forecast_count": 0}
+    if not slots:
+        return {"status": "NO_SLOTS", "forecast_count": 0}
+
+    bars = ensure_close_stamped_5m(history_5m)
+    if bars.empty:
+        return {"status": "NO_HISTORY", "forecast_count": 0}
+
+    first_slot = pd.Timestamp(pd.to_datetime(slots[0]["slot_ist"]))
+    first_slot = first_slot.tz_localize(IST) if first_slot.tzinfo is None else first_slot.tz_convert(IST)
+    session_day = first_slot.normalize()
+    open_ts = session_day + pd.Timedelta(minutes=T.OPEN_MIN)
+
+    now_ts = pd.Timestamp(now_ist) if now_ist is not None else pd.Timestamp.now(tz=IST)
+    now_ts = now_ts.tz_localize(IST) if now_ts.tzinfo is None else now_ts.tz_convert(IST)
+    bars = bars.loc[bars.index <= now_ts]
+    if bars.empty:
+        return {"status": "NO_HISTORY_BEFORE_NOW", "forecast_count": 0}
+
+    mkt = ensure_close_stamped_5m(market_df) if market_df is not None and len(market_df) else None
+    if mkt is not None and not mkt.empty:
+        mkt = mkt.loc[mkt.index <= now_ts]
+
+    sym_clean = str(symbol or "").strip().upper().replace(".NS", "").replace(".BO", "")
+    ctx_cols = list(deploy_bundle.get("ctx_columns") or [])
+    fno_sym = _slice_symbol_frame(fno_df, sym_clean) if sym_clean else None
+    ctx_sym = _slice_symbol_frame(ctx_df, sym_clean, is_context=True, ctx_cols=ctx_cols) if (ctx_df is not None and sym_clean) else None
+
+    today_bars = bars.loc[(bars.index >= session_day) & (bars.index < session_day + pd.Timedelta(days=1))]
+    open_slot = next((s for s in slots if pd.Timestamp(s["slot_ist"]).tz_convert(IST) == open_ts), None)
+    open_px = pd.to_numeric((open_slot or {}).get("actual_price"), errors="coerce")
+    if (pd.isna(open_px) or float(open_px) <= 0) and not today_bars.empty:
+        open_px = float(today_bars["Open"].iloc[0])
+    open_px_val = float(open_px) if pd.notna(open_px) and float(open_px) > 0 else None
+
+    policy = T.Policy.from_bundle(deploy_bundle)
+    scorer: T.BundleScorer | None = None
+    curve: pd.DataFrame | None = None
+    origin: pd.Timestamp | None = None
+    price_now = np.nan
+
+    open_feats: dict[str, float] | None = None
+    if not today_bars.empty:
+        scorer = T.BundleScorer(deploy_bundle, bars, mkt, fno_sym, ctx_sym)
+        bar_ts = [t for t in today_bars.index if t <= now_ts and t in scorer.table.index]
+        if bar_ts:
+            origin = pd.Timestamp(bar_ts[-1])
+            price_now = float(today_bars.loc[origin, "Close"])
+            curve = scorer.curve(origin, price_now)
+    elif deploy_bundle.get("include_open") and open_px_val is not None and now_ts >= open_ts:
+        base_names = list(deploy_bundle.get("base_features") or deploy_bundle["features"])
+        idx_open = pd.DatetimeIndex([open_ts])
+        fno_dict = F2._fno_asof(idx_open, fno_sym).iloc[0].to_dict() if fno_sym is not None else None
+        ctx_dict = F2.ctx_asof(idx_open, ctx_sym, ctx_cols, exact=True).iloc[0].to_dict() if (ctx_sym is not None and ctx_cols) else None
+        open_feats = F2.open_features_from_history(bars, session_day, open_px_val, fno_dict, ctx_dict, ctx_cols, base_names)
+        origin = open_ts
+        price_now = open_px_val
+        cv = slot_curve.curve_from_features(deploy_bundle, open_feats, price_now)
+        if not cv.empty:
+            cv.index = [origin + pd.Timedelta(minutes=int(m)) for m in cv["minutes_ahead"]]
+            curve = cv
+
+    if origin is None or curve is None or curve.empty:
+        return {"status": "NO_TODAY_ANCHOR", "forecast_count": 0}
+
+    forecast_count = 0
+    for item in slots:
+        if item.get("prediction"):
+            continue
+        slot_ts = pd.Timestamp(pd.to_datetime(item["slot_ist"]))
+        slot_ts = slot_ts.tz_localize(IST) if slot_ts.tzinfo is None else slot_ts.tz_convert(IST)
+        actual_val = pd.to_numeric(item.get("actual_price"), errors="coerce")
+
+        if slot_ts > origin and slot_ts in curve.index:
+            c = curve.loc[slot_ts]
+            p_up = float(c["p_up"])
+            exp_ret = float(c["exp_return"])
+            target_px = float(c["target_price"])
+            mins_ahead = int(c["minutes_ahead"])
+            sig = T.signal_for(p_up, exp_ret, policy)
+            status_label = f"FORECAST +{mins_ahead}m · {origin:%H:%M}" + (f" · {policy.note}" if policy.note else "")
+            item["forecast_prediction"] = {
+                "prediction_status": "MODEL_FORECAST",
+                "status_label": status_label,
+                "signal": sig,
+                "probability_up": p_up,
+                "expected_return": exp_ret,
+                "predicted_price": target_px,
+                "projected_slot_price": target_px,
+                "reference_price": float(price_now),
+                "horizon_minutes": int(item.get("horizon_minutes") or T.horizon_minutes(slot_ts)),
+                "model_family": "pooled_horizon_v2",
+            }
+            item["forecast_from_label"] = f"+{mins_ahead}m · {origin:%H:%M} IST"
+            forecast_count += 1
+        elif slot_ts <= origin and (scorer is not None or (slot_ts == open_ts and open_feats is not None)):
+            is_open_slot = slot_ts == open_ts
+            if is_open_slot and open_feats is not None:
+                close_pt = curve.iloc[-1]
+                res = {"p": float(close_pt["p_up"]), "er": float(close_pt["exp_return"]), "ready": 1.0}
+            elif scorer is not None:
+                res = scorer.score_open(session_day) if (is_open_slot and deploy_bundle.get("include_open")) else scorer.score_bar(slot_ts)
+            else:
+                res = None
+            if not res or not np.isfinite(res.get("p", np.nan)):
+                continue
+            base_px = (
+                open_px_val if is_open_slot
+                else (float(actual_val) if pd.notna(actual_val) and float(actual_val) > 0 else float(today_bars["Close"].get(slot_ts, np.nan)))
+            )
+            if base_px is None or not np.isfinite(base_px) or base_px <= 0:
+                continue
+            p_up = float(res["p"])
+            exp_ret = float(res["er"])
+            limited = (not is_open_slot) and (res.get("ready", 1.0) < 0.70)
+            sig = "HOLD" if limited else T.signal_for(p_up, exp_ret, policy)
+            base_tag = "OPEN_PRIOR" if is_open_slot else ("REPLAYED_DATA_LIMITED" if limited else "REPLAYED")
+            status_label = base_tag + (f" · {policy.note}" if policy.note and not is_open_slot else "")
+            item["forecast_prediction"] = {
+                "prediction_status": "MODEL_FORECAST",
+                "status_label": status_label,
+                "signal": sig,
+                "probability_up": p_up,
+                "expected_return": exp_ret,
+                "predicted_price": float(base_px) * (1.0 + exp_ret),
+                "reference_price": float(base_px),
+                "horizon_minutes": int(item.get("horizon_minutes") or T.horizon_minutes(slot_ts)),
+                "model_family": "pooled_horizon_v2",
+            }
+            item["forecast_from_label"] = base_tag
+            forecast_count += 1
+
+    return {
+        "status": "OK" if forecast_count > 0 else "NO_FORECAST_ROWS",
+        "forecast_count": forecast_count,
+        "anchor_ist": origin.isoformat(),
+        "anchor_label": f"{origin:%H:%M} IST",
+        "model_family": "pooled_horizon_v2",
+        "model_version": (champion_meta or {}).get("version"),
+        "gate": deploy_bundle.get("gate"),
+    }

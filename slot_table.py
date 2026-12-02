@@ -105,7 +105,8 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
                     anchor_price = base_price
                 if pd.notna(horizon) and float(horizon) > 0:
                     anchor_horizon = float(horizon)
-            status = f"FORECAST · {forecast_from}"
+            explicit_status = str(pred.get("status_label") or "").strip()
+            status = explicit_status if explicit_status else f"FORECAST · {forecast_from}"
         elif carried_from:
             fc_price = carried_target_close if carried_target_close is not None else pred_fc_price
             if pd.notna(fc_price) and float(fc_price) > 0:

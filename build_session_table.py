@@ -67,7 +67,10 @@ def main() -> None:
     fno_sym = F2.prepare_fno(pd.read_parquet(a.fno_parquet), a.symbol) if a.fno_parquet else None
     frames = []
     for spec in a.context_parquet:
-        path, _, mode = spec.partition(":")
+        if spec.endswith(":trade_date"):
+            path, mode = spec[: -len(":trade_date")], "trade_date"
+        else:
+            path, mode = spec, ""
         f = pd.read_parquet(path)
         frames.append(F2.shift_trade_date_to_valid_from(f) if mode == "trade_date" else f)
     ctx_sym = F2.prepare_ctx_multi(frames, a.symbol, list(bundle.get("ctx_columns") or []) or None) if frames else None

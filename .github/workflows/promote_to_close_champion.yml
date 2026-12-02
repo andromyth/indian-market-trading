@@ -19,6 +19,12 @@ on:
         default: "false"
         type: choice
         options: ["false", "true"]
+      target:
+        description: "Which candidate to promote (to_close, horizon, or both)"
+        required: false
+        default: "both"
+        type: choice
+        options: ["both", "to_close", "horizon"]
 
 permissions:
   contents: read
@@ -37,6 +43,7 @@ jobs:
       RUN_ID: ${{ inputs.run_id }}
       DRY_RUN: ${{ inputs.dry_run }}
       FORCE: ${{ inputs.force }}
+      TARGET: ${{ inputs.target || 'both' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -54,5 +61,17 @@ jobs:
           if [ -n "${RUN_ID:-}" ]; then ARGS="$ARGS --run-id $RUN_ID"; fi
           if [ "${DRY_RUN:-true}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
           if [ "${FORCE:-false}" = "true" ]; then ARGS="$ARGS --force"; fi
-          echo "PROMOTE_ARGS=$ARGS"
-          python promote_to_close_candidate.py $ARGS
+          echo "PROMOTE_ARGS=$ARGS TARGET=${TARGET:-both}"
+          if [ "${TARGET:-both}" = "to_close" ]; then
+            python promote_to_close_candidate.py $ARGS
+          elif [ "${TARGET:-both}" = "horizon" ]; then
+            python promote_to_close_candidate.py --horizon $ARGS
+          else
+            rc=0
+            python promote_to_close_candidate.py $ARGS || rc=$?
+            hrc=0
+            python promote_to_close_candidate.py --horizon $ARGS || hrc=$?
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then exit "$rc"; fi
+            if [ "$hrc" -ne 0 ] && [ "$hrc" -ne 3 ]; then exit "$hrc"; fi
+            if [ "$rc" -eq 3 ] || [ "$hrc" -eq 3 ]; then exit 3; fi
+          fi

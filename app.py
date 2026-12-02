@@ -32,6 +32,10 @@ from intraday_slot_forecast import (
     forecast_unpredicted_slots,
     normalize_5m_ohlcv,
 )
+from horizon_serving import (
+    forecast_slots_with_horizon_bundle,
+    load_horizon_bundle_from_drive,
+)
 
 # INDstocks credentials and API access are reserved for the singleton Cloud Run worker.
 os.environ["INDSTOCKS_AUTH_MODE"] = "disabled"
@@ -590,6 +594,52 @@ def _cached_nifty_5m_history() -> pd.DataFrame:
     return combined.loc[~combined.index.duplicated(keep="last")].tail(60 * 78)
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_horizon_champion_bundle(refresh_revision: int = 0) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
+    """Load the promoted pooled multi-horizon v2 bundle from Drive when available."""
+    del refresh_revision
+    return load_horizon_bundle_from_drive()
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _cached_drive_raw_parquet(remote_parts: tuple[str, ...]) -> pd.DataFrame | None:
+    """Best-effort download of an auxiliary parquet table (F&O or daily_context) from Drive."""
+    try:
+        from persistent_store import GoogleDriveStore
+
+        store = GoogleDriveStore()
+        parent = store.root_id
+        for part in remote_parts[:-1]:
+            hit = store._find_child(parent, part, "application/vnd.google-apps.folder")
+            if not hit:
+                return None
+            parent = hit["id"]
+        file_item = store._find_child(parent, remote_parts[-1])
+        if not file_item:
+            return None
+        raw = store.service.files().get_media(fileId=file_item["id"]).execute()
+        payload = raw.read() if hasattr(raw, "read") else bytes(raw)
+        return pd.read_parquet(io.BytesIO(payload))
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _cached_v2_auxiliary_context() -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
+    """Optional F&O + daily_context tables used by v2 horizon bundles."""
+    ctx_df = _cached_drive_raw_parquet(("production_data", "nse_official", "context", "daily_context.parquet"))
+    fno_df = None
+    for name in (
+        "fno_daily_features_2026.parquet",
+        "fno_daily_features_2024_2026.parquet",
+        "fno_daily_features_2025_2026.parquet",
+    ):
+        fno_df = _cached_drive_raw_parquet(("production_data", "nse_official", "fno", name))
+        if fno_df is not None and not fno_df.empty:
+            break
+    return fno_df, ctx_df
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def _cached_all_nse_session_close_predictions(
     selected_symbol: str, refresh_revision: int = 0
@@ -812,20 +862,37 @@ def _cached_all_nse_session_close_predictions(
         })
         slot += pd.Timedelta(minutes=5)
 
-    # Lagging and future slots without a stored cycle are evaluated with the
-    # direct multi-horizon 5-minute model (trained on the symbol's historical
-    # 5-minute sessions and anchored to the latest observed intraday state).
-    # Only if insufficient 5m history exists do unpredicted slots fall back to
-    # carrying the latest stored forecast forward.
+    # Lagging and future slots without a stored cycle are evaluated first with
+    # the promoted pooled multi-horizon v2 bundle (slot_curve.py) when one is
+    # available on Drive, and otherwise fall back to the per-symbol local
+    # forecaster (intraday_slot_forecast.py) or carried latest forecast.
     forecast_meta: dict[str, Any] = {}
     try:
         symbol_5m = _cached_symbol_5m_history(canonical)
         nifty_5m = _cached_nifty_5m_history()
-        forecast_meta = forecast_unpredicted_slots(
-            symbol_5m,
-            slots,
-            market_df=nifty_5m if not nifty_5m.empty else None,
-        )
+        champ_meta, horizon_bundle, hz_reason = _cached_horizon_champion_bundle(refresh_revision)
+        if horizon_bundle is not None:
+            fno_df, ctx_df = _cached_v2_auxiliary_context()
+            forecast_meta = forecast_slots_with_horizon_bundle(
+                horizon_bundle,
+                symbol_5m,
+                slots,
+                champion_meta=champ_meta,
+                symbol=canonical,
+                market_df=nifty_5m if not nifty_5m.empty else None,
+                fno_df=fno_df,
+                ctx_df=ctx_df,
+                now_ist=now_ist,
+            )
+        if forecast_meta.get("status") != "OK" or int(forecast_meta.get("forecast_count") or 0) == 0:
+            fallback_meta = forecast_unpredicted_slots(
+                symbol_5m,
+                slots,
+                market_df=nifty_5m if not nifty_5m.empty else None,
+            )
+            if horizon_bundle is None:
+                fallback_meta["horizon_bundle_reason"] = hz_reason
+            forecast_meta = fallback_meta
     except Exception as exc:
         forecast_meta = {"status": "ERROR", "reason": f"{type(exc).__name__}: {str(exc)[:180]}"}
 
@@ -2129,6 +2196,7 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
             (slot.get("prediction") or {}).get("reference_price_source") or ""
         ).upper() == "PREVIOUS_PREDICTED_CLOSE"
     )
+    forecast_meta = slot_predictions.get("forecast_meta") or {}
     if stored_slots or forecast_count:
         parts = [f"{len(stored_slots)} stored cycle(s)"]
         if stored_slots:
@@ -2137,9 +2205,16 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
         if chained_count:
             parts.append(f"{chained_count} chained missing-quote cycle(s)")
         if forecast_count:
-            parts.append(
-                f"{forecast_count} forward slot(s) predicted via multi-horizon 5m model (status FORECAST)"
-            )
+            if forecast_meta.get("model_family") == "pooled_horizon_v2":
+                ver = forecast_meta.get("model_version") or "v2"
+                gate = forecast_meta.get("gate") or "UNKNOWN"
+                parts.append(
+                    f"{forecast_count} slot(s) via pooled horizon v2 ({ver}, gate {gate})"
+                )
+            else:
+                parts.append(
+                    f"{forecast_count} forward slot(s) via per-symbol fallback (no promoted horizon champion yet)"
+                )
         if carried_count:
             parts.append(
                 f"{carried_count} fallback slot(s) carried (status LATEST)"

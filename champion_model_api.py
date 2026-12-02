@@ -220,6 +220,17 @@ def _fno_overrides(row: pd.Series, fno: dict[str, Any] | None, ctx_columns: list
     return row
 
 
+def _append_horizon_cols(row: pd.Series, ms: dict) -> pd.Series:
+    """Populate horizon columns at the close horizon (k = minutes_to_close / 5) for horizon_model=True bundles."""
+    if not ms.get("horizon_model"):
+        return row
+    left = np.round(float(row["minutes_to_close"]) / 5.0)
+    hz = F2.horizon_columns(row.to_frame().T, np.array([left])).iloc[0]
+    for k, v in hz.items():
+        row[k] = v
+    return row
+
+
 def _latest_features(price_df: pd.DataFrame, market_df: pd.DataFrame | None = None, fno: dict[str, Any] | None = None,
                      decision_timestamp: Any = None, feature_names: list[str] | None = None) -> dict[str, float]:
     x = _norm(price_df)
@@ -243,8 +254,25 @@ def _latest_features(price_df: pd.DataFrame, market_df: pd.DataFrame | None = No
         raise ValueError("Feature row unavailable: the decision bar must be a closed 5-minute candle on the grid, with "
                          "enough contiguous history, an on-time session start, and a stamp <= 15:25")
     row = _fno_overrides(f.loc[ts].copy(), fno, ctx_cols)
+    row = _append_horizon_cols(row, ms)
     names = list(feature_names) if feature_names else _declared(ms)
     return {n: float(row[n]) for n in names}
+
+
+def open_features(prior_bars: pd.DataFrame, session_date: Any, open_price: float, fno: dict[str, Any] | None = None,
+                  feature_names: list[str] | None = None) -> dict[str, float]:
+    """Feature dict for the 09:15 slot before the first 5m bar closes. Raises RuntimeError unless v2 + include_open."""
+    _, ms = _target()
+    if ms.get("feature_set") != "v2" or not ms.get("include_open"):
+        raise RuntimeError("Champion was not trained with 09:15 open rows (needs --feature-set v2 --include-open)")
+    names = list(feature_names) if feature_names else _declared(ms)
+    ctx_cols = list(ms.get("ctx_columns") or [])
+    feats = F2.open_features_from_history(_norm(prior_bars), pd.Timestamp(session_date), float(open_price), fno,
+                                          {c: (fno or {}).get(c, (fno or {}).get(c[4:])) for c in ctx_cols}, ctx_cols, names)
+    if ms.get("horizon_model"):
+        row = _append_horizon_cols(pd.Series(feats), ms)
+        feats = {n: float(row.get(n, np.nan)) for n in names}
+    return feats
 
 
 def predict_open(prior_bars: pd.DataFrame, session_date: Any, open_price: float, fno: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -253,13 +281,28 @@ def predict_open(prior_bars: pd.DataFrame, session_date: Any, open_price: float,
     Only available when the champion is a v2 bundle trained with ``--include-open``; otherwise raises RuntimeError so the
     table shows the slot as unavailable instead of inventing a value."""
     _, ms = _target()
-    if ms.get("feature_set") != "v2" or not ms.get("include_open"):
-        raise RuntimeError("Champion was not trained with 09:15 open rows (needs --feature-set v2 --include-open)")
     names = _declared(ms)
-    ctx_cols = list(ms.get("ctx_columns") or [])
-    feats = F2.open_features_from_history(_norm(prior_bars), pd.Timestamp(session_date), float(open_price), fno,
-                                          {c: (fno or {}).get(c, (fno or {}).get(c[4:])) for c in ctx_cols}, ctx_cols, names)
+    feats = open_features(prior_bars, session_date, open_price, fno, names)
     X = pd.DataFrame([feats], columns=names).astype("float32")
     p, er = P.predict(ms, X)
     return {"probability_up": float(p[0]), "expected_return": float(er[0]), "features": feats,
             "readiness": float(X.notna().mean(axis=1).iloc[0])}
+
+
+def predict_slot_curve(price_df: pd.DataFrame, market_df: pd.DataFrame | None = None, fno: dict[str, Any] | None = None,
+                       decision_timestamp: Any = None, smooth: bool = True) -> pd.DataFrame:
+    """Predict an independent forecast curve for every remaining 5-minute slot from a horizon-model champion."""
+    import slot_curve
+
+    _, ms = _target()
+    if not ms.get("horizon_model"):
+        raise RuntimeError("Champion bundle was not trained with --horizon-model")
+    x = _norm(price_df)
+    if x.empty:
+        raise ValueError("No usable intraday OHLC data")
+    ts = x.index[-1] if decision_timestamp is None else pd.Timestamp(decision_timestamp)
+    ts = ts.tz_localize("Asia/Kolkata") if ts.tzinfo is None else ts.tz_convert("Asia/Kolkata")
+    base_names = list(ms.get("base_features") or _declared(ms))
+    base_feats = _latest_features(x, market_df=market_df, fno=fno, decision_timestamp=ts, feature_names=base_names)
+    price_now = float(x.loc[x.index <= ts, "Close"].iloc[-1])
+    return slot_curve.curve_from_features(ms, base_feats, price_now, smooth=smooth)

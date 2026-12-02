@@ -683,7 +683,10 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     ctx_frames = []
     for spec in a.context_parquet:
-        path, _, mode = spec.partition(":")
+        if spec.endswith(":trade_date"):
+            path, mode = spec[: -len(":trade_date")], "trade_date"
+        else:
+            path, mode = spec, ""
         frame = pd.read_parquet(path)
         ctx_frames.append(F2.shift_trade_date_to_valid_from(frame) if mode == "trade_date" else frame)
     if a.feature_set == "v2":

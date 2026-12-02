@@ -28,6 +28,8 @@ import joblib
 
 CANDIDATE_PREFIX = "models/to_close"
 CHAMPION_PREFIX = "production_data/all_nse_champion"
+HORIZON_CANDIDATE_PREFIX = "models/horizon"
+HORIZON_CHAMPION_PREFIX = "production_data/all_nse_horizon_champion"
 ACTIVATE_AFTER = 3
 
 
@@ -139,6 +141,9 @@ def promote(
         "holdout_trading": result.get("holdout_trading"),
         "gate": result.get("gate") or deploy.get("gate"),
     }
+    for extra_key in ("holdout_auc_by_horizon", "holdout_calibration_by_horizon", "holdout_return_ic"):
+        if extra_key in result:
+            horizon[extra_key] = result.get(extra_key)
 
     decision = "DRY_RUN" if dry_run else ("PROMOTE" if passed or force else "KEEP_PREVIOUS")
     if previous and previous.get("bundle_sha256") == sha:
@@ -152,6 +157,10 @@ def promote(
         "bundle_sha256": sha,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "feature_module": deploy.get("feature_module", "features_5m"),
+        "feature_set": deploy.get("feature_set", "v1"),
+        "target_mode": deploy.get("target_mode", "sign"),
+        "include_open": bool(deploy.get("include_open", False)),
+        "horizon_model": bool(deploy.get("horizon_model", False)),
         "target": "target_session_close",
         "feature_count": len(deploy.get("features") or []),
         "feature_warmup": deploy.get("feature_warmup"),
@@ -198,12 +207,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--force", action="store_true", help="publish even when the gate verdict is FAIL")
     ap.add_argument("--activate-after", type=int, default=ACTIVATE_AFTER,
                     help="consecutive PASS nights before serving leaves HOLD")
-    ap.add_argument("--candidate-prefix", default=CANDIDATE_PREFIX)
-    ap.add_argument("--champion-prefix", default=CHAMPION_PREFIX)
+    ap.add_argument("--horizon", action="store_true",
+                    help="promote the multi-horizon per-slot candidate (models/horizon -> production_data/all_nse_horizon_champion)")
+    ap.add_argument("--candidate-prefix", default="")
+    ap.add_argument("--champion-prefix", default="")
     a = ap.parse_args(argv)
 
-    candidate_store = _make_store(a.candidate_prefix)
-    champion_store = _make_store(a.champion_prefix)
+    cand_prefix = a.candidate_prefix.strip().strip("/") or (
+        HORIZON_CANDIDATE_PREFIX if a.horizon else CANDIDATE_PREFIX
+    )
+    champ_prefix = a.champion_prefix.strip().strip("/") or (
+        HORIZON_CHAMPION_PREFIX if a.horizon else CHAMPION_PREFIX
+    )
+    candidate_store = _make_store(cand_prefix)
+    champion_store = _make_store(champ_prefix)
     try:
         out = promote(candidate_store, champion_store, run_id=a.run_id, dry_run=a.dry_run,
                       force=a.force, activate_after=a.activate_after)

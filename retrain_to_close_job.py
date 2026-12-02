@@ -52,6 +52,7 @@ INDEX_SYMBOLS = {
     "NIFTY50",
 }
 REMOTE_MODELS = "models/to_close"
+REMOTE_HORIZON_MODELS = "models/horizon"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -418,8 +419,9 @@ def _upload_run(
     status: dict[str, Any],
     artifacts: list[Path],
     status_path: Path,
+    remote_models: str = REMOTE_MODELS,
 ) -> dict[str, Any]:
-    remote_base = f"{REMOTE_MODELS}/runs/{run_id}"
+    remote_base = f"{remote_models}/runs/{run_id}"
     uploaded = []
     for path in artifacts:
         if not path.is_file() or path.stat().st_size == 0:
@@ -449,10 +451,31 @@ def _upload_run(
     latest_path.write_text(json.dumps(latest, indent=2, sort_keys=True), encoding="utf-8")
     store.upload_or_update(
         latest_path,
-        f"{REMOTE_MODELS}/latest.json",
+        f"{remote_models}/latest.json",
         mime_type="application/json",
     )
-    return {"uploaded": uploaded, "latest": f"{REMOTE_MODELS}/latest.json"}
+    return {"uploaded": uploaded, "latest": f"{remote_models}/latest.json"}
+
+
+def _v2_context_args(data_root: Path, store: Any, fno_path: Path, local_mode: bool) -> tuple[list[str], str]:
+    """Build v2 context flags (F&O extra columns + optional daily_context.parquet)."""
+    ctx_path = None
+    try:
+        ctx_path = (
+            _local_first(data_root, CONTEXT_REL, CONTEXT_FILES)
+            if local_mode
+            else _remote_first(store, CONTEXT_REL, CONTEXT_FILES)
+        )
+    except Exception:  # noqa: BLE001 - context is optional; the F&O columns still apply
+        ctx_path = None
+    ctx_label = str(ctx_path) if ctx_path else "ABSENT: global cues, news and delivery factors not used"
+    args = ["--context-parquet", f"{fno_path}:trade_date"]
+    include = ["fno_atm_iv", "fno_iv_change"]
+    if ctx_path:
+        args += ["--context-parquet", str(ctx_path)]
+        include += [c for c in pd.read_parquet(ctx_path).columns if c not in ("date", "symbol")]
+    args += ["--context-include", ",".join(include)]
+    return args, ctx_label
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -480,6 +503,17 @@ def main(argv: list[str] | None = None) -> int:
         help="train the v2 candidate: extra price-structure factors, 09:15 open row, z-score target, flat rows dropped, "
         "F&O ATM IV / IV change and (if present on Drive) daily_context.parquet; also reports the v1 baseline on the same rows",
     )
+    parser.add_argument(
+        "--horizon-model",
+        action="store_true",
+        help="train the pooled multi-horizon per-slot candidate (implies v2 + zscore + drop-flat + include-open, uploaded to models/horizon)",
+    )
+    parser.add_argument(
+        "--also-horizon",
+        action="store_true",
+        help="after training the primary to-close candidate, also train and upload the multi-horizon per-slot candidate to models/horizon",
+    )
+    parser.add_argument("--candidate-prefix", type=str, default="", help="Override Drive candidate prefix (default: models/horizon for --horizon-model, else models/to_close)")
     parser.add_argument("--stride", type=int, default=3)
     parser.add_argument("--n-splits", type=int, default=4)
     parser.add_argument("--max-train-rows", type=int, default=2_500_000)
@@ -490,6 +524,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.consolidate_live_days < 0 or args.consolidate_live_days > 30:
         raise ValueError("--consolidate-live-days must be between 0 and 30")
+    remote_prefix = (
+        args.candidate_prefix.strip().strip("/")
+        or (REMOTE_HORIZON_MODELS if args.horizon_model else REMOTE_MODELS)
+    )
 
     work = args.work_root.resolve()
     data_root = args.drive_root.resolve() if args.drive_root else work / "drive"
@@ -512,6 +550,7 @@ def main(argv: list[str] | None = None) -> int:
         "max_symbols": args.max_symbols,
         "cost": args.cost,
         "warmup_bars": args.warmup_bars,
+        "horizon_model": bool(args.horizon_model),
         "status": "STARTED",
     }
     store = None
@@ -529,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
             artifacts.append(status_path)
         if store is not None and not args.no_upload:
             try:
-                uploaded = _upload_run(store, run_id, status, artifacts, status_path)
+                uploaded = _upload_run(store, run_id, status, artifacts, status_path, remote_models=remote_prefix)
                 status.update(uploaded)
                 status_path.write_text(
                     json.dumps(status, indent=2, sort_keys=True), encoding="utf-8"
@@ -709,57 +748,46 @@ def main(argv: list[str] | None = None) -> int:
         if not list((bars_dir / "parts").glob("part-*.parquet")):
             raise RuntimeError("assembler produced no training parts")
 
-        train_cmd = [
-            sys.executable,
-            "pretrain_pipeline.py",
-            "--backfill-parquet",
-            str(bars_dir / "parts"),
-            "--market-parquet",
-            str(nifty_path),
-            "--fno-parquet",
-            str(fno_path),
-            "--out",
-            str(out),
-            "--cost",
-            str(args.cost),
-            "--warmup-bars",
-            str(args.warmup_bars),
-            "--min-train-sessions",
-            str(min_train),
-            "--holdout-sessions",
-            str(holdout),
-            "--n-splits",
-            str(args.n_splits),
-            "--stride",
-            str(args.stride),
-            "--max-train-rows",
-            str(args.max_train_rows),
-        ]
-        if args.v2:
-            ctx_path = None
-            try:
-                ctx_path = (
-                    _local_first(data_root, CONTEXT_REL, CONTEXT_FILES)
-                    if args.drive_root
-                    else _remote_first(store, CONTEXT_REL, CONTEXT_FILES)
-                )
-            except Exception:  # noqa: BLE001 - context is optional; the F&O columns still apply
-                ctx_path = None
-            status["daily_context"] = str(ctx_path) if ctx_path else "ABSENT: global cues, news and delivery factors not used"
-            write_status()
-            warm_at = train_cmd.index("--warmup-bars") + 1
-            train_cmd[warm_at] = "0"
-            train_cmd += [
-                "--feature-set", "v2", "--target-mode", "zscore", "--drop-flat", "--include-open", "--ab",
-                "--context-parquet", f"{fno_path}:trade_date",
+        def _build_train_cmd(target_out: Path, *, use_v2: bool, use_horizon: bool) -> list[str]:
+            cmd = [
+                sys.executable,
+                "pretrain_pipeline.py",
+                "--backfill-parquet",
+                str(bars_dir / "parts"),
+                "--market-parquet",
+                str(nifty_path),
+                "--fno-parquet",
+                str(fno_path),
+                "--out",
+                str(target_out),
+                "--cost",
+                str(args.cost),
+                "--warmup-bars",
+                "0" if (use_v2 or use_horizon) else str(args.warmup_bars),
+                "--min-train-sessions",
+                str(min_train),
+                "--holdout-sessions",
+                str(holdout),
+                "--n-splits",
+                str(args.n_splits),
+                "--stride",
+                str(args.stride),
+                "--max-train-rows",
+                str(args.max_train_rows),
             ]
-            include = ["fno_atm_iv", "fno_iv_change"]
-            if ctx_path:
-                train_cmd += ["--context-parquet", str(ctx_path)]
-                import pandas as _pd  # column names only; the file is small
+            if use_v2 or use_horizon:
+                ctx_args, ctx_label = _v2_context_args(data_root, store, fno_path, bool(args.drive_root))
+                status["daily_context"] = ctx_label
+                write_status()
+                cmd += ["--feature-set", "v2", "--target-mode", "zscore", "--drop-flat", "--include-open"]
+                if use_horizon:
+                    cmd += ["--horizon-model"]
+                else:
+                    cmd += ["--ab"]
+                cmd += ctx_args
+            return cmd
 
-                include += [c for c in _pd.read_parquet(ctx_path).columns if c not in ("date", "symbol")]
-            train_cmd += ["--context-include", ",".join(include)]
+        train_cmd = _build_train_cmd(out, use_v2=bool(args.v2), use_horizon=bool(args.horizon_model))
         if _run(train_cmd, log_dir / "train.log") != 0:
             write_status(status="TRAINING_FAILED")
             return finish(1)
@@ -786,7 +814,52 @@ def main(argv: list[str] | None = None) -> int:
                 "training_report_sha256": _sha256(training_report),
             }
         )
+        if args.horizon_model:
+            status["holdout_auc_by_horizon"] = result.get("holdout_auc_by_horizon")
+            status["holdout_return_ic"] = result.get("holdout_return_ic")
         write_status()
+
+        if args.also_horizon and not args.horizon_model:
+            hz_out = out.parent / f"{out.name}_horizon"
+            hz_out.mkdir(parents=True, exist_ok=True)
+            hz_log = log_dir / "train_horizon.log"
+            hz_cmd = _build_train_cmd(hz_out, use_v2=True, use_horizon=True)
+            if _run(hz_cmd, hz_log) != 0:
+                status["horizon_run"] = {"status": "TRAINING_FAILED"}
+                write_status()
+            else:
+                hz_report = hz_out / "training_report.json"
+                hz_bundle = hz_out / "candidate_bundle.joblib"
+                if not hz_bundle.is_file() or not hz_report.is_file():
+                    raise RuntimeError("horizon trainer did not write candidate bundle and report")
+                hz_doc = json.loads(hz_report.read_text(encoding="utf-8"))
+                hz_res = hz_doc.get("result", {})
+                hz_status_path = work / "retrain_horizon_status.json"
+                hz_status: dict[str, Any] = {
+                    **{k: status[k] for k in ("run_id", "started_at_utc", "universe", "sessions_requested", "max_symbols", "cost", "trained_through", "daily_context") if k in status},
+                    "warmup_bars": 0,
+                    "horizon_model": True,
+                    "status": "COMPLETED_PASS" if hz_res.get("verdict") == "PASS" else "COMPLETED_FAIL",
+                    "training_verdict": hz_res.get("verdict"),
+                    "training_sessions": status.get("training_sessions"),
+                    "training_coverage": hz_doc.get("coverage"),
+                    "gate": hz_res.get("gate") or {},
+                    "holdout_auc": hz_res.get("holdout_auc"),
+                    "holdout_auc_by_horizon": hz_res.get("holdout_auc_by_horizon"),
+                    "holdout_return_ic": hz_res.get("holdout_return_ic"),
+                    "holdout_trading": hz_res.get("holdout_trading"),
+                    "candidate_bundle_sha256": _sha256(hz_bundle),
+                    "training_report_sha256": _sha256(hz_report),
+                    "finished_at_utc": _now(),
+                }
+                hz_status_path.write_text(json.dumps(hz_status, indent=2, sort_keys=True), encoding="utf-8")
+                if store is not None and not args.no_upload:
+                    hz_up = _upload_run(store, run_id, hz_status, [hz_report, hz_bundle, hz_log, hz_status_path], hz_status_path, remote_models=REMOTE_HORIZON_MODELS)
+                    hz_status.update(hz_up)
+                status["horizon_run"] = hz_status
+                print("HORIZON_RETRAIN_STATUS=" + json.dumps(hz_status, sort_keys=True), flush=True)
+                write_status()
+
         return finish(0)
     except Exception as exc:
         traceback.print_exc()

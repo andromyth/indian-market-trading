@@ -39,7 +39,10 @@ def main() -> None:
             print("global series that failed to download (left NaN):", failed)
         frames.append(C.global_context_from_long(long, sessions))
     for spec in a.extra:
-        path, _, mode = spec.partition(":")
+        if spec.endswith(":trade_date"):
+            path, mode = spec[: -len(":trade_date")], "trade_date"
+        else:
+            path, mode = spec, ""
         f = pd.read_parquet(path)
         frames.append(shift_trade_date_to_valid_from(f) if mode == "trade_date" else f)
     out = C.merge_context(*frames)
