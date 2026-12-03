@@ -112,6 +112,10 @@ def test_end_to_end_horizon_bundle_is_coherent_and_causal():
     res, bundle = P.run_target(z, feats, a)
     assert bundle["horizon_model"] is True and bundle["scale_col"] == "exp_move_h" and "k_steps" in bundle["features"]
     assert set(res["holdout_auc_by_horizon"]) == {"5_to_15m", "20_to_60m", "65_to_180m", "over_180m"}
+    # the display gate is reported separately from the trading verdict, and travels with the bundle
+    assert set(res["forecast_gate"]) == {"finite_outputs", "not_worse_than_no_change", "auc_not_below_chance"}
+    assert res["forecast_verdict"] in ("PASS", "FAIL") and bundle["forecast_verdict"] == res["forecast_verdict"]
+    assert np.isfinite(res["holdout_zscore_r2"])
     sym = bars[bars.symbol == "SYN02"].set_index("Timestamp")[["Open", "High", "Low", "Close", "Volume"]]
     d0 = sorted(set(sym.index.floor("D")))[-1]
     d0 = d0.tz_convert("Asia/Kolkata") if d0.tzinfo else d0

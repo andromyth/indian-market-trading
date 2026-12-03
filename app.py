@@ -27,7 +27,7 @@ from ui_charts import (
     render_probability_gauge_html,
     signal_pill_html,
 )
-from slot_table import build_slot_table_rows
+from slot_table import build_slot_table_rows, carry_reason
 from intraday_slot_forecast import (
     forecast_unpredicted_slots,
     normalize_5m_ohlcv,
@@ -907,6 +907,7 @@ def _cached_all_nse_session_close_predictions(
             ):
                 item["carried_prediction"] = latest_stored["prediction"]
                 item["carried_from_label"] = latest_stored["slot_label"]
+                item["carried_reason"] = carry_reason(forecast_meta)
 
     # Show every slot from market open through the session close; do not trim
     # leading empty slots so the desk displays from 09:15 IST onward.

@@ -23,6 +23,19 @@ SLOT_TABLE_COLUMNS = (
 )
 
 
+def carry_reason(forecast_meta: dict[str, Any] | None) -> str:
+    """Short reason the independent per-slot forecasts are missing ("" when they are present).
+
+    Carried rows (``LATEST``) repeat one stored target for every future slot. Saying why lets the desk tell a missing horizon bundle
+    from a missing history or a worker outage instead of reading the table as a real forecast."""
+    meta = forecast_meta or {}
+    if meta.get("status") == "OK" and int(meta.get("forecast_count") or 0) > 0:
+        return ""
+    why = str(meta.get("horizon_bundle_reason") or meta.get("reason") or meta.get("status") or "unknown").strip()
+    why = why.split(": ", 1)[-1] if why.startswith("production_data/") else why
+    return f"NO_INDEPENDENT_FORECAST: {why}"[:90]
+
+
 def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
     """One display row per 5-minute slot for the intraday desk table.
 
@@ -135,6 +148,8 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
                 exp_ret = (float(fc_price) / anchor_price) ** (remaining / anchor_horizon) - 1.0
 
             status = f"LATEST · {carried_from}"
+            if str(slot.get("carried_reason") or "").strip():
+                status += f" · {str(slot['carried_reason']).strip()}"
         else:
             # The reference basis is the slot's own actual price when it exists.
             # When the actual is missing, capture stores the previous predicted

@@ -453,6 +453,24 @@ def horizon_calibration(p, y, horizon_min) -> dict:
     return out
 
 
+def forecast_display_gate(auc: dict, p: np.ndarray, z_true: np.ndarray, z_hat: np.ndarray) -> tuple[dict, float]:
+    """Does showing this model's per-slot forecasts do harm? Independent of the net-of-cost trading gate.
+
+    The trading gate asks "can BUY/SELL beat costs" and a per-slot price forecast can fail it every night while still being a fair
+    forecast. This gate asks only: finite outputs, not worse than forecasting "no change" (R2 of the standardised move >= -0.01),
+    and holdout AUC not significantly below chance. BUY/SELL stay governed by the trading verdict."""
+    z_true, z_hat = np.asarray(z_true, float), np.asarray(z_hat, float)
+    ok = np.isfinite(z_true) & np.isfinite(z_hat)
+    zt = np.clip(z_true[ok], -4, 4)
+    r2 = float(1.0 - np.sum((zt - z_hat[ok]) ** 2) / np.sum(zt ** 2)) if ok.sum() >= 100 and np.sum(zt ** 2) > 0 else float("nan")
+    mean, lower = auc.get("mean"), auc.get("lower")
+    upper = 2.0 * float(mean) - float(lower) if mean is not None and lower is not None else float("nan")
+    checks = {"finite_outputs": bool(np.isfinite(p).all() and len(z_true) and ok.mean() > 0.99),
+              "not_worse_than_no_change": bool(np.isfinite(r2) and r2 >= -0.01),
+              "auc_not_below_chance": bool(np.isfinite(upper) and upper >= 0.5)}
+    return checks, r2
+
+
 def session_ic(er: np.ndarray, fr: np.ndarray, sessions: np.ndarray, min_rows: int = 100) -> dict:
     """Mean per-session Spearman correlation between predicted and realised return (does the SIZE of the call carry information)."""
     from scipy.stats import spearmanr
@@ -578,6 +596,14 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
         gate["cv_fold_stability"] = (sum(pos) / len(pos)) >= 0.6
     res["gate"] = gate
     res["verdict"] = "PASS" if all(gate.values()) else "FAIL"
+    if "horizon_min" in ho.columns and zmode:
+        scale_h = ho[scale_col].to_numpy(float)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z_hat_h = erh / scale_h
+        fchecks, fr2 = forecast_display_gate(res["holdout_auc"], ph, ho["z_target"].to_numpy(float), z_hat_h)
+        res["forecast_gate"] = fchecks
+        res["holdout_zscore_r2"] = fr2
+        res["forecast_verdict"] = "PASS" if all(fchecks.values()) else "FAIL"
     if evaluate_only:
         # the frozen holdout model (fit on CV sessions only) with the same metadata a deployed bundle carries, so it can be
         # scored on sessions it never saw (scripts/intraday_slot_ab.py)
@@ -608,6 +634,8 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
     deploy["thresholds"] = {"buy_p": thr["t_buy"] if thr else None, "sell_p": round(1 - thr["t_buy"], 3) if thr else None,
                             "min_edge": a.cost if getattr(a, "use_edge", True) else None}
     deploy["gate"] = res["verdict"]
+    if "forecast_verdict" in res:
+        deploy["forecast_verdict"] = res["forecast_verdict"]
     deploy["features"] = features
     horizon_model = "horizon_min" in z.columns
     deploy["feature_module"] = "features_5m_v2" if features and "exp_move_to_close" in features else "features_5m"

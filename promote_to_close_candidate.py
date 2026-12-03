@@ -105,6 +105,24 @@ def _version(champion_store, trained_through: str, sha: str) -> str:
     return version
 
 
+def _display_verdict(result: dict) -> tuple[str, str]:
+    """PASS/FAIL for SHOWING a horizon bundle's per-slot forecasts (not for trading on them), and where it came from.
+
+    Uses the training report's ``forecast_verdict``. Candidates trained before that field existed are judged from their holdout AUC
+    (upper bound not below chance, probabilities inside 2% to 98%); with nothing to judge from the answer is FAIL."""
+    fv = result.get("forecast_verdict")
+    if fv in ("PASS", "FAIL"):
+        return fv, "training_report"
+    auc = result.get("holdout_auc") or {}
+    try:
+        upper = 2.0 * float(auc.get("mean")) - float(auc.get("lower"))
+    except (TypeError, ValueError):
+        return "FAIL", "no_forecast_evidence"
+    rng = result.get("holdout_p_range")
+    in_range = rng is None or (float(rng[0]) >= 0.02 - 1e-9 and float(rng[1]) <= 0.98 + 1e-9)
+    return ("PASS" if upper >= 0.5 and in_range else "FAIL"), "derived_from_holdout_auc"
+
+
 def promote(
     candidate_store,
     champion_store,
@@ -125,6 +143,11 @@ def promote(
 
     previous = _read_json(champion_store, "champion.json")
     passed = verdict == "PASS"
+    # A per-slot (horizon) bundle is served for its forecasts; BUY/SELL stay gated by the trading verdict and its streak, so a bundle
+    # that cannot beat costs is promoted for display with every signal held. A to-close bundle still needs the trading PASS.
+    is_horizon = bool(deploy.get("horizon_model"))
+    display_verdict, display_source = _display_verdict(result) if is_horizon else (None, None)
+    serve_ok = (display_verdict == "PASS") if is_horizon else passed
     old, pass_streak, fail_streak, active = _streak(
         previous, trained_through=trained_through, passed=passed, activate_after=activate_after
     )
@@ -141,11 +164,17 @@ def promote(
         "holdout_trading": result.get("holdout_trading"),
         "gate": result.get("gate") or deploy.get("gate"),
     }
+    if is_horizon:
+        horizon["forecast_verdict"] = display_verdict
+        horizon["forecast_verdict_source"] = display_source
+        for extra_key in ("forecast_gate", "holdout_zscore_r2"):
+            if extra_key in result:
+                horizon[extra_key] = result.get(extra_key)
     for extra_key in ("holdout_auc_by_horizon", "holdout_calibration_by_horizon", "holdout_return_ic"):
         if extra_key in result:
             horizon[extra_key] = result.get(extra_key)
 
-    decision = "DRY_RUN" if dry_run else ("PROMOTE" if passed or force else "KEEP_PREVIOUS")
+    decision = "DRY_RUN" if dry_run else ("PROMOTE" if serve_ok or force else "KEEP_PREVIOUS")
     if previous and previous.get("bundle_sha256") == sha:
         decision = "ALREADY_PROMOTED"
 
@@ -186,6 +215,9 @@ def promote(
         "bundle_sha256": sha,
         "previous_version": (previous or {}).get("version"),
     }
+    if is_horizon:
+        out["forecast_verdict"] = display_verdict
+        out["signals_active"] = active
 
     if decision in {"DRY_RUN", "KEEP_PREVIOUS", "ALREADY_PROMOTED"}:
         return out

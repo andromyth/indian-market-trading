@@ -68,7 +68,11 @@ python build_session_table.py --bundle out_horizon/candidate_bundle.joblib --sym
     --bars-parquet bars_5m.parquet --market-parquet nifty_5m.parquet --fno-parquet fno.parquet --out table.csv
 ```
 
-Read `training_report.json`. For the per-slot bundle: `result.holdout_auc_by_horizon`, `result.holdout_calibration_by_horizon`, `result.holdout_return_ic`, `result.verdict`. Promote only on PASS.
+Read `training_report.json`. For the per-slot bundle: `result.holdout_auc_by_horizon`, `result.holdout_calibration_by_horizon`, `result.holdout_return_ic`, `result.verdict` and `result.forecast_verdict`.
+
+Two gates, two jobs. For a per-slot bundle, `forecast_verdict` decides whether the bundle is promoted and its forecasts are shown: finite outputs, no worse than forecasting "no change" (`result.holdout_zscore_r2` >= -0.01), and holdout AUC not significantly below chance. `verdict` is the net-of-cost trading gate and only controls BUY/SELL: a promoted bundle with a FAIL trading verdict shows every signal as HOLD. A to-close bundle is still promoted on the trading verdict alone. (An earlier version of this section said "promote only on PASS" for the per-slot bundle. That was wrong: it kept bundles that forecast fairly but could not clear costs out of the champion folder, so the dashboard had nothing to load and fell back to carried rows.)
+
+When the dashboard cannot load a horizon bundle, carried rows now say why in the Status column, for example `LATEST · 12:05 IST · NO_INDEPENDENT_FORECAST: champion.json missing`.
 
 ## 4. What was verified
 
