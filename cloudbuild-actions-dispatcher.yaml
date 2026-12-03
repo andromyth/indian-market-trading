@@ -1,0 +1,24 @@
+# Cloud Build config for the Cloud Scheduler -> GitHub Actions dispatcher.
+#
+# Usage (called by .github/workflows/deploy_actions_dispatcher.yml):
+#   gcloud builds submit \
+#     --project=$PROJECT_ID \
+#     --config=cloudbuild-actions-dispatcher.yaml \
+#     --substitutions=_IMAGE=<full-image-uri> \
+#     .
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - --file=Dockerfile.actions-dispatcher
+      - --tag=$_IMAGE
+      - .
+    timeout: 300s
+
+images:
+  - $_IMAGE
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+timeout: 600s

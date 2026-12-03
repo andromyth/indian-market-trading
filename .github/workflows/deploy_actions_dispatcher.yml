@@ -1,0 +1,205 @@
+name: Deploy Cloud Scheduler → GitHub Actions dispatcher
+
+# Durable replacement for the unreliable `on.schedule` crons on the three
+# after-market pipeline stages. Cloud Scheduler (Asia/Kolkata) calls a private
+# Cloud Run service with OIDC; the service dispatches the matching
+# workflow_dispatch event using a GitHub token held in Secret Manager.
+#
+# Prerequisite: add a repository secret GITHUB_ACTIONS_PAT containing a token
+# with "Actions: read and write" for andromyth/indian-market-trading.
+
+on:
+  workflow_dispatch:
+    inputs:
+      update_token:
+        description: "Write GITHUB_ACTIONS_PAT into Secret Manager (true) or reuse the stored version (false)"
+        required: false
+        default: "true"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-actions-dispatcher
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      PROJECT_ID: indian-market-trading
+      REGION: asia-south1
+      SERVICE: actions-dispatcher
+      SCHEDULER_SA: indian-market-scheduler@indian-market-trading.iam.gserviceaccount.com
+      SECRET: github-actions-dispatch-token
+      IMAGE_REPO: asia-south1-docker.pkg.dev/indian-market-trading/cloud-run-source-deploy
+      GITHUB_REPOSITORY_NAME: andromyth/indian-market-trading
+      GITHUB_ACTIONS_PAT: ${{ secrets.GITHUB_ACTIONS_PAT }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          project_id: indian-market-trading
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: indian-market-trading
+
+      - name: Validate GitHub token input and store it in Secret Manager
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcloud services enable secretmanager.googleapis.com --project="$PROJECT_ID" >/dev/null 2>&1 || true
+
+          if [[ "${{ inputs.update_token }}" == "true" ]]; then
+            if [[ -z "$GITHUB_ACTIONS_PAT" ]]; then
+              echo "::error::Repository secret GITHUB_ACTIONS_PAT is missing. Add a fine-grained PAT with 'Actions: read and write' for this repository, then re-run."
+              exit 1
+            fi
+            if ! gcloud secrets describe "$SECRET" --project="$PROJECT_ID" >/dev/null 2>&1; then
+              gcloud secrets create "$SECRET" --project="$PROJECT_ID" --replication-policy=automatic
+            fi
+            printf '%s' "$GITHUB_ACTIONS_PAT" \
+              | gcloud secrets versions add "$SECRET" --project="$PROJECT_ID" --data-file=-
+            echo "TOKEN_VERSION=$(gcloud secrets versions list "$SECRET" --project="$PROJECT_ID" --limit=1 --format='value(name)')"
+          else
+            gcloud secrets describe "$SECRET" --project="$PROJECT_ID" >/dev/null \
+              || { echo "::error::Secret $SECRET does not exist; re-run with update_token=true."; exit 1; }
+          fi
+
+          gcloud secrets add-iam-policy-binding "$SECRET" \
+            --project="$PROJECT_ID" \
+            --member="serviceAccount:$SCHEDULER_SA" \
+            --role="roles/secretmanager.secretAccessor" \
+            --quiet >/dev/null
+          echo "SECRET_ACCESS_CONFIGURED=$SECRET -> $SCHEDULER_SA"
+
+      - name: Ensure the Cloud Scheduler identity exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gcloud iam service-accounts describe "$SCHEDULER_SA" --project="$PROJECT_ID" >/dev/null 2>&1; then
+            gcloud iam service-accounts create indian-market-scheduler \
+              --project="$PROJECT_ID" \
+              --display-name="Cloud Scheduler identity for scheduled triggers"
+          fi
+          # Cloud Scheduler must be able to mint OIDC tokens for this identity.
+          PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
+          gcloud iam service-accounts add-iam-policy-binding "$SCHEDULER_SA" \
+            --project="$PROJECT_ID" \
+            --member="serviceAccount:service-$PROJECT_NUMBER@gcp-sa-cloudscheduler.iam.gserviceaccount.com" \
+            --role="roles/iam.serviceAccountTokenCreator" \
+            --quiet >/dev/null || true
+          DEPLOYER_ACCOUNT="$(gcloud config get-value account 2>/dev/null || true)"
+          if [[ -n "$DEPLOYER_ACCOUNT" && "$DEPLOYER_ACCOUNT" != "(unset)" ]]; then
+            if [[ "$DEPLOYER_ACCOUNT" == *".gserviceaccount.com" ]]; then
+              DEPLOYER_MEMBER="serviceAccount:$DEPLOYER_ACCOUNT"
+            else
+              DEPLOYER_MEMBER="user:$DEPLOYER_ACCOUNT"
+            fi
+            gcloud iam service-accounts add-iam-policy-binding "$SCHEDULER_SA" \
+              --project="$PROJECT_ID" \
+              --member="$DEPLOYER_MEMBER" \
+              --role="roles/iam.serviceAccountUser" \
+              --quiet >/dev/null || true
+          fi
+
+      - name: Build the dispatcher image
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="$IMAGE_REPO/$SERVICE:$GITHUB_SHA"
+          echo "DISPATCHER_IMAGE=$IMAGE"
+          if ! gcloud builds submit \
+            --project="$PROJECT_ID" \
+            --config=cloudbuild-actions-dispatcher.yaml \
+            --substitutions="_IMAGE=$IMAGE" \
+            . ; then
+            BUILD_ID="$(gcloud builds list --project="$PROJECT_ID" --limit=1 --format='value(id)')"
+            echo "CLOUD_BUILD_FAILED_ID=$BUILD_ID"
+            gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" 2>&1 | tail -n 80 || true
+            exit 1
+          fi
+
+      - name: Deploy the private Cloud Run service
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="$IMAGE_REPO/$SERVICE:$GITHUB_SHA"
+          gcloud run deploy "$SERVICE" \
+            --project="$PROJECT_ID" \
+            --region="$REGION" \
+            --image="$IMAGE" \
+            --service-account="$SCHEDULER_SA" \
+            --no-allow-unauthenticated \
+            --cpu=1 --memory=256Mi --concurrency=20 --timeout=60 \
+            --set-env-vars="GITHUB_REPOSITORY=$GITHUB_REPOSITORY_NAME" \
+            --set-secrets="GITHUB_TOKEN=$SECRET:latest" \
+            --quiet
+          gcloud run services add-iam-policy-binding "$SERVICE" \
+            --project="$PROJECT_ID" \
+            --region="$REGION" \
+            --member="serviceAccount:$SCHEDULER_SA" \
+            --role="roles/run.invoker" \
+            --quiet >/dev/null
+
+      - name: Create or update the three Cloud Scheduler jobs
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcloud services enable cloudscheduler.googleapis.com --project="$PROJECT_ID" >/dev/null 2>&1 || true
+          SERVICE_URL="$(gcloud run services describe "$SERVICE" \
+            --project="$PROJECT_ID" --region="$REGION" --format='value(status.url)')"
+          echo "SERVICE_URL=$SERVICE_URL"
+
+          upsert_job() {
+            local job="$1" cron="$2" workflow="$3" description="$4"
+            local common=(
+              --project "$PROJECT_ID"
+              --location "$REGION"
+              --schedule "$cron"
+              --time-zone "Asia/Kolkata"
+              --uri "$SERVICE_URL/dispatch"
+              --http-method POST
+              --message-body "{\"workflow\":\"$workflow\"}"
+              --oidc-service-account-email "$SCHEDULER_SA"
+              --oidc-token-audience "$SERVICE_URL"
+              --attempt-deadline 60s
+              --max-retry-attempts 2
+              --max-retry-duration 120s
+              --min-backoff 10s
+              --max-backoff 30s
+              --max-doublings 1
+            )
+            if gcloud scheduler jobs describe "$job" --project="$PROJECT_ID" --location="$REGION" >/dev/null 2>&1; then
+              gcloud scheduler jobs update http "$job" "${common[@]}" >/dev/null
+            else
+              gcloud scheduler jobs create http "$job" "${common[@]}" --description "$description" >/dev/null
+            fi
+            echo "UPSERTED_JOB=$job schedule=$cron Asia/Kolkata workflow=$workflow"
+          }
+
+          upsert_job "gh-actions-daily-pipeline-stage1" "0 16 * * *" \
+            "daily_snapshot_backfill_pipeline.yml" "16:00 IST snapshot backfill (Cloud Run Job)"
+          upsert_job "gh-actions-daily-pipeline-stage2" "0 18 * * *" \
+            "compile_nse_predictions_pipeline.yml" "18:00 IST ALL-NSE Drive prediction compile"
+          upsert_job "gh-actions-daily-pipeline-stage3" "0 22 * * *" \
+            "model_retraining_pipeline.yml" "22:00 IST prediction learning / model retraining"
+
+      - name: Verify scheduled jobs
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          gcloud scheduler jobs list --project="$PROJECT_ID" --location="$REGION" \
+            --format='table(name,schedule,timeZone,state)' \
+            | grep -E 'NAME|gh-actions-daily-pipeline' || true
+          gcloud run services describe "$SERVICE" \
+            --project="$PROJECT_ID" --region="$REGION" \
+            --format='yaml(status.url,spec.template.spec.serviceAccountName)' || true
