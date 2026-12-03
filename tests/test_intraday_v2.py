@@ -296,3 +296,45 @@ def test_end_to_end_replay_is_causal_and_complete(monkeypatch):
     live = api.predict_open(sym.loc[sym.index < d0], d0, first_open, None)
     assert live["probability_up"] * 100 == pytest.approx(df["P(up)"].iloc[0], rel=1e-4)
     assert live["expected_return"] * 100 == pytest.approx(float(df["Exp. return (%)"].iloc[0].replace("%", "")), abs=0.006)
+
+
+def test_index_ctx_frames_matches_prepare_ctx_multi():
+    ctx_global = pd.DataFrame(
+        {
+            "date": ["2026-01-05", "2026-01-06"],
+            "g_spx": [0.7, -0.3],
+            "v": [9.0, 8.0],
+        }
+    )
+    ctx_stock = pd.DataFrame(
+        {
+            "date": ["2026-01-05", "2026-01-05", "2026-01-06"],
+            "symbol": ["aaa.ns", "BBB", "AAA"],
+            "v": [1.0, 2.0, np.nan],
+            "news": [0.4, 0.8, 0.5],
+        }
+    )
+    cols = ["ctx_g_spx", "ctx_v", "ctx_news", "ctx_missing"]
+    idx = F2.index_ctx_frames([ctx_global, ctx_stock], cols)
+    for sym in ("AAA", "BBB", "CCC"):
+        got = idx.for_symbol(sym)
+        want = F2.prepare_ctx_multi([ctx_global, ctx_stock], sym, cols)
+        pd.testing.assert_frame_equal(got.reset_index(drop=True), want.reset_index(drop=True))
+
+
+def test_fit_models_handles_all_nan_columns_without_hgb_imputer(world):
+    z = P.prepare_target(_tbl(world), F2.FEATURES_5M_V2, drop_flat=True)
+    X = z[F2.FEATURES_5M_V2].astype("float32").copy()
+    X["fno_pcr"] = np.nan
+    m = P.fit_models(
+        X,
+        z.target.to_numpy(int),
+        z.future_return.to_numpy(float),
+        np.ones(len(z)),
+        seed=7,
+        zt=z.z_target.to_numpy(float),
+    )
+    assert not hasattr(m["classifier_hgb"], "named_steps")
+    assert not hasattr(m["regressor_hgb"], "named_steps")
+    pc, er, zh = P.predict_components(m, X.tail(50))
+    assert np.isfinite(pc).all() and np.isfinite(er).all() and np.isfinite(zh).all()

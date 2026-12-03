@@ -53,6 +53,111 @@ _OPEN_KEEP_V1 = {"gap_pct", "prev_day_ret", "fno_pcr", "fno_oi_change", "fno_fut
 # ----------------------------------------------------------------------------------------------------------
 # daily context (global cues, news, delivery, extra F&O columns)
 # ----------------------------------------------------------------------------------------------------------
+def _finalize_ctx_columns(out: pd.DataFrame, columns: list[str] | None) -> pd.DataFrame | None:
+    if columns is not None:
+        for name in columns:
+            if name not in out.columns:
+                out[name] = np.nan
+        out = out[["_date", *columns]]
+    return out if len(out) else None
+
+
+class _CtxIndex:
+    """Pre-indexed daily context lookup so 500-symbol loops avoid copying the full context table."""
+
+    def __init__(
+        self,
+        per_frame: list[tuple[pd.DataFrame | None, dict[str, pd.DataFrame]]],
+        columns: list[str] | None = None,
+    ) -> None:
+        self._per_frame = per_frame
+        self._columns = columns
+
+    def for_symbol(self, symbol: str) -> pd.DataFrame | None:
+        if not self._per_frame:
+            return None
+        sym_u = str(symbol).upper()
+        parts: list[pd.DataFrame] = []
+        for global_df, by_sym in self._per_frame:
+            stock_df = by_sym.get(sym_u)
+            if global_df is not None and stock_df is not None:
+                combined = pd.concat(
+                    [global_df.assign(_spec=0), stock_df.assign(_spec=1)],
+                    ignore_index=True,
+                )
+                combined = (
+                    combined.sort_values(["_date", "_spec"], kind="mergesort")
+                    .drop(columns="_spec")
+                    .groupby("_date", sort=True)
+                    .last()
+                    .reset_index()
+                )
+                parts.append(combined)
+            elif stock_df is not None:
+                parts.append(stock_df)
+            elif global_df is not None:
+                parts.append(global_df)
+        if not parts:
+            return None
+        out = parts[0].copy() if len(parts) == 1 else parts[0]
+        for p in parts[1:]:
+            dup = [c for c in p.columns if c in out.columns and c != "_date"]
+            out = out.merge(p.drop(columns=dup), on="_date", how="outer")
+        out = out.sort_values("_date")
+        return _finalize_ctx_columns(out, self._columns)
+
+
+def index_ctx_frames(frames, columns: list[str] | None = None) -> _CtxIndex:
+    """Parse and partition context DataFrames once by (global, symbol) before per-symbol feature building."""
+    if frames is None:
+        return _CtxIndex([], columns)
+    if isinstance(frames, pd.DataFrame):
+        frames = [frames]
+    per_frame: list[tuple[pd.DataFrame | None, dict[str, pd.DataFrame]]] = []
+    for f in frames:
+        if f is None or len(f) == 0:
+            continue
+        lower = {str(c).strip().lower(): c for c in f.columns}
+        dc = next((lower[k] for k in ("date", "valid_from", "trade_date") if k in lower), None)
+        if dc is None:
+            continue
+        sc = lower.get("symbol")
+        skip = {dc, sc} - {None}
+        src_cols = [c for c in f.columns if c not in skip]
+        parsed = pd.DataFrame(
+            {"_date": pd.to_datetime(f[dc], errors="coerce").dt.tz_localize(None).dt.normalize()}
+        )
+        for c in src_cols:
+            name = c if str(c).startswith("ctx_") else f"ctx_{c}"
+            parsed[name] = pd.to_numeric(f[c], errors="coerce").to_numpy()
+        if sc is not None:
+            parsed["_sym"] = f[sc].astype(str).str.upper().str.replace(".NS", "", regex=False).str.strip()
+        parsed = parsed.dropna(subset=["_date"])
+        if parsed.empty:
+            continue
+        if sc is None:
+            glob = parsed.sort_values("_date", kind="mergesort").groupby("_date", sort=True).last().reset_index()
+            per_frame.append((glob if len(glob) else None, {}))
+            continue
+        is_glob = parsed["_sym"].isin(["", "*", "NAN", "NONE", "ALL"])
+        glob_raw = parsed.loc[is_glob].drop(columns="_sym")
+        glob = (
+            glob_raw.sort_values("_date", kind="mergesort").groupby("_date", sort=True).last().reset_index()
+            if len(glob_raw)
+            else None
+        )
+        by_sym: dict[str, pd.DataFrame] = {}
+        stock_raw = parsed.loc[~is_glob]
+        if len(stock_raw):
+            stock_raw = stock_raw.sort_values("_date", kind="mergesort")
+            for sym, grp in stock_raw.groupby("_sym", sort=False):
+                collapsed = grp.drop(columns="_sym").groupby("_date", sort=True).last().reset_index()
+                if len(collapsed):
+                    by_sym[sym] = collapsed
+        per_frame.append((glob if (glob is not None and len(glob)) else None, by_sym))
+    return _CtxIndex(per_frame, columns)
+
+
 def prepare_ctx(ctx: pd.DataFrame | None, symbol: str, columns: list[str] | None = None) -> pd.DataFrame | None:
     """Filter a daily context table to one symbol and prefix its numeric columns with ``ctx_``.
 
@@ -476,11 +581,13 @@ def build_training_table_5m_v2(bars: pd.DataFrame, market: pd.DataFrame | None, 
                                ctx_exact: bool = True, stride: int = 3, warmup: int = 0,
                                include_open: bool = True) -> pd.DataFrame:
     mkt = market_features_5m_v2(market) if market is not None and len(market) else None
+    fno_by_sym = F1.index_fno(fno)
+    ctx_index = index_ctx_frames(ctx, ctx_columns or None)
     parts = []
     for sym, g in bars.groupby("symbol", sort=True):
         x = g.set_index("Timestamp")[["Open", "High", "Low", "Close", "Volume"]].sort_index()
-        feats = make_features_5m_v2(x, mkt, prepare_fno(fno, sym), warmup,
-                                    prepare_ctx_multi(ctx, sym, ctx_columns or None), ctx_columns, ctx_exact, include_open)
+        feats = make_features_5m_v2(x, mkt, fno_by_sym.get(str(sym).upper()), warmup,
+                                    ctx_index.for_symbol(sym), ctx_columns, ctx_exact, include_open)
         if feats.empty:
             continue
         lab = make_label_close_v2(x, feats.index)
@@ -553,13 +660,15 @@ def build_horizon_table_5m_v2(bars: pd.DataFrame, market: pd.DataFrame | None, f
     """Rows of (decision time, target slot): features at the decision, horizon features, and ``fr_slot`` = price at the slot /
     price at the decision - 1. Label column is ``fr_slot``; ``horizon_min`` = 5 * steps ahead."""
     mkt = market_features_5m_v2(market) if market is not None and len(market) else None
+    fno_by_sym = F1.index_fno(fno)
+    ctx_index = index_ctx_frames(ctx, ctx_columns or None)
     syms = sorted(bars["symbol"].unique())
     cap = max(1, int(max_rows * 1.1 / max(1, len(syms))))
     rng = np.random.default_rng(seed)
     parts = []
     for sym, g in bars.groupby("symbol", sort=True):
         x = g.set_index("Timestamp")[["Open", "High", "Low", "Close", "Volume"]].sort_index()
-        feats = make_features_5m_v2(x, mkt, prepare_fno(fno, sym), warmup, prepare_ctx_multi(ctx, sym, ctx_columns or None),
+        feats = make_features_5m_v2(x, mkt, fno_by_sym.get(str(sym).upper()), warmup, ctx_index.for_symbol(sym),
                                     ctx_columns, ctx_exact, include_open)
         if feats.empty:
             continue

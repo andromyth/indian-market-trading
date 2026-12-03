@@ -88,6 +88,35 @@ def _mask_windows(f: pd.DataFrame, pos: np.ndarray, contig: dict) -> pd.DataFram
     return f
 
 
+def index_fno(fno: pd.DataFrame | None) -> dict[str, pd.DataFrame]:
+    """Pre-index the daily F&O table by normalized symbol once before per-symbol loops."""
+    if fno is None or len(fno) == 0:
+        return {}
+    lower = {str(c).strip().lower(): c for c in fno.columns}
+    dc = next((lower[k] for k in ("date", "trade_date", "timestamp") if k in lower), None)
+    sc = next((lower[k] for k in ("symbol", "ticker", "underlying") if k in lower), None)
+    if dc is None or sc is None:
+        return {}
+    out = pd.DataFrame(
+        {
+            "_sym": fno[sc].astype(str).str.upper().str.replace(".NS", "", regex=False),
+            "_date": pd.to_datetime(fno[dc], errors="coerce").dt.normalize().dt.tz_localize(None),
+        }
+    )
+    for name, aliases in FNO_ALIASES.items():
+        src = next((lower[a] for a in aliases if a in lower), None)
+        out[name] = pd.to_numeric(fno[src], errors="coerce").to_numpy() if src else np.nan
+    out = out.dropna(subset=["_date"])
+    if out.empty:
+        return {}
+    out = out.sort_values("_date", kind="mergesort")
+    by_sym: dict[str, pd.DataFrame] = {}
+    for sym, grp in out.groupby("_sym", sort=False):
+        if sym:
+            by_sym[sym] = grp.drop(columns="_sym").drop_duplicates("_date", keep="last").reset_index(drop=True)
+    return by_sym
+
+
 def prepare_fno(fno: pd.DataFrame | None, symbol: str) -> pd.DataFrame | None:
     """Filter the daily F&O table to one symbol and rename columns to FNO_COLS."""
     if fno is None or len(fno) == 0:
@@ -236,10 +265,11 @@ def build_training_table_5m(bars: pd.DataFrame, market: pd.DataFrame | None, fno
     so rows are heavily overlapping: the independent unit is the SESSION, not the row.
     """
     mkt = market_features_5m(market) if market is not None and len(market) else None
+    fno_by_sym = index_fno(fno)
     parts = []
     for sym, g in bars.groupby("symbol", sort=True):
         x = g.set_index("Timestamp")[["Open", "High", "Low", "Close", "Volume"]].sort_index()
-        feats = make_features_5m(x, mkt, prepare_fno(fno, sym), warmup)
+        feats = make_features_5m(x, mkt, fno_by_sym.get(str(sym).upper()), warmup)
         if feats.empty:
             continue
         lab = make_label_close(x).reindex(feats.index)

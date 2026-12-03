@@ -233,3 +233,19 @@ def test_log_tail_reads_last_lines_and_handles_missing(tmp_path):
     log.write_text("\n".join(f"line-{i}" for i in range(60)), encoding="utf-8")
     tail = job._log_tail(log, lines=5)
     assert tail == ["line-55", "line-56", "line-57", "line-58", "line-59"]
+
+
+def test_cleanup_symbol_archives_keeps_nifty_and_removes_equity_dirs(tmp_path):
+    archive = tmp_path / job.ARCHIVE_REL
+    nifty_file = archive / f"symbol={job.NIFTY_SYMBOL}" / job.NIFTY_FILES[0]
+    eq_a = archive / "symbol=INFY" / "INFY.parquet"
+    eq_b = archive / "symbol=TCS" / "TCS.parquet"
+    for p in (nifty_file, eq_a, eq_b):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"parquet")
+
+    removed = job._cleanup_symbol_archives(tmp_path)
+    assert removed == 2
+    assert nifty_file.is_file()
+    assert not eq_a.parent.exists()
+    assert not eq_b.parent.exists()

@@ -212,6 +212,10 @@ def _imp():
     return SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)
 
 
+def _select_rows(X: pd.DataFrame | np.ndarray, mask: np.ndarray) -> pd.DataFrame | np.ndarray:
+    return X.loc[mask] if hasattr(X, "loc") else X[mask]
+
+
 def fit_models(X: pd.DataFrame, y: np.ndarray, fr: np.ndarray, w: np.ndarray, seed: int,
                zt: np.ndarray | None = None, scale_col: str = "exp_move_to_close") -> dict:
     """Fit the classifier pair and the return pair. With ``zt`` (z-score target) the regressors learn the standardised
@@ -224,28 +228,64 @@ def fit_models(X: pd.DataFrame, y: np.ndarray, fr: np.ndarray, w: np.ndarray, se
         ok = np.ones(len(fr), bool)
         lo, hi = np.nanquantile(fr, [0.005, 0.995])
         tgt = np.clip(fr, lo, hi)
+    all_ok = bool(ok.all())
     reg_loss = "squared_error" if zmode else "absolute_error"
-    m = {
-        "classifier_hgb": Pipeline([("imputer", _imp()), ("model", HistGradientBoostingClassifier(
-            max_iter=200, learning_rate=0.04, max_leaf_nodes=15, min_samples_leaf=400,
-            l2_regularization=5.0, random_state=seed))]),
-        "classifier_logistic": Pipeline([("imputer", _imp()), ("scale", StandardScaler()),
-                                         ("model", LogisticRegression(max_iter=3000, class_weight="balanced", random_state=seed))]),
-        "regressor_hgb": Pipeline([("imputer", _imp()), ("model", HistGradientBoostingRegressor(
-            loss=reg_loss, max_iter=200, learning_rate=0.04, max_leaf_nodes=15,
-            min_samples_leaf=400, l2_regularization=5.0, random_state=seed))]),
-        "regressor_ridge": Pipeline([("imputer", _imp()), ("scale", StandardScaler()), ("model", Ridge(alpha=5.0))]),
-    }
-    m["classifier_hgb"].fit(X, y, model__sample_weight=w)
-    m["classifier_logistic"].fit(X, y, model__sample_weight=w)
-    m["regressor_hgb"].fit(X.loc[ok] if hasattr(X, "loc") else X[ok], tgt[ok])
-    m["regressor_ridge"].fit(X.loc[ok] if hasattr(X, "loc") else X[ok], tgt[ok])
+
+    # HistGradientBoosting handles NaNs natively; skipping SimpleImputer(add_indicator=True)
+    # avoids doubling the column count and creating multi-GB imputed copies at 2.5M rows.
+    clf_hgb = HistGradientBoostingClassifier(
+        max_iter=200, learning_rate=0.04, max_leaf_nodes=15, min_samples_leaf=400,
+        l2_regularization=5.0, random_state=seed,
+    )
+    clf_hgb.fit(X, y, sample_weight=w)
+
+    reg_hgb = HistGradientBoostingRegressor(
+        loss=reg_loss, max_iter=200, learning_rate=0.04, max_leaf_nodes=15,
+        min_samples_leaf=400, l2_regularization=5.0, random_state=seed,
+    )
+    X_ok = X if all_ok else _select_rows(X, ok)
+    tgt_ok = tgt if all_ok else tgt[ok]
+    reg_hgb.fit(X_ok, tgt_ok)
+    if not all_ok:
+        del X_ok
+
+    # Fit linear heads on a single in-place scaled matrix and free it immediately.
+    imp_clf = _imp()
+    scale_clf = StandardScaler(copy=False)
+    Xs = scale_clf.fit_transform(imp_clf.fit_transform(X))
+    lr = LogisticRegression(max_iter=3000, class_weight="balanced", random_state=seed)
+    lr.fit(Xs, y, sample_weight=w)
+    clf_log = Pipeline([("imputer", imp_clf), ("scale", scale_clf), ("model", lr)])
+
+    ridge = Ridge(alpha=5.0, copy_X=False)
+    if all_ok:
+        ridge.fit(Xs, tgt)
+        reg_ridge = Pipeline([("imputer", imp_clf), ("scale", scale_clf), ("model", ridge)])
+    else:
+        del Xs
+        gc.collect()
+        imp_reg = _imp()
+        scale_reg = StandardScaler(copy=False)
+        X_ok = _select_rows(X, ok)
+        Xs = scale_reg.fit_transform(imp_reg.fit_transform(X_ok))
+        del X_ok
+        ridge.fit(Xs, tgt_ok)
+        reg_ridge = Pipeline([("imputer", imp_reg), ("scale", scale_reg), ("model", ridge)])
+    del Xs
+    gc.collect()
+
     up, dn = fr[fr > 0], fr[fr < 0]
-    m["blend"] = {"classifier_hgb_weight": 0.5, "regressor_hgb_weight": 0.5, "return_alpha": 1.0,
+    m = {
+        "classifier_hgb": clf_hgb,
+        "classifier_logistic": clf_log,
+        "regressor_hgb": reg_hgb,
+        "regressor_ridge": reg_ridge,
+        "blend": {"classifier_hgb_weight": 0.5, "regressor_hgb_weight": 0.5, "return_alpha": 1.0,
                   "return_beta_direction": 0.0,
                   "direction_up_return": float(up.mean()) if len(up) else 0.001,
                   "direction_down_return": float(dn.mean()) if len(dn) else -0.001,
-                  "target_mode": "zscore" if zmode else "sign", "scale_col": scale_col}
+                  "target_mode": "zscore" if zmode else "sign", "scale_col": scale_col},
+    }
     return m
 
 
@@ -500,30 +540,47 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
     zmode = bool(getattr(a, "target_mode", "sign") == "zscore" and scale_col in features and "z_target" in z.columns)
     cv_n = n_sess - a.holdout_sessions - 1                     # one embargo session before holdout
     sid = z["sess_id"].to_numpy()
-    cv = z[sid < cv_n]
-    ho = z[sid >= n_sess - a.holdout_sessions]
+    target_arr = z["target"].to_numpy(int)
+    fr_arr = z["future_return"].to_numpy(float)
+    zt_arr = z["z_target"].to_numpy(float) if zmode else None
+    wt_arr = z[weight_col].to_numpy(float)
+    mtc_arr = z["minutes_to_close"].to_numpy(float)
+    ks_arr = z["k_steps"].to_numpy(float) if "k_steps" in z.columns else None
+    scale_arr = z[scale_col].to_numpy(float) if zmode else None
+    hm_arr = z["horizon_min"].to_numpy(float) if "horizon_min" in z.columns else None
 
-    def xy(df):
-        zt = df["z_target"].to_numpy(float) if zmode else None
-        return df[features].astype("float32"), df["target"].to_numpy(int), df["future_return"].to_numpy(float), zt
+    cv_mask = sid < cv_n
+    ho_idx = np.flatnonzero(sid >= n_sess - a.holdout_sessions)
+    cv_rows = int(cv_mask.sum())
+    cv_target_mean = float(target_arr[cv_mask].mean())
 
-    def cap(df):
-        return df.sample(a.max_train_rows, random_state=7) if len(df) > a.max_train_rows else df
+    def xy_idx(idx: np.ndarray) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, np.ndarray | None]:
+        X = z[features].iloc[idx]
+        if any(dt != np.float32 for dt in X.dtypes):
+            X = X.astype("float32")
+        return X, target_arr[idx], fr_arr[idx], (zt_arr[idx] if zt_arr is not None else None)
+
+    def sample_idx(idx: np.ndarray) -> np.ndarray:
+        if len(idx) <= a.max_train_rows:
+            return idx
+        sel = np.random.RandomState(7).choice(len(idx), size=a.max_train_rows, replace=False)
+        return idx[sel]
 
     oof = []
     for k, (tr_s, te_s) in enumerate(make_folds(cv_n, a.n_splits, a.min_train_sessions)):
-        tr = cap(cv[cv["sess_id"].isin(tr_s)])
-        te = cv[cv["sess_id"].isin(te_s)]
-        Xt, yt, ft, zt_ = xy(tr)
-        m = fit_models(Xt, yt, ft, train_weights(ft, tr["sess_id"].to_numpy(), a.half_life, tr[weight_col].to_numpy()),
+        tr_idx = sample_idx(np.flatnonzero(np.isin(sid, tr_s)))
+        te_idx = np.flatnonzero(np.isin(sid, te_s))
+        Xt, yt, ft, zt_ = xy_idx(tr_idx)
+        m = fit_models(Xt, yt, ft, train_weights(ft, sid[tr_idx], a.half_life, wt_arr[tr_idx]),
                        seed=20261100 + k, zt=zt_, scale_col=scale_col)
-        Xe, ye, fe, _ = xy(te)
+        del tr_idx, Xt, yt, ft, zt_
+        Xe, ye, fe, _ = xy_idx(te_idx)
         pc, er, zh = predict_components(m, Xe)
-        oof.append(pd.DataFrame({"p_cls": pc, "zh": zh, "er": er, "fr": fe, "y": ye, "sid": te["sess_id"].to_numpy(), "fold": k,
-                                 "z": te["z_target"].to_numpy(float) if zmode else np.nan,
-                                 "ks": te["k_steps"].to_numpy(float) if "k_steps" in te.columns else np.nan,
-                                 "scale": te[scale_col].to_numpy(float) if zmode else np.nan}))
-        del tr, te, Xt, yt, ft, zt_, m, Xe, ye, fe, pc, er, zh
+        oof.append(pd.DataFrame({"p_cls": pc, "zh": zh, "er": er, "fr": fe, "y": ye, "sid": sid[te_idx], "fold": k,
+                                 "z": zt_arr[te_idx] if zmode else np.nan,
+                                 "ks": ks_arr[te_idx] if ks_arr is not None else np.nan,
+                                 "scale": scale_arr[te_idx] if zmode else np.nan}))
+        del te_idx, m, Xe, ye, fe, pc, er, zh
         gc.collect()
     oof = pd.concat(oof, ignore_index=True)
     shrink = None
@@ -543,31 +600,31 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
                            getattr(a, "use_edge", True))
 
     # Frozen chain on the untouched holdout: models fit on CV sessions only.
-    tr = cap(cv)
-    Xt, yt, ft, zt_ = xy(tr)
-    m_eval = fit_models(Xt, yt, ft, train_weights(ft, tr["sess_id"].to_numpy(), a.half_life, tr[weight_col].to_numpy()),
+    cv_tr_idx = sample_idx(np.flatnonzero(cv_mask))
+    Xt, yt, ft, zt_ = xy_idx(cv_tr_idx)
+    m_eval = fit_models(Xt, yt, ft, train_weights(ft, sid[cv_tr_idx], a.half_life, wt_arr[cv_tr_idx]),
                         seed=20261199, zt=zt_, scale_col=scale_col)
-    del tr, Xt, yt, ft, zt_
+    del cv_tr_idx, cv_mask, Xt, yt, ft, zt_
     m_eval["stacker"] = stacker
     m_eval["return_shrink"] = shrink
     m_eval["calibration"] = cal
-    Xh, yh, fh, _ = xy(ho)
+    Xh, yh, fh, _ = xy_idx(ho_idx)
     ph, erh = predict(m_eval, Xh)
-    sh = ho["sess_id"].to_numpy()
+    sh = sid[ho_idx]
     del Xh
     gc.collect()
 
     res = {"horizon": h, "cv_sessions": int(cv_n), "holdout_sessions": int(a.holdout_sessions),
-           "cv_rows": int(len(cv)), "holdout_rows": int(len(ho)),
+           "cv_rows": cv_rows, "holdout_rows": int(len(ho_idx)),
            "target_mode": "zscore" if zmode else "sign", "feature_count": len(features),
            "oof_auc_overall": float(roc_auc_score(oof["y"], oof["p"])),
            "holdout_auc": session_auc(ph, yh, sh),
            "holdout_brier": float(brier_score_loss(yh, ph)),
-           "holdout_brier_baseline": float(brier_score_loss(yh, np.full(len(yh), cv["target"].mean()))),   # training base rate, not the oracle holdout rate
-           "holdout_auc_by_time_left": bucket_auc(ph, yh, sh, ho["minutes_to_close"].to_numpy()),
-           **({"holdout_auc_by_horizon": horizon_bucket_auc(ph, yh, sh, ho["horizon_min"].to_numpy()),
-               "holdout_calibration_by_horizon": horizon_calibration(ph, yh, ho["horizon_min"].to_numpy())}
-              if "horizon_min" in ho.columns else {}),
+           "holdout_brier_baseline": float(brier_score_loss(yh, np.full(len(yh), cv_target_mean))),   # training base rate, not the oracle holdout rate
+           "holdout_auc_by_time_left": bucket_auc(ph, yh, sh, mtc_arr[ho_idx]),
+           **({"holdout_auc_by_horizon": horizon_bucket_auc(ph, yh, sh, hm_arr[ho_idx]),
+               "holdout_calibration_by_horizon": horizon_calibration(ph, yh, hm_arr[ho_idx])}
+              if hm_arr is not None else {}),
            "holdout_return_ic": session_ic(erh, fh, sh),
            "holdout_sign_agreement": float(np.mean(np.sign(ph - 0.5) == np.sign(erh))),
            "holdout_p_range": [float(np.min(ph)), float(np.max(ph))],
@@ -596,11 +653,11 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
         gate["cv_fold_stability"] = (sum(pos) / len(pos)) >= 0.6
     res["gate"] = gate
     res["verdict"] = "PASS" if all(gate.values()) else "FAIL"
-    if "horizon_min" in ho.columns and zmode:
-        scale_h = ho[scale_col].to_numpy(float)
+    if hm_arr is not None and zmode:
+        scale_h = scale_arr[ho_idx]
         with np.errstate(divide="ignore", invalid="ignore"):
             z_hat_h = erh / scale_h
-        fchecks, fr2 = forecast_display_gate(res["holdout_auc"], ph, ho["z_target"].to_numpy(float), z_hat_h)
+        fchecks, fr2 = forecast_display_gate(res["holdout_auc"], ph, zt_arr[ho_idx], z_hat_h)
         res["forecast_gate"] = fchecks
         res["holdout_zscore_r2"] = fr2
         res["forecast_verdict"] = "PASS" if all(fchecks.values()) else "FAIL"
@@ -618,14 +675,16 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
         return res, m_eval
 
     # Release CV/holdout evaluation artifacts before refitting on the full window.
-    del m_eval, cv, ho, oof, yh, fh, ph, erh, sh
+    del m_eval, oof, yh, fh, ph, erh, sh, ho_idx
     gc.collect()
 
     # Deployment refit on every session (CV + holdout) with the frozen recipe.
-    allz = cap(z)
-    Xa, ya, fa, za = xy(allz)
-    deploy = fit_models(Xa, ya, fa, train_weights(fa, allz["sess_id"].to_numpy(), a.half_life, allz[weight_col].to_numpy()),
+    all_idx = sample_idx(np.arange(len(z)))
+    Xa, ya, fa, za = xy_idx(all_idx)
+    deploy = fit_models(Xa, ya, fa, train_weights(fa, sid[all_idx], a.half_life, wt_arr[all_idx]),
                         seed=20261299, zt=za, scale_col=scale_col)
+    del all_idx, Xa, ya, fa, za
+    gc.collect()
     deploy["stacker"] = stacker
     deploy["return_shrink"] = shrink
     deploy["calibration"] = cal
@@ -767,6 +826,12 @@ def main() -> None:
     del deploy
     gc.collect()
     if a.ab and a.feature_set == "v2" and not getattr(a, "horizon_model", False):
+        keep_ab = list(dict.fromkeys([
+            "symbol", "decision_ts", "session", "sess_id", "future_return", "target", "minutes_to_close",
+            *FEATURES_5M,
+        ]))
+        z = z[[c for c in keep_ab if c in z.columns]]
+        gc.collect()
         base_args = argparse.Namespace(**{**vars(a), "target_mode": "sign"})
         res_b, _ = run_target(z, list(FEATURES_5M), base_args, evaluate_only=True)
         res["ab_baseline_v1_features_sign_target"] = {k: res_b.get(k) for k in (

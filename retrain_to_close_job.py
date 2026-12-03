@@ -467,6 +467,20 @@ def _log_tail(path: Path, lines: int = 40) -> list[str]:
 MIN_CTX_SESSIONS = 120  # a context column needs this many populated sessions to be usable in training
 
 
+def _cleanup_symbol_archives(data_root: Path) -> int:
+    """Remove downloaded equity symbol parquets after assembly to reclaim Cloud Run tmpfs RAM."""
+    archive_dir = data_root / ARCHIVE_REL
+    if not archive_dir.is_dir():
+        return 0
+    removed = 0
+    for path in archive_dir.glob("symbol=*"):
+        if not path.is_dir() or path.name == f"symbol={NIFTY_SYMBOL}":
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        removed += 1
+    return removed
+
+
 def _usable_context_columns(
     ctx: pd.DataFrame, min_sessions: int = MIN_CTX_SESSIONS
 ) -> tuple[list[str], list[str]]:
@@ -794,6 +808,10 @@ def main(argv: list[str] | None = None) -> int:
             write_status()
         if not list((bars_dir / "parts").glob("part-*.parquet")):
             raise RuntimeError("assembler produced no training parts")
+        if not args.drive_root:
+            # Release tmpfs memory held by the 500 downloaded symbol archives before training starts.
+            removed = _cleanup_symbol_archives(data_root)
+            print(f"TMPFS_CLEANUP_SYMBOL_DIRS={removed}", flush=True)
 
         def _build_train_cmd(target_out: Path, *, use_v2: bool, use_horizon: bool) -> list[str]:
             cmd = [
