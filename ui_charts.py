@@ -240,6 +240,37 @@ def _to_ist_naive_timestamp(series: pd.Series) -> pd.Series:
     return ts
 
 
+def _price_scale_domain(values, *extra: float | None) -> list[float] | None:
+    """Return a dynamic [low, high] price domain derived from actual prices.
+
+    Each stock is scaled to its own price range instead of a shared/fixed axis,
+    so small absolute moves (₹2 on a ₹7 stock, or 20 paise) stay visible just as
+    well as larger moves on a stock trading in the 1000s. Extra price levels
+    (e.g. a forecast target) are folded in so they remain inside the view.
+
+    Padding is a blend of the data span, the price level, and a small absolute
+    floor, which also keeps flat/near-constant series from collapsing to a
+    zero-height domain.
+    """
+    nums = []
+    for v in values:
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(f) and f > 0:
+            nums.append(f)
+    for v in extra:
+        if v is not None and np.isfinite(float(v)) and float(v) > 0:
+            nums.append(float(v))
+    if not nums:
+        return None
+    lo, hi = min(nums), max(nums)
+    span = hi - lo
+    pad = max(span * 0.05, hi * 0.01, 0.05)
+    return [max(0.0, lo - pad), hi + pad]
+
+
 def build_delivery_candlestick_forecast_chart(
     history_df: pd.DataFrame | None,
     ohlc_forecast: dict[str, Any] | None,
@@ -292,6 +323,20 @@ def build_delivery_candlestick_forecast_chart(
     if hist_rows.empty and fc_df.empty:
         return None
 
+    # Dynamic, stock-value based Y domain: scale to this stock's own price
+    # action rather than a fixed axis so small absolute moves stay legible.
+    price_values: list[float] = []
+    if not hist_rows.empty:
+        price_values.extend(
+            hist_rows[["open", "high", "low", "close"]].to_numpy(dtype=float).ravel().tolist()
+        )
+    if not fc_df.empty:
+        price_values.extend(
+            fc_df[["open", "high", "low", "close"]].to_numpy(dtype=float).ravel().tolist()
+        )
+    y_domain = _price_scale_domain(price_values)
+    y_scale = alt.Scale(domain=y_domain) if y_domain else alt.Scale(zero=False)
+
     layers: list[alt.Chart] = []
     if not hist_rows.empty:
         color_scale = alt.Scale(domain=["Up", "Down"], range=["#10b981", "#ef4444"])
@@ -300,7 +345,7 @@ def build_delivery_candlestick_forecast_chart(
             .mark_rule(strokeWidth=1.4)
             .encode(
                 x=alt.X("session_dt:T", title=None, axis=alt.Axis(format="%d %b", labelAngle=-25)),
-                y=alt.Y("low:Q", title="Price (₹)", scale=alt.Scale(zero=False)),
+                y=alt.Y("low:Q", title="Price (₹)", scale=y_scale),
                 y2="high:Q",
                 color=alt.Color("dir:N", scale=color_scale, legend=None),
             )
@@ -310,7 +355,7 @@ def build_delivery_candlestick_forecast_chart(
             .mark_bar(size=6, cornerRadius=1.5)
             .encode(
                 x=alt.X("session_dt:T", title=None),
-                y=alt.Y("open:Q", scale=alt.Scale(zero=False)),
+                y=alt.Y("open:Q", scale=y_scale),
                 y2="close:Q",
                 color=alt.Color("dir:N", scale=color_scale, legend=None),
                 tooltip=[
@@ -348,7 +393,7 @@ def build_delivery_candlestick_forecast_chart(
             .mark_area(color="#0f766e", opacity=0.16)
             .encode(
                 x=alt.X("session_dt:T", title=None),
-                y=alt.Y("low:Q", scale=alt.Scale(zero=False)),
+                y=alt.Y("low:Q", scale=y_scale),
                 y2="high:Q",
             )
         )
@@ -357,7 +402,7 @@ def build_delivery_candlestick_forecast_chart(
             .mark_line(color="#0f766e", strokeWidth=2.4, strokeDash=[5, 4])
             .encode(
                 x=alt.X("session_dt:T", title=None),
-                y=alt.Y("close:Q", scale=alt.Scale(zero=False)),
+                y=alt.Y("close:Q", scale=y_scale),
             )
         )
         fc_pts = (
@@ -365,7 +410,7 @@ def build_delivery_candlestick_forecast_chart(
             .mark_circle(color="#0f766e", size=62, stroke="#ffffff", strokeWidth=1.5)
             .encode(
                 x=alt.X("session_dt:T", title=None),
-                y=alt.Y("close:Q", scale=alt.Scale(zero=False)),
+                y=alt.Y("close:Q", scale=y_scale),
                 tooltip=[
                     alt.Tooltip("horizon:N", title="Forecast"),
                     alt.Tooltip("date_str:N", title="Session"),
@@ -407,6 +452,11 @@ def build_intraday_price_chart(
         return None
     df["time_str"] = df["bar_dt"].dt.strftime("%d %b %H:%M")
 
+    # Dynamic, stock-value based Y domain: use this stock's own price range so
+    # a small absolute move stays visible regardless of the share's price band.
+    y_domain = _price_scale_domain(df["close"].tolist(), target_close)
+    y_scale = alt.Scale(domain=y_domain) if y_domain else alt.Scale(zero=False)
+
     sig = str(signal or "HOLD").upper()
     accent = "#059669" if sig == "BUY" else ("#dc2626" if sig == "SELL" else "#0f766e")
 
@@ -429,7 +479,7 @@ def build_intraday_price_chart(
         )
         .encode(
             x=alt.X("bar_dt:T", title=None, axis=alt.Axis(format="%H:%M", labelAngle=0)),
-            y=alt.Y("close:Q", title="Price (₹)", scale=alt.Scale(zero=False)),
+            y=alt.Y("close:Q", title="Price (₹)", scale=y_scale),
             tooltip=[
                 alt.Tooltip("time_str:N", title="Time (IST)"),
                 alt.Tooltip("close:Q", title="Close", format=",.2f"),
@@ -443,7 +493,7 @@ def build_intraday_price_chart(
             alt.Chart(rule_df)
             .mark_rule(color="#f59e0b", strokeDash=[6, 4], strokeWidth=2)
             .encode(
-                y="target:Q",
+                y=alt.Y("target:Q", scale=y_scale),
                 tooltip=[alt.Tooltip("label:N", title="Forecast")],
             )
         )
