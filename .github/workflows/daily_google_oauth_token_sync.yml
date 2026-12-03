@@ -56,18 +56,15 @@ jobs:
         run: |
           set -euo pipefail
 
-          SM_RESOURCE="$(gcloud secrets versions list google-oauth-token-json \
+          SM_TOKEN="$(gcloud secrets versions access latest \
+            --secret=google-oauth-token-json \
+            --project="$PROJECT_ID" || true)"
+          SM_VERSION=""
+          if SM_META_NAME="$(gcloud secrets versions describe latest \
+            --secret=google-oauth-token-json \
             --project="$PROJECT_ID" \
-            --filter="state=ENABLED" \
-            --sort-by="~createTime" \
-            --limit=1 \
-            --format='value(name)' || true)"
-          SM_VERSION="${SM_RESOURCE##*/}"
-          SM_TOKEN=""
-          if [[ "$SM_VERSION" =~ ^[0-9]+$ ]]; then
-            SM_TOKEN="$(gcloud secrets versions access "$SM_VERSION" \
-              --secret=google-oauth-token-json \
-              --project="$PROJECT_ID" || true)"
+            --format='value(name)' 2>/dev/null)"; then
+            SM_VERSION="${SM_META_NAME##*/}"
           fi
 
           SERVICE_URL="$(gcloud run services describe "$SERVICE" \

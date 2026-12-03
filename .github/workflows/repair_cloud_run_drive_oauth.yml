@@ -138,20 +138,19 @@ jobs:
           # Fallback: if the user rotated google-oauth-token-json directly in GCP
           # Secret Manager without updating the GitHub secret yet, verify :latest
           # in-memory before rolling Cloud Run.
-          RESOURCE="$(gcloud secrets versions list google-oauth-token-json \
-            --project="$PROJECT_ID" \
-            --filter="state=ENABLED" \
-            --sort-by="~createTime" \
-            --limit=1 \
-            --format='value(name)')"
-          VERSION="${RESOURCE##*/}"
-          [[ "$VERSION" =~ ^[0-9]+$ ]] || {
-            echo "Repository OAuth token failed and no enabled Secret Manager version exists." >&2
-            exit 1
-          }
-          SM_TOKEN="$(gcloud secrets versions access "$VERSION" \
+          SM_TOKEN="$(gcloud secrets versions access latest \
             --secret=google-oauth-token-json \
             --project="$PROJECT_ID")"
+          VERSION="latest"
+          if RESOURCE="$(gcloud secrets versions describe latest \
+            --secret=google-oauth-token-json \
+            --project="$PROJECT_ID" \
+            --format='value(name)' 2>/dev/null)"; then
+            CANDIDATE_VERSION="${RESOURCE##*/}"
+            if [[ "$CANDIDATE_VERSION" =~ ^[0-9]+$ ]]; then
+              VERSION="$CANDIDATE_VERSION"
+            fi
+          fi
           GOOGLE_OAUTH_TOKEN_JSON="$SM_TOKEN" python - "$VERSION" <<'PY'
           import json
           import os
@@ -193,8 +192,8 @@ jobs:
           SYNC_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          [[ "$SECRET_VERSION" =~ ^[0-9]+$ ]] || {
-            echo "Invalid Secret Manager version number." >&2
+          [[ "$SECRET_VERSION" =~ ^([0-9]+|latest)$ ]] || {
+            echo "Invalid Secret Manager version." >&2
             exit 1
           }
 
