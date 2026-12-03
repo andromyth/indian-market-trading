@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: repair-cloud-run-drive-oauth
+  cancel-in-progress: false
+
 jobs:
   validate-and-repair-secret:
     runs-on: ubuntu-latest
@@ -185,6 +189,7 @@ jobs:
         shell: bash
         env:
           SECRET_VERSION: ${{ steps.secret.outputs.SECRET_VERSION }}
+          SYNC_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           [[ "$SECRET_VERSION" =~ ^[0-9]+$ ]] || {
@@ -193,47 +198,80 @@ jobs:
           }
 
           # Bind :latest so future worker deploys stay aligned, while updating
-          # GOOGLE_OAUTH_TOKEN_SECRET_VERSION forces a fresh Cloud Run revision so
-          # the warm --min 1 container reloads the new secret immediately.
+          # GOOGLE_OAUTH_TOKEN_SECRET_VERSION + GOOGLE_OAUTH_SYNC_RUN guarantees
+          # a fresh Cloud Run revision so warm --min 1 containers restart and
+          # reload the new secret.
           gcloud run services update indian-market-intraday-worker \
             --project="$PROJECT_ID" \
             --region="$REGION" \
             --update-secrets "GOOGLE_OAUTH_TOKEN_JSON=google-oauth-token-json:latest" \
-            --update-env-vars "GOOGLE_OAUTH_TOKEN_SECRET_VERSION=$SECRET_VERSION" \
+            --update-env-vars "GOOGLE_OAUTH_TOKEN_SECRET_VERSION=$SECRET_VERSION,GOOGLE_OAUTH_SYNC_RUN=$SYNC_RUN" \
             --quiet
 
-          gcloud run services describe indian-market-intraday-worker \
+          CREATED_REVISION="$(gcloud run services describe indian-market-intraday-worker \
             --project="$PROJECT_ID" \
             --region="$REGION" \
-            --format=json > /tmp/cloud-run-service.json
+            --format='value(status.latestCreatedRevisionName)')"
+          [[ -n "$CREATED_REVISION" ]] || {
+            echo "Could not resolve latestCreatedRevisionName after Cloud Run update." >&2
+            exit 1
+          }
 
-          python - "$SECRET_VERSION" <<'PY'
+          # Deploys that promote via --to-revisions pin traffic to the old
+          # named revision, leaving newly updated revisions retired at 0%.
+          # Explicitly shift 100% of production traffic to the new revision.
+          gcloud run services update-traffic indian-market-intraday-worker \
+            --project="$PROJECT_ID" \
+            --region="$REGION" \
+            --to-revisions="$CREATED_REVISION=100" \
+            --quiet
+
+          PROMOTED_OK=0
+          for attempt in $(seq 1 24); do
+            gcloud run services describe indian-market-intraday-worker \
+              --project="$PROJECT_ID" \
+              --region="$REGION" \
+              --format=json > /tmp/cloud-run-service.json
+            if python - "$SECRET_VERSION" "$CREATED_REVISION" <<'PY'
           import json
           import sys
 
-          version = sys.argv[1]
+          version, expected_revision = sys.argv[1:]
           service = json.load(open("/tmp/cloud-run-service.json", encoding="utf-8"))
           status = service.get("status") or {}
           created = status.get("latestCreatedRevisionName")
           ready = status.get("latestReadyRevisionName")
           traffic = status.get("traffic") or []
-          ready_traffic_pct = sum(
+          target_traffic_pct = sum(
               int(item.get("percent") or 0)
               for item in traffic
-              if item.get("revisionName") == ready
+              if item.get("revisionName") == expected_revision
           )
           print("CLOUD_RUN_OAUTH_REVISION:", json.dumps({
+              "expected_revision": expected_revision,
               "latest_created_revision": created,
               "latest_ready_revision": ready,
-              "ready_revision_traffic_percent": ready_traffic_pct,
+              "target_revision_traffic_percent": target_traffic_pct,
               "oauth_secret_version": version,
               "traffic": traffic,
           }, sort_keys=True))
-          if not ready or ready_traffic_pct != 100:
-              raise SystemExit(
-                  "Cloud Run refreshed OAuth revision is not confirmed ready at 100% traffic."
-              )
+          ok = (
+              created == expected_revision
+              and ready == expected_revision
+              and target_traffic_pct == 100
+          )
+          sys.exit(0 if ok else 1)
           PY
+            then
+              PROMOTED_OK=1
+              break
+            fi
+            sleep 5
+          done
+          if [[ "$PROMOTED_OK" != "1" ]]; then
+            echo "Cloud Run refreshed OAuth revision $CREATED_REVISION is not confirmed ready at 100% traffic." >&2
+            exit 1
+          fi
 
       - name: Verify live Cloud Run Drive preflight and scheduler state
         shell: bash
@@ -244,7 +282,7 @@ jobs:
           HEALTH_JSON="/tmp/worker-healthz.json"
 
           PREFLIGHT_OK=0
-          for attempt in $(seq 1 18); do
+          for attempt in $(seq 1 24); do
             for SA in "SELF" "indian-market-scheduler@$PROJECT_ID.iam.gserviceaccount.com" "intraday-scheduler@$PROJECT_ID.iam.gserviceaccount.com"; do
               if [[ "$SA" == "SELF" ]]; then
                 TOKEN="$(gcloud auth print-identity-token --audiences="$SERVICE_URL" 2>/dev/null)" || TOKEN=""
@@ -252,14 +290,24 @@ jobs:
                 TOKEN="$(gcloud auth print-identity-token --impersonate-service-account="$SA" --audiences="$SERVICE_URL" 2>/dev/null)" || TOKEN=""
               fi
               [[ -n "$TOKEN" ]] || continue
-              HTTP_CODE="$(curl --silent --show-error --connect-timeout 10 --max-time 30 \
-                -H "Authorization: Bearer $TOKEN" \
-                -H "Accept: application/json" \
-                --output "$HEALTH_JSON" \
-                --write-out "%{http_code}" \
-                "$SERVICE_URL/healthz" || echo 000)"
+              HTTP_CODE="000"
+              for ROUTE in "/readyz" "/"; do
+                HTTP_CODE="$(curl --silent --show-error --connect-timeout 10 --max-time 30 \
+                  -H "Authorization: Bearer $TOKEN" \
+                  -H "Accept: application/json" \
+                  --output "$HEALTH_JSON" \
+                  --write-out "%{http_code}" \
+                  "$SERVICE_URL$ROUTE" || echo 000)"
+                if [[ "$HTTP_CODE" != "404" ]]; then
+                  break
+                fi
+              done
               if [[ "$HTTP_CODE" == "401" || "$HTTP_CODE" == "403" ]]; then
                 continue
+              fi
+              if [[ "$HTTP_CODE" == "429" ]]; then
+                echo "CLOUD_RUN_READYZ_HTTP=429 retrying"
+                break
               fi
               if python - "$HEALTH_JSON" "$HTTP_CODE" <<'PY'
           import json
@@ -269,7 +317,7 @@ jobs:
           try:
               data = json.load(open(path, encoding="utf-8"))
           except Exception:
-              print(f"CLOUD_RUN_HEALTHZ_HTTP={code} json=INVALID")
+              print(f"CLOUD_RUN_READYZ_HTTP={code} json=INVALID")
               sys.exit(1)
           dp = data.get("drive_preflight") or {}
           summary = {
@@ -303,7 +351,7 @@ jobs:
             exit 1
           fi
 
-          for job in intraday-worker-0915-0959 intraday-worker-1000-1459 intraday-worker-1500-1530; do
+          for job in intraday-worker-0915-0959 intraday-worker-1000-1459 intraday-worker-1500-1530 intraday-worker-finalize-1532; do
             STATE="$(gcloud scheduler jobs describe "$job" --project="$PROJECT_ID" --location="$REGION" --format='value(state)')"
             echo "SCHEDULER_JOB_STATE job=$job state=$STATE"
             if [[ "$STATE" != "ENABLED" ]]; then
