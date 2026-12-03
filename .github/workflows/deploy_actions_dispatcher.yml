@@ -71,11 +71,14 @@ jobs:
               --max-backoff 30s
               --max-doublings 1
             )
+            # `gcloud scheduler jobs update http` does not accept --headers, so
+            # recreate the job on every deploy. This also guarantees a rotated
+            # token replaces the header value.
             if gcloud scheduler jobs describe "$job" --project="$PROJECT_ID" --location="$REGION" >/dev/null 2>&1; then
-              gcloud scheduler jobs update http "$job" "${common[@]}" >/dev/null
-            else
-              gcloud scheduler jobs create http "$job" "${common[@]}" --description "$description" >/dev/null
+              gcloud scheduler jobs delete "$job" \
+                --project="$PROJECT_ID" --location="$REGION" --quiet
             fi
+            gcloud scheduler jobs create http "$job" "${common[@]}" --description "$description" >/dev/null
             echo "UPSERTED_JOB=$job schedule=$cron Asia/Kolkata workflow=$workflow"
           }
 
