@@ -1,0 +1,242 @@
+name: Daily Google Drive OAuth token sync check
+
+# Runs every morning before the 09:15 IST NSE cash open to detect whether
+# GitHub's GOOGLE_OAUTH_TOKEN_JSON secret changed compared to GCP Secret Manager
+# (or whether Cloud Run Drive preflight / revision state is out of sync).
+# When unchanged and healthy, the repair job is skipped without mutating
+# Secret Manager or Cloud Run.
+on:
+  schedule:
+    # 07:45 IST (02:15 UTC) daily so delayed GitHub cron still finishes before 09:15 IST.
+    - cron: "15 2 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force running OAuth repair even if token matches Secret Manager and Cloud Run is healthy"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-google-oauth-token-sync
+  cancel-in-progress: false
+
+jobs:
+  check-token:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.evaluate.outputs.should_run }}
+      reason: ${{ steps.evaluate.outputs.reason }}
+    env:
+      PROJECT_ID: indian-market-trading
+      REGION: asia-south1
+      SERVICE: indian-market-intraday-worker
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      FORCE_REPAIR: ${{ inputs.force == true && 'true' || 'false' }}
+
+    steps:
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          project_id: indian-market-trading
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: indian-market-trading
+
+      - name: Check if GitHub OAuth token changed or Cloud Run Drive preflight is broken
+        id: evaluate
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SM_RESOURCE="$(gcloud secrets versions list google-oauth-token-json \
+            --project="$PROJECT_ID" \
+            --filter="state=ENABLED" \
+            --sort-by="~createTime" \
+            --limit=1 \
+            --format='value(name)' || true)"
+          SM_VERSION="${SM_RESOURCE##*/}"
+          SM_TOKEN=""
+          if [[ "$SM_VERSION" =~ ^[0-9]+$ ]]; then
+            SM_TOKEN="$(gcloud secrets versions access "$SM_VERSION" \
+              --secret=google-oauth-token-json \
+              --project="$PROJECT_ID" || true)"
+          fi
+
+          SERVICE_URL="$(gcloud run services describe "$SERVICE" \
+            --project="$PROJECT_ID" \
+            --region="$REGION" \
+            --format='value(status.url)')"
+          gcloud run services describe "$SERVICE" \
+            --project="$PROJECT_ID" \
+            --region="$REGION" \
+            --format=json > /tmp/service.json
+
+          READY_REV="$(python3 - <<'PY'
+          import json
+          svc = json.load(open("/tmp/service.json", encoding="utf-8"))
+          print((svc.get("status") or {}).get("latestReadyRevisionName") or "")
+          PY
+          )"
+          if [[ -n "$READY_REV" ]]; then
+            gcloud run revisions describe "$READY_REV" \
+              --project="$PROJECT_ID" \
+              --region="$REGION" \
+              --format=json > /tmp/revision.json
+          else
+            echo '{}' > /tmp/revision.json
+          fi
+
+          HEALTH_JSON="/tmp/worker-readyz.json"
+          echo '{}' > "$HEALTH_JSON"
+          HTTP_CODE="000"
+          for attempt in 1 2 3 4 5 6; do
+            for SA in "SELF" "indian-market-scheduler@$PROJECT_ID.iam.gserviceaccount.com" "intraday-scheduler@$PROJECT_ID.iam.gserviceaccount.com"; do
+              if [[ "$SA" == "SELF" ]]; then
+                TOKEN="$(gcloud auth print-identity-token --audiences="$SERVICE_URL" 2>/dev/null)" || TOKEN=""
+              else
+                TOKEN="$(gcloud auth print-identity-token --impersonate-service-account="$SA" --audiences="$SERVICE_URL" 2>/dev/null)" || TOKEN=""
+              fi
+              [[ -n "$TOKEN" ]] || continue
+              for ROUTE in "/readyz" "/"; do
+                HTTP_CODE="$(curl --silent --show-error --connect-timeout 10 --max-time 25 \
+                  -H "Authorization: Bearer $TOKEN" \
+                  -H "Accept: application/json" \
+                  --output "$HEALTH_JSON" \
+                  --write-out "%{http_code}" \
+                  "$SERVICE_URL$ROUTE" || echo 000)"
+                if [[ "$HTTP_CODE" != "404" ]]; then
+                  break
+                fi
+              done
+              if [[ "$HTTP_CODE" == "401" || "$HTTP_CODE" == "403" ]]; then
+                continue
+              fi
+              break
+            done
+            if [[ "$HTTP_CODE" != "429" && "$HTTP_CODE" != "000" ]]; then
+              break
+            fi
+            sleep 5
+          done
+
+          SM_TOKEN="$SM_TOKEN" SM_VERSION="$SM_VERSION" HTTP_CODE="$HTTP_CODE" python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+
+          def canonical_digest(raw: str) -> tuple[str | None, bool]:
+              text = (raw or "").strip()
+              if not text:
+                  return None, False
+              try:
+                  parsed = json.loads(text)
+                  if not isinstance(parsed, dict):
+                      return hashlib.sha256(text.encode("utf-8")).hexdigest(), False
+                  has_fields = all(
+                      bool(parsed.get(k))
+                      for k in ("client_id", "client_secret", "refresh_token", "token_uri")
+                  )
+                  normalized = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+                  return hashlib.sha256(normalized.encode("utf-8")).hexdigest(), has_fields
+              except Exception:
+                  return hashlib.sha256(text.encode("utf-8")).hexdigest(), False
+
+          gh_digest, gh_valid_shape = canonical_digest(os.environ.get("GOOGLE_OAUTH_TOKEN_JSON", ""))
+          sm_digest, sm_valid_shape = canonical_digest(os.environ.get("SM_TOKEN", ""))
+          sm_version = (os.environ.get("SM_VERSION") or "").strip()
+          force = os.environ.get("FORCE_REPAIR") == "true"
+          http_code = os.environ.get("HTTP_CODE", "000")
+
+          service = json.load(open("/tmp/service.json", encoding="utf-8"))
+          revision = json.load(open("/tmp/revision.json", encoding="utf-8"))
+          svc_status = service.get("status") or {}
+          latest_created = svc_status.get("latestCreatedRevisionName")
+          latest_ready = svc_status.get("latestReadyRevisionName")
+          traffic = svc_status.get("traffic") or []
+          ready_pct = sum(
+              int(t.get("percent") or 0)
+              for t in traffic
+              if t.get("revisionName") == latest_ready
+          )
+
+          rev_secret_version = None
+          for c in (revision.get("spec") or {}).get("containers") or []:
+              for item in c.get("env") or []:
+                  if item.get("name") == "GOOGLE_OAUTH_TOKEN_SECRET_VERSION":
+                      rev_secret_version = str(item.get("value") or "").strip() or None
+
+          try:
+              health = json.load(open("/tmp/worker-readyz.json", encoding="utf-8"))
+          except Exception:
+              health = {}
+          dp = health.get("drive_preflight") or {}
+          preflight_ok = (
+              health.get("drive_preflight_status") == "OK"
+              and dp.get("configured") is True
+              and dp.get("reachable") is True
+              and dp.get("write_ready") is True
+          )
+
+          token_changed = bool(gh_digest and (gh_digest != sm_digest))
+          gh_missing_or_malformed = not (gh_digest and gh_valid_shape)
+          revision_stale = bool(
+              (latest_created and latest_ready and latest_created != latest_ready)
+              or ready_pct != 100
+              or (rev_secret_version and sm_version and rev_secret_version != sm_version)
+          )
+          # A 429 means the single-concurrency worker is busy with an active tick,
+          # not that Drive OAuth failed; only treat explicit non-OK preflight as broken.
+          worker_broken = (http_code not in ("429", "000") and not preflight_ok)
+
+          reasons = []
+          if force:
+              reasons.append("force_requested")
+          if token_changed:
+              reasons.append("github_oauth_token_changed")
+          if gh_missing_or_malformed:
+              reasons.append("github_oauth_token_missing_or_malformed")
+          if not sm_valid_shape:
+              reasons.append("secret_manager_oauth_missing_or_malformed")
+          if revision_stale:
+              reasons.append("cloud_run_oauth_revision_out_of_sync")
+          if worker_broken:
+              reasons.append("cloud_run_drive_preflight_unhealthy")
+
+          should_run = bool(reasons)
+          reason_text = ",".join(reasons) if reasons else "unchanged_and_healthy"
+
+          print("OAUTH_SYNC_CHECK=" + json.dumps({
+              "should_run": should_run,
+              "reasons": reasons,
+              "token_changed": token_changed,
+              "gh_valid_shape": gh_valid_shape,
+              "sm_valid_shape": sm_valid_shape,
+              "sm_version": sm_version or None,
+              "revision_secret_version": rev_secret_version,
+              "latest_created_revision": latest_created,
+              "latest_ready_revision": latest_ready,
+              "ready_traffic_percent": ready_pct,
+              "worker_http_code": http_code,
+              "worker_drive_preflight_status": health.get("drive_preflight_status"),
+              "worker_drive_write_ready": dp.get("write_ready"),
+          }, sort_keys=True))
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"should_run={'true' if should_run else 'false'}\n")
+              out.write(f"reason={reason_text}\n")
+          PY
+          unset SM_TOKEN GOOGLE_OAUTH_TOKEN_JSON
+
+  repair:
+    needs: check-token
+    if: needs.check-token.outputs.should_run == 'true'
+    uses: ./.github/workflows/repair_cloud_run_drive_oauth.yml
+    secrets: inherit

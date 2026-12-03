@@ -2,6 +2,7 @@ name: Repair Cloud Run Google Drive OAuth secret
 
 on:
   workflow_dispatch:
+  workflow_call:
   push:
     branches:
       - main
