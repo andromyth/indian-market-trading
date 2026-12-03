@@ -150,5 +150,33 @@ class PITSnapshotReportRetryTests(unittest.TestCase):
                 sleep.assert_not_called()
 
 
+class SnapshotBackfillWindowTests(unittest.TestCase):
+    def test_past_stop_window_respects_morning_and_delayed_evening_runs(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        import snapshot_backfill_job as job
+
+        ist = ZoneInfo("Asia/Kolkata")
+        with (
+            patch("snapshot_backfill_job.is_nse_trading_day", return_value=True),
+            patch("snapshot_backfill_job.STOP_BEFORE_IST_HOUR", 8),
+            patch("snapshot_backfill_job.STOP_BEFORE_IST_MIN", 30),
+        ):
+            self.assertFalse(job._past_stop_window(datetime(2026, 12, 3, 7, 30, tzinfo=ist)))
+            self.assertTrue(job._past_stop_window(datetime(2026, 12, 3, 8, 30, tzinfo=ist)))
+            self.assertFalse(job._past_stop_window(datetime(2026, 12, 3, 19, 20, tzinfo=ist)))
+
+        with (
+            patch("snapshot_backfill_job.is_nse_trading_day", return_value=True),
+            patch("snapshot_backfill_job.STOP_BEFORE_IST_HOUR", 17),
+            patch("snapshot_backfill_job.STOP_BEFORE_IST_MIN", 50),
+        ):
+            started_early = datetime(2026, 12, 3, 16, 0, tzinfo=ist)
+            self.assertFalse(job._past_stop_window(datetime(2026, 12, 3, 16, 40, tzinfo=ist), started_at=started_early))
+            self.assertTrue(job._past_stop_window(datetime(2026, 12, 3, 17, 50, tzinfo=ist), started_at=started_early))
+            started_late = datetime(2026, 12, 3, 19, 20, tzinfo=ist)
+            self.assertFalse(job._past_stop_window(datetime(2026, 12, 3, 19, 25, tzinfo=ist), started_at=started_late))
+
+
 if __name__ == "__main__":
     unittest.main()

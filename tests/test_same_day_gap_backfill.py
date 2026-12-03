@@ -420,3 +420,69 @@ def test_post_backfill_snapshot_repair_can_be_disabled(monkeypatch, capsys):
     assert code == 0
     assert len(repaired_calls) == 0
     assert "POST_BACKFILL_SNAPSHOT_REPAIR=" not in capsys.readouterr().out
+
+
+def test_start_backfill_accepts_start_in_progress_and_surfaces_detail(monkeypatch):
+    monkeypatch.setattr(
+        gap,
+        "_request_json",
+        lambda *args, **kwargs: (409, {"status": "BACKFILL_START_IN_PROGRESS"}),
+    )
+    res = gap.start_backfill("https://example.test", "token", date(2026, 11, 23), ["AAA"])
+    assert res["status"] == "BACKFILL_START_IN_PROGRESS"
+
+    monkeypatch.setattr(
+        gap,
+        "_request_json",
+        lambda *args, **kwargs: (503, {"status": "DRIVE_PREFLIGHT_FAILED", "reason": "invalid_grant"}),
+    )
+    import pytest
+
+    with pytest.raises(RuntimeError, match="detail=invalid_grant"):
+        gap.start_backfill("https://example.test", "token", date(2026, 11, 23), ["AAA"])
+
+
+def test_main_falls_back_to_scheduler_impersonation_on_403(monkeypatch):
+    import market_session_guard
+    import persistent_store
+    import prediction_universe
+
+    monkeypatch.setattr(gap, "resolve_session_date", lambda raw=None: date(2026, 11, 23))
+    monkeypatch.setattr(market_session_guard, "is_nse_trading_day", lambda _date: True)
+    monkeypatch.setattr(persistent_store, "GoogleDriveStore", lambda: object())
+    monkeypatch.setattr(prediction_universe, "authoritative_roster", lambda: ["AAA"])
+    monkeypatch.setattr(gap, "_load_live_history_files", lambda store, session: [])
+    monkeypatch.setattr(gap, "_load_prediction_manifests", lambda store, session: [])
+    monkeypatch.setattr(gap, "_load_snapshot_files", lambda store, session: [])
+    monkeypatch.setattr(
+        gap,
+        "discover_gap_state",
+        lambda **kwargs: {
+            "needs_backfill": True,
+            "gap_symbol_count": 1,
+            "reason": "missing_live_history_slots",
+            "missing_snapshot_slots": [],
+        },
+    )
+    monkeypatch.setattr(gap, "service_url", lambda: "https://example.test")
+
+    def fake_token(url, service_account=None):
+        return "sa-token" if service_account else "self-token"
+
+    monkeypatch.setattr(gap, "identity_token", fake_token)
+    monkeypatch.setattr(
+        gap,
+        "backfill_state",
+        lambda url, token: (
+            {"http_status": 403, "status": "", "state": {}}
+            if token == "self-token"
+            else {
+                "http_status": 200,
+                "status": "COMPLETED",
+                "state": {"started_at_utc": "2026-11-23T10:35:00+00:00"},
+            }
+        ),
+    )
+
+    monkeypatch.setattr(sys, "argv", ["same_day_gap_backfill.py", "--date", "2026-11-23"])
+    assert gap.main() == 0

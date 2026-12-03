@@ -163,7 +163,7 @@ jobs:
           EXECUTION="$(gcloud run jobs execute "$JOB" \
             --project="$PROJECT_ID" \
             --region="$REGION" \
-            --update-env-vars="BACKFILL_SMOKE=$SMOKE,BACKFILL_STOP_HOUR=16,BACKFILL_STOP_MIN=50" \
+            --update-env-vars="BACKFILL_SMOKE=$SMOKE,BACKFILL_STOP_HOUR=17,BACKFILL_STOP_MIN=50" \
             --wait \
             --format='value(name)')"
           echo "BACKFILL_EXECUTION=$EXECUTION"
@@ -174,7 +174,13 @@ jobs:
           echo "backfill_status=$STATUS" >> "$GITHUB_OUTPUT"
           echo "BACKFILL_EXECUTION_STATUS=$STATUS"
 
-          # Tail logs for visibility in the Actions run summary.
+      - name: Tail Cloud Run backfill logs
+        if: always()
+        env:
+          PROJECT_ID: indian-market-trading
+          JOB: daily-snapshot-backfill
+        shell: bash
+        run: |
           sleep 5
           gcloud logging read \
             "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$JOB\"" \

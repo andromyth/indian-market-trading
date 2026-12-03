@@ -22,7 +22,7 @@ on:
       max_wait_minutes:
         description: "Maximum minutes to wait for provider backfill"
         required: false
-        default: "12"
+        default: "22"
       repair_snapshots:
         description: "Repair missing canonical snapshots after backfill"
         type: boolean
@@ -39,7 +39,7 @@ concurrency:
 jobs:
   backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
       GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
@@ -102,7 +102,7 @@ jobs:
         if: steps.session.outputs.trading_day == 'true'
         env:
           SESSION_DATE: ${{ steps.session.outputs.date }}
-          MAX_WAIT_MINUTES: ${{ github.event.inputs.max_wait_minutes || '12' }}
+          MAX_WAIT_MINUTES: ${{ github.event.inputs.max_wait_minutes || '22' }}
           REPAIR_SNAPSHOTS: ${{ github.event.inputs.repair_snapshots != 'false' && 'true' || 'false' }}
         run: |
           set -euo pipefail

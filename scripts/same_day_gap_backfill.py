@@ -186,15 +186,18 @@ def service_url() -> str:
     )
 
 
-def identity_token(audience: str) -> str:
+def identity_token(audience: str, service_account: str | None = None) -> str:
     configured = os.getenv("BACKFILL_IDENTITY_TOKEN", "").strip()
     if configured:
         return configured
-    return _gcloud(
+    args = [
         "auth",
         "print-identity-token",
         f"--audiences={audience}",
-    )
+    ]
+    if service_account:
+        args.append(f"--impersonate-service-account={service_account}")
+    return _gcloud(*args)
 
 
 def _request_json(
@@ -238,7 +241,7 @@ def start_backfill(url: str, token: str, session_date: date, symbols: list[str])
     status = str(body.get("status") or "").upper()
     if code == 202 and status == "BACKFILL_STARTED":
         return {"http_status": code, "status": status}
-    if code == 409 and status == "BACKFILL_ALREADY_RUNNING":
+    if code == 409 and status in {"BACKFILL_ALREADY_RUNNING", "BACKFILL_START_IN_PROGRESS"}:
         return {"http_status": code, "status": status}
     if code == 423 and status == "BACKFILL_OUTSIDE_ALLOWED_WINDOW":
         # A delayed scheduled run can land inside the live-priority window.
@@ -249,8 +252,10 @@ def start_backfill(url: str, token: str, session_date: date, symbols: list[str])
             "status": status,
             "next_allowed_time_ist": body.get("next_allowed_time_ist"),
         }
+    detail = body.get("reason") or body.get("error") or ""
+    suffix = f" detail={detail}" if detail else ""
     raise RuntimeError(
-        "BACKFILL_START_FAILED http=" + str(code) + " status=" + status
+        "BACKFILL_START_FAILED http=" + str(code) + " status=" + status + suffix
     )
 
 
@@ -493,6 +498,20 @@ def main() -> int:
         "1", "true", "yes",
     }
     existing = backfill_state(url, token)
+    if existing.get("http_status") in {401, 403} and not os.getenv("BACKFILL_IDENTITY_TOKEN", "").strip():
+        for sa in (
+            f"indian-market-scheduler@{PROJECT_ID}.iam.gserviceaccount.com",
+            f"intraday-scheduler@{PROJECT_ID}.iam.gserviceaccount.com",
+        ):
+            try:
+                candidate = identity_token(url, service_account=sa)
+            except Exception:
+                continue
+            probe = backfill_state(url, candidate)
+            if probe.get("http_status") == 200:
+                token = candidate
+                existing = probe
+                break
     try:
         retry_minutes = max(
             0, int(os.getenv("SAME_DAY_BACKFILL_GAP_RETRY_MINUTES", "30") or 30)
@@ -548,7 +567,7 @@ def main() -> int:
     repair_result = None
     if (
         args.repair_snapshots
-        and classify_backfill_status(status) == "DONE"
+        and (classify_backfill_status(status) == "DONE" or status == "TIMEOUT")
         and state.get("missing_snapshot_slots")
     ):
         try:

@@ -73,16 +73,22 @@ def _truthy(value: str | None) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _past_stop_window(now: datetime) -> bool:
+def _past_stop_window(now: datetime, *, started_at: datetime | None = None) -> bool:
     """Return True if we have passed the IST stop boundary.
 
     On NSE non-trading days no live market needs protecting, so the job may
-    run all day to drain remaining gaps.
+    run all day to drain remaining gaps. Morning stop hours (< 12:00 IST) only
+    guard against spilling into the 09:15 market open, and evening stop hours
+    only stop runs that started before that cutoff.
     """
     if not is_nse_trading_day(now.date()):
         return False
     current_minutes = now.hour * 60 + now.minute
     stop_minutes = STOP_BEFORE_IST_HOUR * 60 + STOP_BEFORE_IST_MIN
+    if STOP_BEFORE_IST_HOUR < 12:
+        return stop_minutes <= current_minutes < 16 * 60
+    if started_at is not None and (started_at.hour * 60 + started_at.minute) >= stop_minutes:
+        return False
     return current_minutes >= stop_minutes
 
 
@@ -167,9 +173,8 @@ def main() -> int:
         "max_backfills_per_run": DEFAULT_MAX_BACKFILLS,
     }
 
-    store = GoogleDriveStore()
-
     try:
+        store = GoogleDriveStore()
         inventory = load_drive_inventory(store)
     except Exception:
         traceback.print_exc()
@@ -222,7 +227,7 @@ def main() -> int:
         for text_day in dates_to_backfill:
             # Time-window guard: stop cleanly if we're approaching compile time.
             check_now = datetime.now(IST)
-            if _past_stop_window(check_now):
+            if _past_stop_window(check_now, started_at=now):
                 msg = (
                     f"IST wall-clock passed stop boundary "
                     f"{STOP_BEFORE_IST_HOUR:02d}:{STOP_BEFORE_IST_MIN:02d} "

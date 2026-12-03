@@ -325,7 +325,9 @@ jobs:
               state = body.get("five_minute_backfill") or {}
               if state.get("status") in {"RUNNING", "PAUSED_FOR_LIVE_MARKET"}:
                   raise SystemExit(0)
-          raise SystemExit("BACKFILL_START_FAILED http=" + code + " status=" + str(body.get("status")))
+          detail = body.get("reason") or body.get("error") or ""
+          suffix = (" detail=" + str(detail)) if detail else ""
+          raise SystemExit("BACKFILL_START_FAILED http=" + code + " status=" + str(body.get("status")) + suffix)
           PY
 
       - name: Monitor backfill to completion while keeping the instance warm
