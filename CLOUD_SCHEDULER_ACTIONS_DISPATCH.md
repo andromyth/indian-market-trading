@@ -27,7 +27,7 @@ Manager.
 1. Create a fine-grained GitHub personal access token for
    `andromyth/indian-market-trading` with **Actions: read and write** (a classic
    token with `repo` also works).
-2. Add it as a repository Actions secret named **`GITHUB_ACTIONS_PAT`**
+2. Add it as a repository Actions secret named **`ACTIONS_DISPATCH_PAT`**
    (Settings → Secrets and variables → Actions → New repository secret).
 3. Run the workflow **Deploy Cloud Scheduler → GitHub Actions dispatcher** on
    `main` with `update_token=true`. It:
@@ -72,7 +72,7 @@ gcloud logging read \
 
 Successful lines look like `DISPATCH_RESULT workflow=... result=dispatched` or
 `result=skipped_already_succeeded`. `502` means GitHub rejected the dispatch —
-usually an expired or insufficiently scoped token; rotate `GITHUB_ACTIONS_PAT`
+usually an expired or insufficiently scoped token; rotate `ACTIONS_DISPATCH_PAT`
 and re-run the deploy with `update_token=true`.
 
 ## Rollback

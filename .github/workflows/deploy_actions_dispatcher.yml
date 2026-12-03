@@ -5,14 +5,14 @@ name: Deploy Cloud Scheduler → GitHub Actions dispatcher
 # Cloud Run service with OIDC; the service dispatches the matching
 # workflow_dispatch event using a GitHub token held in Secret Manager.
 #
-# Prerequisite: add a repository secret GITHUB_ACTIONS_PAT containing a token
+# Prerequisite: add a repository secret ACTIONS_DISPATCH_PAT containing a token
 # with "Actions: read and write" for andromyth/indian-market-trading.
 
 on:
   workflow_dispatch:
     inputs:
       update_token:
-        description: "Write GITHUB_ACTIONS_PAT into Secret Manager (true) or reuse the stored version (false)"
+        description: "Write ACTIONS_DISPATCH_PAT into Secret Manager (true) or reuse the stored version (false)"
         required: false
         default: "true"
 
@@ -35,7 +35,7 @@ jobs:
       SECRET: github-actions-dispatch-token
       IMAGE_REPO: asia-south1-docker.pkg.dev/indian-market-trading/cloud-run-source-deploy
       GITHUB_REPOSITORY_NAME: andromyth/indian-market-trading
-      GITHUB_ACTIONS_PAT: ${{ secrets.GITHUB_ACTIONS_PAT }}
+      ACTIONS_DISPATCH_PAT: ${{ secrets.ACTIONS_DISPATCH_PAT }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -58,14 +58,14 @@ jobs:
           gcloud services enable secretmanager.googleapis.com --project="$PROJECT_ID" >/dev/null 2>&1 || true
 
           if [[ "${{ inputs.update_token }}" == "true" ]]; then
-            if [[ -z "$GITHUB_ACTIONS_PAT" ]]; then
-              echo "::error::Repository secret GITHUB_ACTIONS_PAT is missing. Add a fine-grained PAT with 'Actions: read and write' for this repository, then re-run."
+            if [[ -z "$ACTIONS_DISPATCH_PAT" ]]; then
+              echo "::error::Repository secret ACTIONS_DISPATCH_PAT is missing. Add a fine-grained PAT with 'Actions: read and write' for this repository, then re-run."
               exit 1
             fi
             if ! gcloud secrets describe "$SECRET" --project="$PROJECT_ID" >/dev/null 2>&1; then
               gcloud secrets create "$SECRET" --project="$PROJECT_ID" --replication-policy=automatic
             fi
-            printf '%s' "$GITHUB_ACTIONS_PAT" \
+            printf '%s' "$ACTIONS_DISPATCH_PAT" \
               | gcloud secrets versions add "$SECRET" --project="$PROJECT_ID" --data-file=-
             echo "TOKEN_VERSION=$(gcloud secrets versions list "$SECRET" --project="$PROJECT_ID" --limit=1 --format='value(name)')"
           else
