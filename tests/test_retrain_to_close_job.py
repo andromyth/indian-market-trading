@@ -188,3 +188,48 @@ def test_local_mode_continues_below_200_and_flags(tmp_path):
     assert status["insufficient_history"] is True
     assert "history_warning" in status
     assert (out / "training_report.json").is_file()
+
+
+def test_usable_context_columns_filters_short_lived_archives():
+    dates = pd.bdate_range("2026-01-01", periods=150)
+    ctx = pd.DataFrame(
+        {
+            "date": dates,
+            "symbol": ["*"] * len(dates),
+            "g_spx_ret_1d": np.linspace(-0.01, 0.01, len(dates)),
+            "news_sent_1d": [np.nan] * 147 + [0.2, -0.1, 0.3],
+        }
+    )
+    kept, dropped = job._usable_context_columns(ctx, min_sessions=120)
+    assert kept == ["g_spx_ret_1d"]
+    assert dropped == ["news_sent_1d"]
+
+
+def test_v2_context_args_skips_ctx_parquet_when_all_columns_dropped(tmp_path):
+    ctx_dir = tmp_path / job.CONTEXT_REL
+    ctx_dir.mkdir(parents=True, exist_ok=True)
+    ctx_path = ctx_dir / job.CONTEXT_FILES[0]
+    fno_path = tmp_path / "fno.parquet"
+    pd.DataFrame(
+        {
+            "date": pd.bdate_range("2026-11-25", periods=3),
+            "symbol": ["INFY", "INFY", "INFY"],
+            "news_sent_1d": [0.1, 0.2, 0.3],
+        }
+    ).to_parquet(ctx_path, index=False)
+
+    args, label = job._v2_context_args(tmp_path, None, fno_path, local_mode=True, min_ctx_sessions=120)
+    assert str(ctx_path) not in args
+    assert "DROPPED_LOW_COVERAGE" in label
+    assert "--context-include" in args
+    assert args[args.index("--context-include") + 1] == "fno_atm_iv,fno_iv_change"
+
+
+def test_log_tail_reads_last_lines_and_handles_missing(tmp_path):
+    missing = tmp_path / "missing.log"
+    assert job._log_tail(missing) == []
+
+    log = tmp_path / "train.log"
+    log.write_text("\n".join(f"line-{i}" for i in range(60)), encoding="utf-8")
+    tail = job._log_tail(log, lines=5)
+    assert tail == ["line-55", "line-56", "line-57", "line-58", "line-59"]

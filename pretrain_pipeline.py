@@ -22,6 +22,7 @@ and adds `thresholds` and `gate`, which the adapter must be changed to honour.
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import sys
 from pathlib import Path
@@ -504,6 +505,8 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
                                  "z": te["z_target"].to_numpy(float) if zmode else np.nan,
                                  "ks": te["k_steps"].to_numpy(float) if "k_steps" in te.columns else np.nan,
                                  "scale": te[scale_col].to_numpy(float) if zmode else np.nan}))
+        del tr, te, Xt, yt, ft, zt_, m, Xe, ye, fe, pc, er, zh
+        gc.collect()
     oof = pd.concat(oof, ignore_index=True)
     shrink = None
     if zmode and "k_steps" in features:
@@ -526,12 +529,15 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
     Xt, yt, ft, zt_ = xy(tr)
     m_eval = fit_models(Xt, yt, ft, train_weights(ft, tr["sess_id"].to_numpy(), a.half_life, tr[weight_col].to_numpy()),
                         seed=20261199, zt=zt_, scale_col=scale_col)
+    del tr, Xt, yt, ft, zt_
     m_eval["stacker"] = stacker
     m_eval["return_shrink"] = shrink
     m_eval["calibration"] = cal
     Xh, yh, fh, _ = xy(ho)
     ph, erh = predict(m_eval, Xh)
     sh = ho["sess_id"].to_numpy()
+    del Xh
+    gc.collect()
 
     res = {"horizon": h, "cv_sessions": int(cv_n), "holdout_sessions": int(a.holdout_sessions),
            "cv_rows": int(len(cv)), "holdout_rows": int(len(ho)),
@@ -584,6 +590,10 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
         if "horizon_min" in z.columns:
             m_eval["base_features"] = [f for f in features if f not in F2.HORIZON_FEATURES]
         return res, m_eval
+
+    # Release CV/holdout evaluation artifacts before refitting on the full window.
+    del m_eval, cv, ho, oof, yh, fh, ph, erh, sh
+    gc.collect()
 
     # Deployment refit on every session (CV + holdout) with the frozen recipe.
     allz = cap(z)
@@ -676,6 +686,8 @@ def main() -> None:
     bf = pd.read_parquet(a.backfill_parquet) if a.backfill_parquet else None
     lv = load_store(a.store) if a.store else None
     bars, rep_a = unify_bars(bf, lv, stamp=a.stamp)
+    del bf, lv
+    gc.collect()
     market = load_market(a.market_parquet)
     fno = pd.read_parquet(a.fno_parquet) if a.fno_parquet else None
 
@@ -709,21 +721,30 @@ def main() -> None:
         features = list(FEATURES_5M)
         tbl = build_training_table_5m(bars, market, fno, stride=a.stride, warmup=a.warmup_bars)
 
+    del bars, market, fno, ctx_frames
+    gc.collect()
+    table_rows = int(len(tbl))
+    cov_rep = coverage_report(tbl)
+
     if getattr(a, "horizon_model", False):
         a.scale_col, a.weight_col = "exp_move_h", "horizon_min"
         z = prepare_target(tbl, features, drop_flat=a.drop_flat, label_col="fr_slot", scale_col="exp_move_h",
                            extra_cols=("horizon_min", "minutes_to_close"))
     else:
         z = prepare_target(tbl, features, drop_flat=a.drop_flat)
+    del tbl
+    gc.collect()
     res, deploy = run_target(z, list(features), a)
+    joblib.dump({"close": deploy}, out / "candidate_bundle.joblib")
+    del deploy
+    gc.collect()
     if a.ab and a.feature_set == "v2" and not getattr(a, "horizon_model", False):
         base_args = argparse.Namespace(**{**vars(a), "target_mode": "sign"})
         res_b, _ = run_target(z, list(FEATURES_5M), base_args, evaluate_only=True)
         res["ab_baseline_v1_features_sign_target"] = {k: res_b.get(k) for k in (
             "holdout_auc", "holdout_brier", "holdout_auc_by_time_left", "holdout_return_ic", "holdout_sign_agreement",
             "holdout_p_range", "holdout_trading", "verdict")}
-    joblib.dump({"close": deploy}, out / "candidate_bundle.joblib")
-    (out / "training_report.json").write_text(json.dumps({"data": rep_a, "table_rows": int(len(tbl)), "coverage": coverage_report(tbl),
+    (out / "training_report.json").write_text(json.dumps({"data": rep_a, "table_rows": table_rows, "coverage": cov_rep,
                                                           "result": res}, indent=2, default=str))
     print(f"to-close  {res['verdict']}  holdout AUC={res['holdout_auc']['mean']:.4f}  trading={res['holdout_trading']}")
     print("Candidate written. A FAIL verdict means serving must stay on HOLD.")

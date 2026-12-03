@@ -457,7 +457,48 @@ def _upload_run(
     return {"uploaded": uploaded, "latest": f"{remote_models}/latest.json"}
 
 
-def _v2_context_args(data_root: Path, store: Any, fno_path: Path, local_mode: bool) -> tuple[list[str], str]:
+def _log_tail(path: Path, lines: int = 40) -> list[str]:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
+    except OSError:
+        return []
+
+
+MIN_CTX_SESSIONS = 120  # a context column needs this many populated sessions to be usable in training
+
+
+def _usable_context_columns(
+    ctx: pd.DataFrame, min_sessions: int = MIN_CTX_SESSIONS
+) -> tuple[list[str], list[str]]:
+    """Split context columns into (kept, dropped).
+
+    A column populated on fewer than ``min_sessions`` distinct dates (for example a newly
+    started news archive) is all-NaN in CV training folds and only widens the training table.
+    """
+    lower = {str(c).strip().lower(): c for c in ctx.columns}
+    date_col = next((lower[k] for k in ("date", "valid_from", "trade_date") if k in lower), None)
+    skip = {lower[k] for k in ("date", "symbol", "valid_from", "trade_date") if k in lower}
+    kept: list[str] = []
+    dropped: list[str] = []
+    for c in ctx.columns:
+        if c in skip:
+            continue
+        values = pd.to_numeric(ctx[c], errors="coerce")
+        if date_col is None:
+            populated = int(values.notna().sum())
+        else:
+            populated = int(pd.to_datetime(ctx.loc[values.notna(), date_col], errors="coerce").nunique())
+        (kept if populated >= min_sessions else dropped).append(c)
+    return kept, dropped
+
+
+def _v2_context_args(
+    data_root: Path,
+    store: Any,
+    fno_path: Path,
+    local_mode: bool,
+    min_ctx_sessions: int = MIN_CTX_SESSIONS,
+) -> tuple[list[str], str]:
     """Build v2 context flags (F&O extra columns + optional daily_context.parquet)."""
     ctx_path = None
     try:
@@ -472,8 +513,14 @@ def _v2_context_args(data_root: Path, store: Any, fno_path: Path, local_mode: bo
     args = ["--context-parquet", f"{fno_path}:trade_date"]
     include = ["fno_atm_iv", "fno_iv_change"]
     if ctx_path:
-        args += ["--context-parquet", str(ctx_path)]
-        include += [c for c in pd.read_parquet(ctx_path).columns if c not in ("date", "symbol")]
+        kept, dropped = _usable_context_columns(pd.read_parquet(ctx_path), min_sessions=min_ctx_sessions)
+        if kept:
+            args += ["--context-parquet", str(ctx_path)]
+            include += kept
+        else:
+            ctx_label = f"DROPPED_LOW_COVERAGE: {ctx_path}"
+        if dropped:
+            print("CONTEXT_COLUMNS_DROPPED_LOW_COVERAGE=" + ",".join(dropped), flush=True)
     args += ["--context-include", ",".join(include)]
     return args, ctx_label
 
@@ -776,7 +823,10 @@ def main(argv: list[str] | None = None) -> int:
                 str(args.max_train_rows),
             ]
             if use_v2 or use_horizon:
-                ctx_args, ctx_label = _v2_context_args(data_root, store, fno_path, bool(args.drive_root))
+                min_ctx = MIN_CTX_SESSIONS if sessions >= 200 else min(MIN_CTX_SESSIONS, max(20, sessions // 2))
+                ctx_args, ctx_label = _v2_context_args(
+                    data_root, store, fno_path, bool(args.drive_root), min_ctx_sessions=min_ctx
+                )
                 status["daily_context"] = ctx_label
                 write_status()
                 cmd += ["--feature-set", "v2", "--target-mode", "zscore", "--drop-flat", "--include-open"]
@@ -787,14 +837,23 @@ def main(argv: list[str] | None = None) -> int:
                 cmd += ctx_args
             return cmd
 
+        train_log = log_dir / "train.log"
         train_cmd = _build_train_cmd(out, use_v2=bool(args.v2), use_horizon=bool(args.horizon_model))
-        if _run(train_cmd, log_dir / "train.log") != 0:
-            write_status(status="TRAINING_FAILED")
+        train_rc = _run(train_cmd, train_log)
+        if train_rc != 0:
+            # A negative code is a signal (e.g. -9 = SIGKILL from the container memory limit). Keep the tail in
+            # status and upload the log so failures explain themselves.
+            write_status(
+                status="TRAINING_FAILED",
+                train_returncode=train_rc,
+                train_log_tail=_log_tail(train_log),
+            )
+            artifacts.append(train_log)
             return finish(1)
 
         training_report = out / "training_report.json"
         bundle = out / "candidate_bundle.joblib"
-        artifacts.extend([training_report, bundle, log_path])
+        artifacts.extend([training_report, bundle, train_log])
         if not bundle.is_file() or not training_report.is_file():
             raise RuntimeError("trainer did not write the candidate bundle and report")
         report_doc = json.loads(training_report.read_text(encoding="utf-8"))
@@ -824,8 +883,34 @@ def main(argv: list[str] | None = None) -> int:
             hz_out.mkdir(parents=True, exist_ok=True)
             hz_log = log_dir / "train_horizon.log"
             hz_cmd = _build_train_cmd(hz_out, use_v2=True, use_horizon=True)
-            if _run(hz_cmd, hz_log) != 0:
-                status["horizon_run"] = {"status": "TRAINING_FAILED"}
+            hz_rc = _run(hz_cmd, hz_log)
+            if hz_rc != 0:
+                hz_fail: dict[str, Any] = {
+                    "run_id": run_id,
+                    "horizon_model": True,
+                    "status": "TRAINING_FAILED",
+                    "train_returncode": hz_rc,
+                    "train_log_tail": _log_tail(hz_log),
+                    "finished_at_utc": _now(),
+                }
+                hz_status_path = work / "retrain_horizon_status.json"
+                hz_status_path.write_text(json.dumps(hz_fail, indent=2, sort_keys=True), encoding="utf-8")
+                if store is not None and not args.no_upload:
+                    try:
+                        hz_up = _upload_run(
+                            store,
+                            run_id,
+                            hz_fail,
+                            [hz_log, hz_status_path],
+                            hz_status_path,
+                            remote_models=REMOTE_HORIZON_MODELS,
+                        )
+                        hz_fail.update(hz_up)
+                    except Exception as exc:  # noqa: BLE001
+                        hz_fail["upload_error"] = f"{type(exc).__name__}: {exc}"
+                status["horizon_run"] = hz_fail
+                artifacts.append(hz_log)
+                print("HORIZON_RETRAIN_STATUS=" + json.dumps(hz_fail, sort_keys=True), flush=True)
                 write_status()
             else:
                 hz_report = hz_out / "training_report.json"
