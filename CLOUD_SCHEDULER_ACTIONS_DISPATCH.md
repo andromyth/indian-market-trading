@@ -1,26 +1,26 @@
-# Reliable after-market scheduling (Cloud Scheduler → GitHub Actions)
+# Reliable after-market scheduling (Cloud Scheduler → workflow_dispatch)
 
 ## Why
 
 GitHub Actions `schedule` events are best effort. In this repository they are
-regularly delayed by hours or dropped before a run is created (see the
-`*/10` watchdog, which produces only a handful of runs per day). On
+regularly delayed by hours or dropped before a run is created (the `*/10`
+watchdog, for example, produces only a handful of runs per day). On
 2026-12-03 none of the post-close crons fired at all — including both the
 primary and the fallback entries of all three pipeline stages.
 
-The fix is an external, reliable scheduler:
+The fix is an external, reliable scheduler that still runs every stage as a
+GitHub Actions workflow:
 
 ```
-Cloud Scheduler (Asia/Kolkata, OIDC)
-  → private Cloud Run service `actions-dispatcher`
-  → GitHub REST: POST /repos/.../actions/workflows/<file>/dispatches
+Cloud Scheduler (Asia/Kolkata)
+  → GitHub REST: POST /repos/andromyth/indian-market-trading/actions/workflows/<file>/dispatches
+  → GitHub Actions workflow (unchanged) → Cloud Run Job / Drive steps
 ```
 
-Cloud Scheduler is already used for the intraday worker in this project, so this
-uses the same GCP project (`indian-market-trading`), region (`asia-south1`) and
-scheduler identity (`indian-market-scheduler@...`). Cloud Run IAM enforces the
-OIDC caller; the service itself only needs a GitHub token stored in Secret
-Manager.
+No Cloud Run dispatcher service is involved. Cloud Scheduler authenticates to
+GitHub with a PAT supplied in the job's HTTP headers. Cloud Scheduler is already
+used for the intraday worker in this project, so the same GCP project
+(`indian-market-trading`) and region (`asia-south1`) are reused.
 
 ## One-time setup
 
@@ -29,13 +29,8 @@ Manager.
    token with `repo` also works).
 2. Add it as a repository Actions secret named **`ACTIONS_DISPATCH_PAT`**
    (Settings → Secrets and variables → Actions → New repository secret).
-3. Run the workflow **Deploy Cloud Scheduler → GitHub Actions dispatcher** on
-   `main` with `update_token=true`. It:
-   - stores the token as Secret Manager secret `github-actions-dispatch-token`
-     and grants the scheduler service account access to it;
-   - builds `actions_dispatcher.py` via `cloudbuild-actions-dispatcher.yaml`;
-   - deploys the private Cloud Run service `actions-dispatcher`;
-   - creates/updates three Cloud Scheduler jobs:
+3. Run the workflow **Deploy Cloud Scheduler → GitHub Actions dispatch jobs** on
+   `main`. It creates/updates three Cloud Scheduler jobs:
 
    | job | schedule (Asia/Kolkata) | dispatches |
    |---|---|---|
@@ -43,37 +38,36 @@ Manager.
    | `gh-actions-daily-pipeline-stage2` | `0 18 * * *` | `compile_nse_predictions_pipeline.yml` |
    | `gh-actions-daily-pipeline-stage3` | `0 22 * * *` | `model_retraining_pipeline.yml` |
 
-   Each existing workflow keeps its own `workflow_dispatch` inputs and its
-   dedupe gate, so a late GitHub cron run or a manual re-run does not cause a
-   second Cloud Run backfill or retrain. The dispatcher additionally skips a
-   dispatch when a successful run of that workflow already exists since 15:30
-   IST on the current trading day.
+Each existing workflow keeps its own `workflow_dispatch` inputs and its dedupe
+gate, so a late GitHub cron run or a manual re-run cannot cause a duplicate
+Cloud Run backfill or retrain. Callers should not dispatch these stages
+manually more than once per trading day.
 
-   To redeploy code without rotating the token, run the same workflow with
-   `update_token=false`.
+> Note: the PAT is stored in the Cloud Scheduler job's HTTP headers. Anyone
+> with `cloudscheduler.jobs.get` in the GCP project can read it. Rotate the
+> token if that matters, and re-run the deploy workflow after rotation.
 
 ## Verify
 
 ```bash
 gcloud scheduler jobs list --project=indian-market-trading --location=asia-south1 \
   --format='table(name,schedule,timeZone,state,lastAttemptTime)'
-gcloud run services describe actions-dispatcher \
-  --project=indian-market-trading --region=asia-south1 \
-  --format='yaml(status.url,spec.template.spec.serviceAccountName)'
+gcloud scheduler jobs describe gh-actions-daily-pipeline-stage1 \
+  --project=indian-market-trading --location=asia-south1 \
+  --format='yaml(schedule,timeZone,state,status,httpTarget.uri)'
 ```
 
-Logs after a scheduled firing:
+GitHub-side confirmation:
 
 ```bash
-gcloud logging read \
-  'resource.type="cloud_run_revision" AND resource.labels.service_name="actions-dispatcher"' \
-  --project=indian-market-trading --limit=50 --order=desc
+gh api repos/andromyth/indian-market-trading/actions/workflows/daily_snapshot_backfill_pipeline.yml/runs \
+  -q '.workflow_runs[0] | [.created_at,.event,.status,.conclusion] | @tsv'
 ```
 
-Successful lines look like `DISPATCH_RESULT workflow=... result=dispatched` or
-`result=skipped_already_succeeded`. `502` means GitHub rejected the dispatch —
-usually an expired or insufficiently scoped token; rotate `ACTIONS_DISPATCH_PAT`
-and re-run the deploy with `update_token=true`.
+A healthy job has `state: ENABLED`, and the first run after 16:00 IST shows
+`event: workflow_dispatch`. If a job reports HTTP 401/403, the PAT is expired or
+lacks Actions write access — update `ACTIONS_DISPATCH_PAT` and re-run the deploy
+workflow.
 
 ## Rollback
 
@@ -86,12 +80,6 @@ done
 ```
 
 The original `on.schedule` crons in the three workflow files remain as a
-fallback while the new path is being validated. They should eventually be
-removed so the same stage cannot be triggered twice by two schedulers (the
-dedupe gates already make that harmless, but it adds noise).
-
-## Local checks
-
-```bash
-python -m pytest tests/test_actions_dispatcher.py -q
-```
+fallback while the new path is validated. They should eventually be removed so
+the same stage cannot be triggered twice by two schedulers (the dedupe gates
+already make that harmless, but it adds noise).
