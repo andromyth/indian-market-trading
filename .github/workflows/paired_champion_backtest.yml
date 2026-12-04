@@ -16,12 +16,12 @@ on:
       old_ref:
         description: "Old code ref (produced v2026-12-01)"
         required: true
-        default: "012921a6"
+        default: "012921a6f53ffb6e6b8967e47653cd572b2cbe47"
         type: string
       new_ref:
         description: "New code ref (produced v2026-12-03)"
         required: true
-        default: "75dacb24"
+        default: "75dacb24a7e23b24af12e909ee116a45b6429619"
         type: string
       mode:
         description: "recipe_ab only (replay is a separate follow-up)"
