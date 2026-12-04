@@ -107,7 +107,13 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
 
 
 def _today_ist() -> str:
-    return datetime.now(IST).strftime("%Y-%m-%d")
+    """Return the IST date from the same clock used by ``_now_ist``.
+
+    Keeping one clock source makes the daily-history consolidation honour the
+    injected test clock instead of mixing a monkeypatched timestamp with the
+    real wall clock.
+    """
+    return _extract_ist_date(_now_ist()) or datetime.now(IST).strftime("%Y-%m-%d")
 
 
 def _extract_ist_date(value: object) -> str | None:
