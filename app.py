@@ -52,6 +52,7 @@ from intraday_prediction_cycle import (
 )
 from slot_window import (
     is_slot_lagging,
+    resolve_intraday_display_session,
     session_slot_window,
 )
 from prediction_readiness import stored_prediction_is_ready as _stored_prediction_is_ready
@@ -644,9 +645,13 @@ def _cached_v2_auxiliary_context() -> tuple[pd.DataFrame | None, pd.DataFrame | 
 def _cached_all_nse_session_close_predictions(
     selected_symbol: str, refresh_revision: int = 0
 ) -> dict[str, Any]:
-    """Return per-slot session-close predictions for the selected symbol
-    across the recently persisted 5-minute cycles and the remaining slots of
-    today's NSE session.
+    """Return per-slot session-close predictions for the selected symbol.
+
+    During the regular session the table shows the recently persisted cycles
+    plus the remaining slots. After the close it keeps the just-completed
+    session visible until two hours before the next NSE open (07:15 IST on the
+    next trading day), then returns ``PRE_OPEN_RESET`` for the upcoming
+    session.
 
     Each slot is a separate persisted prediction cycle (e.g. 11:20, 11:25,
     ... 15:30). The desk shows stored cycles before the current slot as well
@@ -709,27 +714,43 @@ def _cached_all_nse_session_close_predictions(
         )
         return x
 
-    today = pd.Timestamp.now(tz="Asia/Kolkata").date()
     now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
+    display_session = resolve_intraday_display_session(now_ist)
 
-    market_close_time = pd.Timestamp("15:30").time()
-
-    if now_ist.time() >= market_close_time:
+    if display_session.is_reset:
         return {
-            "status": "SESSION_CLOSED",
-            "session_date": today.isoformat(),
+            "status": "PRE_OPEN_RESET",
+            "session_date": None,
             "slots": [],
-            "reason": "NSE session is closed.",
+            "reason": (
+                "The intraday prediction table resets two hours before the "
+                "next NSE open."
+            ),
+            "next_open": (
+                display_session.next_open.isoformat()
+                if display_session.next_open is not None
+                else None
+            ),
+            "retention_until": (
+                display_session.retention_until.isoformat()
+                if display_session.retention_until is not None
+                else None
+            ),
         }
+
+    session_date = display_session.session_date
+    retained_after_close = bool(display_session.retained_after_close)
 
     # Include the most recently persisted cycles before the current slot so
     # stored predictions stay visible while the current slot is inferred, and
     # stop a few slots ahead because every forecast targets the 15:30 close.
-    window_start, window_end, current, close_ts = session_slot_window(now_ist)
+    window_start, window_end, current, close_ts = session_slot_window(
+        now_ist, session_day=session_date
+    )
 
     prediction_folder = folder_id([
         "production_data", "all_nse_minute_predictions",
-        f"{today:%Y}", f"{today:%m}", f"{today:%d}",
+        f"{session_date:%Y}", f"{session_date:%m}", f"{session_date:%d}",
     ])
     prediction_files: dict[str, Any] = {}
     if prediction_folder:
@@ -743,7 +764,7 @@ def _cached_all_nse_session_close_predictions(
     # prediction's stale actual_market_value).
     quote_folder = folder_id([
         "production_data", "all_universe_minute_snapshots",
-        f"{today:%Y}", f"{today:%m}", f"{today:%d}",
+        f"{session_date:%Y}", f"{session_date:%m}", f"{session_date:%d}",
     ])
     quote_files: dict[str, Any] = {}
     if quote_folder:
@@ -853,14 +874,39 @@ def _cached_all_nse_session_close_predictions(
             "minute_key": minute_key,
             "slot_label": slot.strftime("%H:%M IST"),
             "horizon_minutes": int((close_ts - slot).total_seconds() // 60),
-            "is_upcoming": bool(slot >= current),
-            "is_lagging": is_slot_lagging(slot, current),
+            "is_upcoming": False if retained_after_close else bool(slot >= current),
+            "is_lagging": (
+                False if retained_after_close else is_slot_lagging(slot, current)
+            ),
             "prediction": row_data,
             "actual_price": actual_price,
             "manifest_status": manifest_status,
             "prediction_file_stored": file_stored,
         })
         slot += pd.Timedelta(minutes=5)
+
+    if retained_after_close:
+        # After the close the desk is a read-only record of the persisted
+        # session. Do not synthesise forecasts or carry rows with post-close
+        # information.
+        return {
+            "status": "OK",
+            "session_date": session_date.isoformat(),
+            "slots": slots,
+            "total_slots": len(slots),
+            "retained_after_close": True,
+            "next_open": (
+                display_session.next_open.isoformat()
+                if display_session.next_open is not None
+                else None
+            ),
+            "retention_until": (
+                display_session.retention_until.isoformat()
+                if display_session.retention_until is not None
+                else None
+            ),
+            "forecast_meta": {"status": "RETAINED_AFTER_CLOSE"},
+        }
 
     # Lagging and future slots without a stored cycle are evaluated first with
     # the promoted pooled multi-horizon v2 bundle (slot_curve.py) when one is
@@ -913,9 +959,10 @@ def _cached_all_nse_session_close_predictions(
     # leading empty slots so the desk displays from 09:15 IST onward.
     return {
         "status": "OK",
-        "session_date": today.isoformat(),
+        "session_date": session_date.isoformat(),
         "slots": slots,
         "total_slots": len(slots),
+        "retained_after_close": False,
         "forecast_meta": forecast_meta,
     }
 
@@ -2173,8 +2220,11 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
     if status == "DRIVE_UNAVAILABLE":
         st.warning(str(slot_predictions.get("reason") or "Per-slot predictions unavailable (Drive unreachable)."))
         return
-    if status == "SESSION_CLOSED":
-        st.info("NSE session is closed — no remaining 5-minute slots today.")
+    if status in {"SESSION_CLOSED", "PRE_OPEN_RESET"}:
+        st.info(
+            "The intraday prediction table resets two hours before the next "
+            "NSE open."
+        )
         return
     if status != "OK":
         st.warning(f"Per-slot predictions unavailable ({status}).")
@@ -2187,6 +2237,23 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
 
     session_date = slot_predictions.get("session_date", "today")
     st.markdown(f"#### 5-Minute Session Slots · {selected_symbol} ({session_date})")
+
+    if slot_predictions.get("retained_after_close"):
+        retention_ts = pd.to_datetime(
+            slot_predictions.get("retention_until"), errors="coerce"
+        )
+        if pd.notna(retention_ts):
+            if retention_ts.tzinfo is None:
+                retention_ts = retention_ts.tz_localize("Asia/Kolkata")
+            else:
+                retention_ts = retention_ts.tz_convert("Asia/Kolkata")
+            retention_label = retention_ts.strftime("%d %b %Y %H:%M IST")
+        else:
+            retention_label = "07:15 IST on the next trading day"
+        st.caption(
+            "Last completed NSE session · retained after close until "
+            f"{retention_label} (two hours before the next NSE open)."
+        )
 
     stored_slots = [slot for slot in slots if slot.get("prediction")]
     forecast_count = sum(1 for slot in slots if not slot.get("prediction") and slot.get("forecast_prediction"))

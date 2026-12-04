@@ -1,13 +1,14 @@
 """Tests for the intraday desk's five-minute slot window helpers."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from slot_window import (
     is_slot_lagging,
+    resolve_intraday_display_session,
     session_slot_window,
     trim_leading_empty_slots,
 )
@@ -17,6 +18,12 @@ IST = ZoneInfo("Asia/Kolkata")
 
 def _ist(hour: int, minute: int, second: int = 0) -> datetime:
     return datetime(2026, 11, 30, hour, minute, second, tzinfo=IST)
+
+
+def _at(day: str, hour: int, minute: int) -> datetime:
+    return datetime.fromisoformat(f"{day}T{hour:02d}:{minute:02d}:00").replace(
+        tzinfo=IST
+    )
 
 
 def test_slot_window_starts_at_session_open():
@@ -126,3 +133,81 @@ def test_trim_leading_empty_slots_keeps_gaps_between_stored_cycles():
 
     assert trim_leading_empty_slots(slots) == slots
     assert trim_leading_empty_slots([]) == []
+
+
+def test_display_session_during_market_hours_is_live():
+    display = resolve_intraday_display_session(_at("2026-11-26", 10, 0))
+
+    assert display.session_date == date(2026, 11, 26)
+    assert display.retained_after_close is False
+    assert display.is_reset is False
+    assert display.next_open == _at("2026-11-27", 9, 15)
+    assert display.retention_until is None
+
+
+def test_display_session_after_close_retains_current_session():
+    display = resolve_intraday_display_session(_at("2026-11-26", 16, 5))
+
+    assert display.session_date == date(2026, 11, 26)
+    assert display.retained_after_close is True
+    assert display.next_open == _at("2026-11-27", 9, 15)
+    assert display.retention_until == _at("2026-11-27", 7, 15)
+
+
+def test_display_session_at_close_retains_current_session():
+    display = resolve_intraday_display_session(_at("2026-11-26", 15, 30))
+
+    assert display.session_date == date(2026, 11, 26)
+    assert display.retained_after_close is True
+
+
+def test_display_session_before_cutoff_retains_previous_session():
+    display = resolve_intraday_display_session(_at("2026-11-27", 6, 0))
+
+    assert display.session_date == date(2026, 11, 26)
+    assert display.retained_after_close is True
+    assert display.retention_until == _at("2026-11-27", 7, 15)
+
+
+def test_display_session_one_minute_before_cutoff_retains_previous_session():
+    display = resolve_intraday_display_session(_at("2026-11-27", 7, 14))
+
+    assert display.session_date == date(2026, 11, 26)
+    assert display.retained_after_close is True
+
+
+def test_display_session_resets_at_two_hours_before_open():
+    display = resolve_intraday_display_session(_at("2026-11-27", 7, 15))
+
+    assert display.is_reset is True
+    assert display.session_date is None
+    assert display.retained_after_close is False
+    assert display.retention_until == _at("2026-11-27", 7, 15)
+
+
+def test_display_session_weekend_retains_friday_until_monday_cutoff():
+    display = resolve_intraday_display_session(_at("2026-11-28", 11, 0))
+
+    assert display.session_date == date(2026, 11, 27)
+    assert display.retained_after_close is True
+    assert display.next_open == _at("2026-11-30", 9, 15)
+    assert display.retention_until == _at("2026-11-30", 7, 15)
+
+
+def test_display_session_holiday_retains_previous_trading_day():
+    display = resolve_intraday_display_session(_at("2026-11-24", 11, 0))
+
+    assert display.session_date == date(2026, 11, 23)
+    assert display.retained_after_close is True
+    assert display.retention_until == _at("2026-11-25", 7, 15)
+
+
+def test_slot_window_uses_explicit_session_day_and_clamps_after_close():
+    start, end, current, close = session_slot_window(
+        _at("2026-11-27", 6, 0), session_day=date(2026, 11, 26)
+    )
+
+    assert start == _at("2026-11-26", 9, 15)
+    assert end == _at("2026-11-26", 15, 30)
+    assert current == _at("2026-11-26", 15, 30)
+    assert close == _at("2026-11-26", 15, 30)

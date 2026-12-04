@@ -10,10 +10,16 @@ versions of the long-lived modules can import this code from disk.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Any, Iterable
 
 from intraday_prediction_cycle import SESSION_CLOSE, SESSION_OPEN
+from nse_trading_calendar import (
+    is_nse_trading_day,
+    next_trading_day,
+    previous_trading_day,
+)
 
 # The desk shows this many already-persisted slots before the current slot.
 # Prediction persistence always trails quote capture by at least part of a
@@ -28,6 +34,87 @@ DEFAULT_INFERENCE_LAG_SLOTS = 2
 
 SLOT_MINUTES = 5
 
+# The desk keeps the just-completed session visible after the close until two
+# hours before the next NSE regular open. The cutoff is therefore 07:15 IST on
+# the next trading day.
+DEFAULT_RETENTION_LEAD = timedelta(hours=2)
+
+
+@dataclass(frozen=True)
+class IntradayDisplaySession:
+    """The session the intraday desk should display at a given moment."""
+
+    session_date: date | None
+    retained_after_close: bool
+    next_open: datetime | None
+    retention_until: datetime | None
+
+    @property
+    def is_reset(self) -> bool:
+        """True inside the two-hour pre-open window before the next session."""
+        return self.session_date is None
+
+
+def _next_session_open(now_ist: datetime) -> datetime:
+    """Return the next NSE regular-session open strictly after ``now_ist``."""
+    current_day = now_ist.date()
+    if is_nse_trading_day(current_day) and now_ist.time() < SESSION_OPEN:
+        return datetime.combine(current_day, SESSION_OPEN, tzinfo=now_ist.tzinfo)
+    return datetime.combine(
+        next_trading_day(current_day), SESSION_OPEN, tzinfo=now_ist.tzinfo
+    )
+
+
+def resolve_intraday_display_session(
+    now_ist: Any,
+    *,
+    retention_lead: timedelta = DEFAULT_RETENTION_LEAD,
+) -> IntradayDisplaySession:
+    """Resolve which completed session the intraday desk should keep showing.
+
+    During the regular session the desk shows today's live table. Outside the
+    session it keeps the just-completed session visible until ``retention_lead``
+    before the next NSE open (07:15 IST by default), then resets for the
+    upcoming session. Weekends and holidays resolve to the last completed
+    trading day, so Friday's table survives until Monday 07:15 IST.
+
+    The helper is pure: it reads no clock, Drive, or config.
+    """
+    if not isinstance(now_ist, datetime):
+        raise TypeError("now_ist must be a datetime or pandas Timestamp")
+    current_day = now_ist.date()
+    if (
+        is_nse_trading_day(current_day)
+        and SESSION_OPEN <= now_ist.time() < SESSION_CLOSE
+    ):
+        return IntradayDisplaySession(
+            session_date=current_day,
+            retained_after_close=False,
+            next_open=_next_session_open(now_ist),
+            retention_until=None,
+        )
+
+    next_open = _next_session_open(now_ist)
+    retention_until = next_open - retention_lead
+    if now_ist >= retention_until:
+        return IntradayDisplaySession(
+            session_date=None,
+            retained_after_close=False,
+            next_open=next_open,
+            retention_until=retention_until,
+        )
+
+    if is_nse_trading_day(current_day) and now_ist.time() >= SESSION_CLOSE:
+        session_date = current_day
+    else:
+        session_date = previous_trading_day(current_day)
+    return IntradayDisplaySession(
+        session_date=session_date,
+        retained_after_close=True,
+        next_open=next_open,
+        retention_until=retention_until,
+    )
+
 
 def _floor_to_slot(moment: datetime) -> datetime:
     """Floor a timestamp to the five-minute boundary used as a cycle label."""
@@ -41,6 +128,7 @@ def session_slot_window(
     *,
     session_open: time = SESSION_OPEN,
     session_close: time = SESSION_CLOSE,
+    session_day: date | None = None,
 ) -> tuple[datetime, datetime, datetime, datetime]:
     """Return ``(window_start, window_end, current_slot, close_ts)``.
 
@@ -51,17 +139,24 @@ def session_slot_window(
     is the in-progress cycle; slots before it are expected to have a stored
     prediction already.
 
+    ``session_day`` lets the desk render a retained session after midnight or
+    over a weekend. When the clock is past that session's close, ``current_slot``
+    is clamped to the close so every slot is treated as elapsed.
+
     The helper is pure: it reads no clock, Drive, or config.
     """
     if not isinstance(now_ist, datetime):
         raise TypeError("now_ist must be a datetime or pandas Timestamp")
     tzinfo = now_ist.tzinfo
-    session_day = now_ist.date()
+    if session_day is None:
+        session_day = now_ist.date()
     open_ts = datetime.combine(session_day, session_open, tzinfo=tzinfo)
     close_ts = datetime.combine(session_day, session_close, tzinfo=tzinfo)
     current = _floor_to_slot(now_ist)
     if current < open_ts:
         current = open_ts
+    if current > close_ts:
+        current = close_ts
     window_start = open_ts
     window_end = close_ts
     return window_start, window_end, current, close_ts
