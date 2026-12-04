@@ -1,0 +1,149 @@
+name: Paired champion backtest (read-only)
+
+# Manual, read-only A/B of the to-close recipe. Both legs run the same frozen
+# input snapshot (--target-session-date) with the same holdout, so the only
+# difference is the code ref. Reports are uploaded as artifacts; nothing is
+# written under models/ or production_data/all_nse_champion*.
+
+on:
+  workflow_dispatch:
+    inputs:
+      cutoff:
+        description: "Frozen training cutoff (YYYY-MM-DD)"
+        required: true
+        default: "2026-12-01"
+        type: string
+      old_ref:
+        description: "Old code ref (produced v2026-12-01)"
+        required: true
+        default: "012921a6"
+        type: string
+      new_ref:
+        description: "New code ref (produced v2026-12-03)"
+        required: true
+        default: "75dacb24"
+        type: string
+      mode:
+        description: "recipe_ab only (replay is a separate follow-up)"
+        required: true
+        default: "recipe_ab"
+        type: choice
+        options:
+          - recipe_ab
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paired-champion-backtest
+  cancel-in-progress: false
+
+jobs:
+  recipe_ab:
+    if: inputs.mode == 'recipe_ab'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: old
+            ref: ${{ inputs.old_ref }}
+          - label: new
+            ref: ${{ inputs.new_ref }}
+    steps:
+      - name: Validate cutoff
+        run: |
+          if ! [[ "${{ inputs.cutoff }}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "bad cutoff: ${{ inputs.cutoff }}"; exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+
+      - name: Show ref
+        run: git log -1 --format='ref=%H date=%cI'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Frozen A/B retrain (no champion write)
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+          GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+        run: |
+          set -o pipefail
+          python -u retrain_to_close_job.py \
+            --universe pinned \
+            --sessions 500 \
+            --max-symbols 500 \
+            --cost 0.0011 \
+            --warmup-bars 0 \
+            --consolidate-live-days 0 \
+            --v2 \
+            --target-session-date "${{ inputs.cutoff }}" \
+            --candidate-prefix "diagnostics/paired_ab/runs/${{ inputs.cutoff }}/${{ matrix.ref }}" \
+            --work-root /tmp/paired/work \
+            --out /tmp/paired/out 2>&1 | tee /tmp/paired/retrain.log
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-${{ matrix.label }}
+          path: |
+            /tmp/paired/out/training_report.json
+            /tmp/paired/work/retrain_status.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  compare:
+    needs: recipe_ab
+    if: always() && needs.recipe_ab.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: report-*
+          path: reports
+          merge-multiple: false
+
+      - name: Locate reports
+        id: locate
+        run: |
+          old=$(find reports -path '*report-old*' -name training_report.json | head -1)
+          new=$(find reports -path '*report-new*' -name training_report.json | head -1)
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "OLD=$old"; echo "NEW=$new"
+          if [[ -z "$old" || -z "$new" ]]; then
+            echo "PAIRED_AB_MISSING_REPORT: old='$old' new='$new'"
+            exit 1
+          fi
+
+      - name: Compare
+        run: |
+          python scripts/paired_ab_compare.py \
+            --old "${{ steps.locate.outputs.old }}" \
+            --new "${{ steps.locate.outputs.new }}" \
+            --out paired_eval \
+            --label-old "${{ inputs.old_ref }}" \
+            --label-new "${{ inputs.new_ref }}"
+
+      - name: Upload comparison
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paired-comparison
+          path: paired_eval/
+          if-no-files-found: warn
+          retention-days: 14
