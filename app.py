@@ -112,6 +112,7 @@ from historical_replay import (
 )
 from prediction_history_ui import render_delivery_forecast, render_prediction_history
 from daily_ohlc_forecast import forecast_next_sessions, guard_daily_forecast_for_display
+from delivery_7day_horizon_model import forecast_7day_ohlc
 from rolling_daily_ohlc_audit import run_rolling_origin_audit
 from nse_data_layer import (
     fetch_equity_history as nse_fetch_equity_history,
@@ -1792,9 +1793,54 @@ def _cached_daily_ohlc_history(symbol: str, refresh_revision: int = 0) -> pd.Dat
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _cached_7day_ohlc_forecast(symbol: str, refresh_revision: int = 0) -> dict:
-    """Fit/evaluate the selected symbol's direct daily OHLC horizon models once per cache key."""
+    """Fit/evaluate the Delivery-only 7-session hybrid OHLC horizon model once per cache key."""
     frame = _cached_daily_ohlc_history(symbol, refresh_revision)
-    return forecast_next_sessions(frame, n_sessions=7)
+    root = str(symbol).replace(".NS", "").replace(".BO", "").strip().upper()
+    market_frame = None
+    try:
+        benchmark = benchmark_for_symbol(symbol)
+        if benchmark:
+            market_frame = get_historical(
+                benchmark,
+                period="450d",
+                interval="1d",
+                force_refresh=bool(refresh_revision),
+            )
+    except Exception:
+        market_frame = None
+
+    bars_5m = None
+    try:
+        bars_5m = _cached_symbol_5m_history(root)
+    except Exception:
+        bars_5m = None
+
+    fno_df = None
+    ctx_df = None
+    try:
+        fno_df, ctx_df = _cached_v2_auxiliary_context()
+    except Exception:
+        fno_df, ctx_df = None, None
+
+    d1_delivery = None
+    try:
+        d1_delivery = _cached_watch_delivery_prediction(symbol, refresh_revision)
+    except Exception:
+        d1_delivery = None
+
+    try:
+        return forecast_7day_ohlc(
+            frame,
+            n_sessions=7,
+            symbol=root,
+            market_frame=market_frame,
+            bars_5m=bars_5m,
+            context_frame=ctx_df,
+            fno_frame=fno_df,
+            delivery_prediction=d1_delivery,
+        )
+    except Exception:
+        return forecast_next_sessions(frame, n_sessions=7)
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -2744,6 +2790,7 @@ if interface_mode == "Live Test":
                     break
                 session_date = session_dates[index]
                 c_val = pd.to_numeric(prediction.get("close"), errors="coerce")
+                p_up_day = pd.to_numeric(prediction.get("probability_up"), errors="coerce")
                 skill = pd.to_numeric(prediction.get("mean_mae_skill_vs_median"), errors="coerce")
                 delta_pct = ((float(c_val) - latest_close) / latest_close * 100.0) if (pd.notna(c_val) and latest_close) else None
                 rows.append({
@@ -2754,6 +2801,7 @@ if interface_mode == "Live Test":
                     "Low": float(prediction["low"]),
                     "Close": float(prediction["close"]),
                     "Move vs Spot": delta_pct,
+                    "P(up)": float(p_up_day) * 100.0 if pd.notna(p_up_day) else None,
                     "Skill": float(skill) * 100.0 if pd.notna(skill) else None,
                 })
 
@@ -2768,6 +2816,7 @@ if interface_mode == "Live Test":
                     "Low": st.column_config.NumberColumn(format="₹%.2f"),
                     "Close": st.column_config.NumberColumn(format="₹%.2f"),
                     "Move vs Spot": st.column_config.NumberColumn(format="%+.2f%%"),
+                    "P(up)": st.column_config.NumberColumn(format="%.1f%%"),
                     "Skill": st.column_config.NumberColumn(format="%+.1f%%"),
                 },
             )
