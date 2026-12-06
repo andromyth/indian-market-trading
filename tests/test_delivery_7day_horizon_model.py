@@ -50,14 +50,14 @@ def _synthetic_5m_bars(daily: pd.DataFrame, *, seed: int = 20261206) -> pd.DataF
         day_base = pd.Timestamp(dt).tz_localize("Asia/Kolkata")
         stamps = [day_base + pd.Timedelta(minutes=m) for m in range(9 * 60 + 20, 15 * 60 + 35, 5)]
         n_bars = len(stamps)
-        path = np.linspace(float(row["open"]), float(row["close"]), n_bars)
+        path = np.linspace(float(row["Open"]), float(row["Close"]), n_bars)
         noise = rng.normal(0.0, 0.001, size=n_bars)
         closes = np.maximum(1.0, path * np.exp(noise))
-        closes[-1] = float(row["close"])
-        opens = np.r_[float(row["open"]), closes[:-1]]
+        closes[-1] = float(row["Close"])
+        opens = np.r_[float(row["Open"]), closes[:-1]]
         highs = np.maximum(opens, closes) * 1.001
         lows = np.minimum(opens, closes) * 0.999
-        vols = np.full(n_bars, max(1000.0, float(row["volume"]) / n_bars))
+        vols = np.full(n_bars, max(1000.0, float(row["Volume"]) / n_bars))
         for ts, o, h, lo, c, v in zip(stamps, opens, highs, lows, closes, vols):
             rows.append({"Timestamp": ts, "Open": o, "High": h, "Low": lo, "Close": c, "Volume": v})
     return pd.DataFrame(rows)

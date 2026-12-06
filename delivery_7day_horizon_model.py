@@ -443,8 +443,12 @@ def build_delivery_feature_panel(
     context_columns: list[str] | None = None,
 ) -> pd.DataFrame:
     """Build the causal Delivery + 5m-intraday-microstructure feature matrix."""
-    if daily.empty:
+    if daily is None or getattr(daily, "empty", True):
         return pd.DataFrame()
+    if not {"open", "high", "low", "close"}.issubset(daily.columns):
+        daily = normalize_delivery_daily(daily)
+        if daily.empty:
+            return pd.DataFrame()
 
     o = daily["open"].astype(float)
     h = daily["high"].astype(float)
@@ -549,7 +553,7 @@ def build_delivery_feature_panel(
         for col in s5m_cols:
             f[col] = np.nan
 
-    weekday = pd.Series(f.index.dayofweek, index=f.index, dtype=float)
+    weekday = pd.Series(f.index.day_of_week, index=f.index, dtype=float)
     f["weekday_sin"] = np.sin(2.0 * np.pi * weekday / 5.0)
     f["weekday_cos"] = np.cos(2.0 * np.pi * weekday / 5.0)
 
@@ -704,8 +708,8 @@ def _linear_imputer() -> SimpleImputer:
 def _new_hgb_regressor(n_rows: int, seed: int = 41) -> HistGradientBoostingRegressor:
     return HistGradientBoostingRegressor(
         loss="squared_error",
-        learning_rate=0.035,
-        max_iter=120 if n_rows < 25_000 else 180,
+        learning_rate=0.04 if n_rows < 5_000 else 0.035,
+        max_iter=90 if n_rows < 5_000 else (120 if n_rows < 25_000 else 180),
         max_leaf_nodes=15,
         min_samples_leaf=max(10, min(200, int(n_rows) // 80)),
         l2_regularization=8.0,
@@ -716,8 +720,8 @@ def _new_hgb_regressor(n_rows: int, seed: int = 41) -> HistGradientBoostingRegre
 
 def _new_hgb_classifier(n_rows: int, seed: int = 41) -> HistGradientBoostingClassifier:
     return HistGradientBoostingClassifier(
-        learning_rate=0.035,
-        max_iter=120 if n_rows < 25_000 else 180,
+        learning_rate=0.04 if n_rows < 5_000 else 0.035,
+        max_iter=90 if n_rows < 5_000 else (120 if n_rows < 25_000 else 180),
         max_leaf_nodes=15,
         min_samples_leaf=max(10, min(200, int(n_rows) // 80)),
         l2_regularization=8.0,
@@ -943,25 +947,51 @@ def _fit_structural_models(
     return {"reg_heads": reg_heads, "clf_head": clf_head, "feature_names": list(feature_names)}
 
 
+def _fit_calibration_from_oof(oof: Mapping[str, list[np.ndarray]] | None) -> dict[str, Any]:
+    if not oof or not oof.get("z_close_hat"):
+        return {"close_shrink": None, "gap_shrink": None, "stacker": None, "calibration": None}
+    zc_hat = np.concatenate(oof["z_close_hat"])
+    zc_true = np.concatenate(oof["z_close_true"])
+    zg_hat = np.concatenate(oof["z_gap_hat"])
+    zg_true = np.concatenate(oof["z_gap_true"])
+    hs = np.concatenate(oof["horizon"])
+    p_cls_all = np.concatenate(oof["p_cls"])
+    y_all = np.concatenate(oof["y_up"])
+
+    close_shrink = fit_horizon_shrinkage(zc_hat, zc_true, hs)
+    gap_shrink = fit_horizon_shrinkage(zg_hat, zg_true, hs)
+    zc_shrunk = apply_horizon_shrinkage(close_shrink, zc_hat, hs)
+    stacker = fit_direction_stacker(p_cls_all, zc_shrunk, y_all)
+    p_stacked = apply_direction_stacker(stacker, p_cls_all, zc_shrunk)
+    calibration = fit_platt_calibration(p_stacked, y_all)
+    return {
+        "close_shrink": close_shrink,
+        "gap_shrink": gap_shrink,
+        "stacker": stacker,
+        "calibration": calibration,
+    }
+
+
 def _purged_oof_calibration(
     df: pd.DataFrame,
     feature_names: list[str],
     *,
     n_sessions: int,
-    n_folds: int = 3,
+    n_folds: int = 2,
     seed: int = 41,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, list[np.ndarray]]]:
     """Generate expanding-window purged OOF predictions to fit shrinkage, stacker, and calibration."""
+    oof: dict[str, list[np.ndarray]] = {
+        "z_close_hat": [], "z_close_true": [],
+        "z_gap_hat": [], "z_gap_true": [],
+        "horizon": [], "p_cls": [], "y_up": [],
+    }
     purge = int(n_sessions) + 1
     unique_dates = np.sort(df["origin_date"].unique())
     if len(unique_dates) < 40:
-        return {"close_shrink": None, "gap_shrink": None, "stacker": None, "calibration": None}
+        return _fit_calibration_from_oof(oof), oof
 
     cutoffs = np.linspace(0.45, 0.85, n_folds + 1)
-    oof_z_close, oof_z_close_true = [], []
-    oof_z_gap, oof_z_gap_true = [], []
-    oof_h, oof_p_cls, oof_y_up = [], [], []
-
     for fold_idx in range(n_folds):
         train_end_date = unique_dates[max(1, int(len(unique_dates) * cutoffs[fold_idx]))]
         val_start_idx = min(len(unique_dates) - 1, int(len(unique_dates) * cutoffs[fold_idx]) + purge)
@@ -983,41 +1013,33 @@ def _purged_oof_calibration(
             seed=seed + fold_idx * 17,
         )
         X_va = va[feature_names]
-        z_c_hat = _predict_dual_regressor(fitted["reg_heads"]["z_close"], X_va)
-        z_g_hat = _predict_dual_regressor(fitted["reg_heads"]["z_gap"], X_va)
-        p_cls = _predict_dual_classifier(fitted["clf_head"], X_va)
+        oof["z_close_hat"].append(_predict_dual_regressor(fitted["reg_heads"]["z_close"], X_va))
+        oof["z_close_true"].append(va["z_close"].to_numpy(dtype=float))
+        oof["z_gap_hat"].append(_predict_dual_regressor(fitted["reg_heads"]["z_gap"], X_va))
+        oof["z_gap_true"].append(va["z_gap"].to_numpy(dtype=float))
+        oof["horizon"].append(va["forecast_horizon"].to_numpy(dtype=float))
+        oof["p_cls"].append(_predict_dual_classifier(fitted["clf_head"], X_va))
+        oof["y_up"].append(va["y_up"].to_numpy(dtype=float))
 
-        oof_z_close.append(z_c_hat)
-        oof_z_close_true.append(va["z_close"].to_numpy(dtype=float))
-        oof_z_gap.append(z_g_hat)
-        oof_z_gap_true.append(va["z_gap"].to_numpy(dtype=float))
-        oof_h.append(va["forecast_horizon"].to_numpy(dtype=float))
-        oof_p_cls.append(p_cls)
-        oof_y_up.append(va["y_up"].to_numpy(dtype=float))
+    return _fit_calibration_from_oof(oof), oof
 
-    if not oof_z_close:
-        return {"close_shrink": None, "gap_shrink": None, "stacker": None, "calibration": None}
 
-    zc_hat = np.concatenate(oof_z_close)
-    zc_true = np.concatenate(oof_z_close_true)
-    zg_hat = np.concatenate(oof_z_gap)
-    zg_true = np.concatenate(oof_z_gap_true)
-    hs = np.concatenate(oof_h)
-    p_cls_all = np.concatenate(oof_p_cls)
-    y_all = np.concatenate(oof_y_up)
-
-    close_shrink = fit_horizon_shrinkage(zc_hat, zc_true, hs)
-    gap_shrink = fit_horizon_shrinkage(zg_hat, zg_true, hs)
-    zc_shrunk = apply_horizon_shrinkage(close_shrink, zc_hat, hs)
-    stacker = fit_direction_stacker(p_cls_all, zc_shrunk, y_all)
-    p_stacked = apply_direction_stacker(stacker, p_cls_all, zc_shrunk)
-    calibration = fit_platt_calibration(p_stacked, y_all)
-    return {
-        "close_shrink": close_shrink,
-        "gap_shrink": gap_shrink,
-        "stacker": stacker,
-        "calibration": calibration,
-    }
+def _append_holdout_oof(
+    oof: dict[str, list[np.ndarray]],
+    holdout_bundle: Mapping[str, Any],
+    valid: pd.DataFrame,
+    feature_names: list[str],
+) -> dict[str, list[np.ndarray]]:
+    X_val = valid[feature_names]
+    merged = {k: list(v) for k, v in oof.items()}
+    merged["z_close_hat"].append(np.clip(_predict_dual_regressor(holdout_bundle["reg_heads"]["z_close"], X_val), -5.0, 5.0))
+    merged["z_close_true"].append(valid["z_close"].to_numpy(dtype=float))
+    merged["z_gap_hat"].append(np.clip(_predict_dual_regressor(holdout_bundle["reg_heads"]["z_gap"], X_val), -5.0, 5.0))
+    merged["z_gap_true"].append(valid["z_gap"].to_numpy(dtype=float))
+    merged["horizon"].append(valid["forecast_horizon"].to_numpy(dtype=float))
+    merged["p_cls"].append(_predict_dual_classifier(holdout_bundle["clf_head"], X_val))
+    merged["y_up"].append(valid["y_up"].to_numpy(dtype=float))
+    return merged
 
 
 def _score_bundle_rows(
@@ -1423,7 +1445,7 @@ def forecast_7day_ohlc(
             "forecasts": [],
         }
 
-    holdout_cal = _purged_oof_calibration(train, feature_names, n_sessions=n_sessions, n_folds=3)
+    holdout_cal, train_oof = _purged_oof_calibration(train, feature_names, n_sessions=n_sessions, n_folds=2)
     holdout_bundle = {**_fit_structural_models(train, feature_names), **holdout_cal}
     eval_out = _evaluate_holdout(train, valid, holdout_bundle, n_sessions)
     if eval_out is None:
@@ -1440,8 +1462,8 @@ def forecast_7day_ohlc(
         }
     validation, summary = eval_out
 
-    # Refit on all labelled rows after holdout evaluation is recorded.
-    full_cal = _purged_oof_calibration(stacked, feature_names, n_sessions=n_sessions, n_folds=3)
+    # Refit on all labelled rows after holdout evaluation is recorded, reusing purged train+holdout OOF.
+    full_cal = _fit_calibration_from_oof(_append_holdout_oof(train_oof, holdout_bundle, valid, feature_names))
     deploy_bundle = {**_fit_structural_models(stacked, feature_names), **full_cal}
 
     valid_close = aligned["close"].dropna()
@@ -1541,14 +1563,14 @@ def train_pooled_7day_ohlc_bundle(
     train = pooled.loc[pooled["origin_date"] <= train_cutoff_date]
     valid = pooled.loc[pooled["origin_date"] >= val_start_date]
 
-    holdout_cal = _purged_oof_calibration(train, feature_names, n_sessions=n_sessions, n_folds=3)
+    holdout_cal, train_oof = _purged_oof_calibration(train, feature_names, n_sessions=n_sessions, n_folds=2)
     holdout_bundle = {**_fit_structural_models(train, feature_names), **holdout_cal}
     eval_out = _evaluate_holdout(train, valid, holdout_bundle, n_sessions)
     if eval_out is None:
         raise RuntimeError("Pooled holdout evaluation produced non-finite OHLC estimates.")
     validation, summary = eval_out
 
-    full_cal = _purged_oof_calibration(pooled, feature_names, n_sessions=n_sessions, n_folds=3)
+    full_cal = _fit_calibration_from_oof(_append_holdout_oof(train_oof, holdout_bundle, valid, feature_names))
     deploy_bundle = {**_fit_structural_models(pooled, feature_names), **full_cal}
     deploy_bundle.update({
         "model_family": "delivery_7day_hybrid_pooled_v1",

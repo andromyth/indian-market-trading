@@ -2732,11 +2732,17 @@ if interface_mode == "Live Test":
         overall_skill = pd.to_numeric(ohlc_forecast.get("overall_mean_mae_skill_vs_median"), errors="coerce")
         validation_status = str(ohlc_forecast.get("validation_status") or "NOT_EVALUATED")
 
-        latest_close = (
-            float(pd.to_numeric(ohlc_history["close"], errors="coerce").dropna().iloc[-1])
-            if isinstance(ohlc_history, pd.DataFrame) and not ohlc_history.empty and "close" in ohlc_history.columns
+        close_col = (
+            next((col for col in ("close", "Close") if col in ohlc_history.columns), None)
+            if isinstance(ohlc_history, pd.DataFrame) and not ohlc_history.empty
             else None
         )
+        latest_close = (
+            float(pd.to_numeric(ohlc_history[close_col], errors="coerce").dropna().iloc[-1])
+            if close_col is not None
+            else pd.to_numeric(ohlc_forecast.get("anchor_close"), errors="coerce")
+        )
+        latest_close = float(latest_close) if latest_close is not None and pd.notna(latest_close) else None
         d7_close = (
             float(pd.to_numeric(ohlc_forecast["forecasts"][-1].get("close"), errors="coerce"))
             if forecast_status == "CALCULATED" and (ohlc_forecast.get("forecasts") or [])
