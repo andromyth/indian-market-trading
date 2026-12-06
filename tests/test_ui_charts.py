@@ -120,6 +120,52 @@ def test_candlestick_forecast_axis_uses_trading_sessions_without_weekend_dates()
     assert fc_spec["layer"][0]["encoding"]["x"]["axis"]["values"] == list(range(7))
 
 
+def test_forecast_line_starts_at_first_target_session_not_last_history_close():
+    """The graph's forecast must begin where the forecast table's Day +1 begins.
+
+    Anchoring the dashed forecast line to the previous session's close made the
+    graph start the outlook one session before the table (e.g. Friday's close vs
+    Monday's Day +1 target), which read as a date/time mismatch around weekends.
+    """
+    dates = pd.date_range("2026-10-01", periods=20, freq="B", tz="Asia/Kolkata")
+    hist = pd.DataFrame(
+        {
+            "open": [100.0 + i for i in range(20)],
+            "high": [103.0 + i for i in range(20)],
+            "low": [98.5 + i for i in range(20)],
+            "close": [101.2 + i for i in range(20)],
+        },
+        index=dates,
+    )
+    forecast = {
+        "status": "CALCULATED",
+        "target_sessions": ["2026-10-29", "2026-10-30"],
+        "forecasts": [
+            {"horizon": 1, "open": 121.0, "high": 124.0, "low": 119.5, "close": 122.5},
+            {"horizon": 2, "open": 122.5, "high": 125.0, "low": 121.0, "close": 124.0},
+        ],
+    }
+
+    spec = ui_charts.build_delivery_candlestick_forecast_chart(hist, forecast).to_dict(validate=True)
+    line_layer = next(
+        layer
+        for layer in spec["layer"]
+        if isinstance(layer.get("mark"), dict) and layer["mark"].get("type") == "line"
+    )
+    line_rows = spec["datasets"][line_layer["data"]["name"]]
+
+    # First plotted forecast point is Day +1 on the first target session, not
+    # the last historical close (2026-10-28).
+    assert line_rows[0]["session_dt"] == "2026-10-29T00:00:00"
+    assert line_rows[0]["horizon"] == "Day +1"
+    assert all(row["session_dt"] != "2026-10-28T00:00:00" for row in line_rows)
+    assert all(
+        row.get("horizon") != "Latest Close"
+        for dataset in spec["datasets"].values()
+        for row in dataset
+    )
+
+
 def test_intraday_price_and_slot_charts_handle_valid_and_empty_inputs():
     assert ui_charts.build_intraday_price_chart(pd.DataFrame()) is None
     assert ui_charts.build_slot_trajectory_chart([]) is None

@@ -458,24 +458,13 @@ def build_delivery_candlestick_forecast_chart(
         layers.extend([wicks, candles])
 
     if not fc_df.empty:
-        # Anchor forecast line cleanly to latest historical close when available
+        # The forecast series must start at the first *target* session, exactly
+        # like the forecast table (Day +1). Do not prepend the last historical
+        # close to the forecast line: that made the graph's forecast begin on
+        # the previous session (before today) while the table began on the next
+        # session, so dates appeared shifted by one session across a weekend or
+        # holiday.
         line_df = fc_df[["bar_idx", "session_dt", "date_str", "close", "low", "high", "horizon"]].copy()
-        if not hist_rows.empty:
-            last_hist = hist_rows.iloc[-1]
-            anchor = pd.DataFrame(
-                [
-                    {
-                        "bar_idx": int(last_hist["bar_idx"]),
-                        "session_dt": last_hist["session_dt"],
-                        "date_str": last_hist["date_str"],
-                        "close": float(last_hist["close"]),
-                        "low": float(last_hist["close"]),
-                        "high": float(last_hist["close"]),
-                        "horizon": "Latest Close",
-                    }
-                ]
-            )
-            line_df = pd.concat([anchor, line_df], ignore_index=True)
 
         band_x = (
             alt.X("bar_idx:Q", title=None, scale=x_scale, axis=x_axis)
