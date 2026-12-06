@@ -41,7 +41,9 @@ The account, settings, immutable simulated fills, and consolidated daily balance
 
 Every IST trading day's consolidated opening balance, ending cash, long market value, short liability, net equity (ending balance), daily/cumulative realised P&L, unrealised P&L, daily/total P&L, turnover, and charges are tracked both per book (`INTRADAY`, `DELIVERY`, `LEGACY`) and `COMBINED`. Whenever a paper trade is executed or the paper trading desk/memory is fetched (`get_account_memory`, `get_daily_history`, `consolidate_daily_history`, or opening the Paper Trading UI), today's daily consolidation is updated and saved to a portable JSON memory snapshot (`data/paper_trading_memory.json` by default, or `PAPER_TRADING_MEMORY_PATH`).
 
-When Google Drive persistence is configured via `persistent_store`, account memory is automatically mirrored to `production_data/paper_trading/paper_trading_memory.json` on execution/updates and hydrated back into SQLite on fresh container starts or refreshes so multi-day balances and P&L history remain durable across ephemeral restarts.
+When Google Drive persistence is configured via `persistent_store`, account memory is automatically mirrored to `production_data/paper_trading/paper_trading_memory.json` on execution/updates and hydrated back into SQLite on fresh container starts or refreshes so multi-day balances and P&L history remain durable across ephemeral restarts. Every fresh browser session also pulls the Drive snapshot, so the same account, fills and daily history appear on every browser and device.
+
+The **History** tab exposes **Danger zone · Delete account memory**. With an explicit confirmation it permanently clears every fill, daily history row, the local SQLite database, the local JSON snapshot and the Google Drive memory file, then creates a clean default account so the desk is immediately usable again. Use this when you want to start over everywhere rather than just resetting the active books.
 
 Default local paths:
 

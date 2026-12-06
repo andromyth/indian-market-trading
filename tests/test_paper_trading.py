@@ -1110,3 +1110,105 @@ def test_execute_position_action_handles_square_off_reverse_exit_and_short_cover
     )
     assert sq_stale["executed"] is True
     assert sq_stale["fill"]["fill_price"] == pytest.approx(52.0)
+
+
+def test_delete_account_memory_wipes_local_and_drive_and_creates_fresh_account(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper.sqlite3"))
+
+    import persistent_store
+
+    remote_files: dict[str, bytes] = {}
+    deleted_paths: list[str] = []
+
+    class FakeDriveStore:
+        root_id = "root"
+        service = object()
+
+        def delete_file(self, remote_relative_path, *, missing_ok=True):
+            deleted_paths.append(remote_relative_path)
+            existed = remote_files.pop(remote_relative_path, None) is not None
+            return {
+                "status": "OK" if existed else "MISSING",
+                "remote_path": remote_relative_path,
+            }
+
+        def upload_or_update(self, local_path, remote_relative_path, mime_type="application/json"):
+            remote_files[remote_relative_path] = local_path.read_bytes()
+            return {"status": "OK", "remote_path": remote_relative_path}
+
+    monkeypatch.setattr(persistent_store, "GoogleDriveStore", FakeDriveStore)
+    monkeypatch.setattr(persistent_store, "gdrive_config", lambda: {"configured": True})
+
+    paper.init_db()
+    paper.create_account(100_000, fee_bps=0, slippage_bps=0)
+    paper.place_order("SBIN", "BUY", 10, 100, paper.get_account(), segment="INTRADAY")
+    paper.sync_account_memory(sync_drive=True)
+    assert len(paper.list_fills()) == 1
+    assert paper.REMOTE_MEMORY_PATH in remote_files
+
+    result = paper.delete_account_memory(create_fresh=True, sync_drive=True)
+
+    assert result["deleted"] is True
+    assert result["created"] is True
+    assert result["drive_deleted"] is True
+    assert paper.REMOTE_MEMORY_PATH in deleted_paths
+
+    # Fresh account: no fills, default capital, clean daily history, and a new
+    # snapshot re-uploaded so every device converges on the empty account.
+    assert paper.list_fills() == []
+    account = paper.get_account()
+    assert account["initial_cash"] == pytest.approx(paper.DEFAULT_CAPITAL)
+    exported = paper.export_account_memory()
+    assert exported["fills"] == []
+    assert all(row["trades_count"] == 0 for row in exported["daily_history"])
+    assert paper.REMOTE_MEMORY_PATH in remote_files
+
+
+def test_delete_account_memory_can_remove_account_entirely(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper.sqlite3"))
+    paper.init_db()
+    paper.create_account(100_000)
+
+    result = paper.delete_account_memory(create_fresh=False, sync_drive=False)
+
+    assert result["created"] is False
+    assert result["local_deleted"] is True
+    assert paper.get_account(hydrate=False) is None
+    assert not (tmp_path / "paper_memory.json").exists()
+
+
+def test_google_drive_store_delete_file_is_idempotent():
+    import persistent_store
+
+    store = object.__new__(persistent_store.GoogleDriveStore)
+    store.root_id = "root"
+    store._write_service = None
+    store.cfg = {"auth_method": "oauth"}
+
+    deleted: list[str] = []
+
+    class FakeFiles:
+        def delete(self, **kwargs):
+            deleted.append(kwargs["fileId"])
+
+            class Request:
+                def execute(self):
+                    return {}
+
+            return Request()
+
+    class FakeService:
+        def files(self):
+            return FakeFiles()
+
+    store.service = FakeService()
+    store._find_child = lambda parent, name, mime_type=None, service=None: {"id": "file-1"}
+
+    out = store.delete_file(paper.REMOTE_MEMORY_PATH)
+    assert out["status"] == "OK"
+    assert deleted == ["file-1"]
+
+    store._find_child = lambda *args, **kwargs: None
+    missing = store.delete_file(paper.REMOTE_MEMORY_PATH)
+    assert missing["status"] == "MISSING"
+    assert deleted == ["file-1"]

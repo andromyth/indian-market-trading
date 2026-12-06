@@ -832,6 +832,28 @@ def _download_drive_memory_payload() -> tuple[dict | None, str | None]:
         return None, f"{type(exc).__name__}: {exc}"
 
 
+def _delete_drive_memory_file(sync_drive: bool | None = None) -> dict:
+    """Delete the durable paper-trading memory file from Google Drive."""
+    result = {
+        "drive_configured": False,
+        "drive_deleted": False,
+        "drive_error": None,
+    }
+    if not _drive_sync_enabled(sync_drive):
+        return result
+    result["drive_configured"] = True
+    try:
+        from persistent_store import GoogleDriveStore
+
+        delete = GoogleDriveStore().delete_file(REMOTE_MEMORY_PATH)
+        result["drive_deleted"] = delete.get("status") in {"OK", "MISSING"}
+        if not result["drive_deleted"]:
+            result["drive_error"] = str(delete)
+    except Exception as exc:
+        result["drive_error"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
 _FILL_INSERT_COLUMNS = (
     "id", "timestamp_ist", "symbol", "segment", "side", "quantity",
     "reference_price", "fill_price", "gross", "charges", "brokerage",
@@ -1403,6 +1425,59 @@ def reset_account(
         )
         _consolidate_daily_history_conn(connection)
     _persist_account_memory_snapshot()
+
+
+def delete_account_memory(
+    create_fresh: bool = True,
+    initial_cash: float = DEFAULT_CAPITAL,
+    fee_bps: float = DEFAULT_FEE_BPS,
+    slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    intraday_margin_multiplier: float = 1.0,
+    sync_drive: bool | None = None,
+) -> dict:
+    """Permanently delete paper-trading memory locally and in Google Drive.
+
+    Clears the SQLite account, fills and daily history, removes the local JSON
+    snapshot, and deletes the Drive memory file. When ``create_fresh`` is true a
+    clean default account is created afterwards so the desk is ready to use.
+    """
+    init_db()
+    with _connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("DELETE FROM paper_daily_history")
+        connection.execute("DELETE FROM paper_fills")
+        connection.execute("DELETE FROM paper_account")
+
+    memory_path = _memory_snapshot_path()
+    local_deleted = False
+    try:
+        memory_path.unlink(missing_ok=True)
+        local_deleted = not memory_path.exists()
+    except OSError:
+        local_deleted = False
+
+    drive_result = _delete_drive_memory_file(sync_drive=sync_drive)
+
+    created = False
+    if create_fresh:
+        create_account(
+            initial_cash,
+            fee_bps,
+            slippage_bps,
+            intraday_margin_multiplier=intraday_margin_multiplier,
+        )
+        # create_account persists locally; mirror the fresh snapshot explicitly
+        # so the durable Drive copy reflects the deletion immediately.
+        _persist_account_memory_snapshot(sync_drive=sync_drive)
+        created = True
+
+    return {
+        "deleted": True,
+        "created": created,
+        "local_memory_path": str(memory_path),
+        "local_deleted": local_deleted,
+        **drive_result,
+    }
 
 
 def list_fills(limit: int | None = None, segment: str | None = None) -> list[dict]:
@@ -2306,7 +2381,9 @@ def render_paper_trading(
     """Render a broker-style two-column NSE cash-equity paper trading terminal."""
     init_db()
     if not st.session_state.get("paper_memory_hydrated"):
-        hydrate_account_memory(force=False)
+        # Pull the durable Google Drive copy on every fresh browser session so
+        # all devices converge on the same account, fills, and daily history.
+        hydrate_account_memory(force=_drive_sync_enabled())
         st.session_state["paper_memory_hydrated"] = True
     st.markdown(
         """
@@ -3244,6 +3321,43 @@ def render_paper_trading(
                         f"Account memory synced ({sync_res['days_consolidated']} day(s) consolidated).",
                     )
                     st.rerun()
+
+        with st.expander("Danger zone · Delete account memory", expanded=False):
+            st.caption(
+                "Permanently erases every paper fill, daily history row, the local "
+                "SQLite/JSON memory, and the Google Drive memory copy. A clean "
+                "default account is created afterwards."
+            )
+            confirm_delete_memory = st.checkbox(
+                "I understand this deletes the paper-trading memory on every device.",
+                key="paper_delete_memory_confirm",
+            )
+            if st.button(
+                "Delete account memory",
+                key="paper_delete_memory_btn",
+                type="primary",
+                disabled=not confirm_delete_memory,
+            ):
+                try:
+                    delete_res = delete_account_memory(create_fresh=True)
+                    st.session_state.pop("paper_memory_hydrated", None)
+                    st.session_state.pop("paper_memory_last_sync_sig", None)
+                    st.session_state.pop("paper_delete_memory_confirm", None)
+                    if delete_res.get("drive_error"):
+                        st.warning(
+                            "Local memory deleted, but Drive deletion failed: "
+                            f"{delete_res['drive_error']}"
+                        )
+                    else:
+                        st.session_state["paper_desk_feedback"] = (
+                            "success",
+                            "Paper-trading memory deleted and a fresh account was created.",
+                        )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(
+                        f"Could not delete paper-trading memory: {type(exc).__name__}: {exc}"
+                    )
 
         hist_filter = st.radio(
             "Daily history scope",

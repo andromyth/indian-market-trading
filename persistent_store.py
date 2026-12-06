@@ -954,6 +954,50 @@ class GoogleDriveStore:
             raise
         return {"status": "OK", "action": action, "remote_path": remote, "file_id": result.get("id"), "size": result.get("size")}
 
+    def delete_file(
+        self,
+        remote_relative_path: str,
+        *,
+        missing_ok: bool = True,
+    ) -> dict:
+        """Delete a Drive file by its relative path.
+
+        Missing files are reported as ``MISSING`` instead of raising when
+        ``missing_ok`` is true, so callers can make deletion idempotent.
+        """
+        remote = remote_relative_path.replace("\\", "/").strip("/")
+        parts = [part for part in remote.split("/") if part]
+        if not parts:
+            raise ValueError("A remote file path is required.")
+        name = parts[-1]
+        write_service = self._get_write_service()
+        parent = self.root_id
+        for part in parts[:-1]:
+            hit = self._find_child(
+                parent,
+                part,
+                "application/vnd.google-apps.folder",
+                service=write_service,
+            )
+            if not hit:
+                if missing_ok:
+                    return {"status": "MISSING", "remote_path": remote}
+                raise FileNotFoundError(remote)
+            parent = hit["id"]
+        file_item = self._find_child(parent, name, service=write_service)
+        if not file_item:
+            if missing_ok:
+                return {"status": "MISSING", "remote_path": remote}
+            raise FileNotFoundError(remote)
+        _drive_execute_with_retry(
+            "file_delete",
+            lambda: write_service.files().delete(
+                fileId=file_item["id"],
+                supportsAllDrives=True,
+            ).execute(),
+        )
+        return {"status": "OK", "remote_path": remote, "file_id": file_item["id"]}
+
 
 def persist_1m_frame(symbol: str, df: pd.DataFrame, source: str = "unknown", sync_drive: bool = True) -> dict:
     """Merge 1-minute observations into date partitions and optionally mirror to Drive."""
