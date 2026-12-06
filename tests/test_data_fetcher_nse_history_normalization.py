@@ -76,3 +76,22 @@ def test_nse_equity_history_does_not_produce_duplicate_symbol_columns():
     chart = ui_charts.build_delivery_candlestick_forecast_chart(df_norm, None)
     assert chart is not None
     assert "layer" in chart.to_dict()
+
+
+def test_nse_equity_history_preserves_iso_dates_without_dayfirst_inversion():
+    from nse_data_layer import normalize_equity_history
+
+    raw = pd.DataFrame(
+        {
+            "Symbol": ["SBIN", "SBIN"],
+            "Series": ["EQ", "EQ"],
+            "Date": ["2026-12-01", "2026-12-04"],
+            "OPEN": [60.0, 62.0],
+            "HIGH": [61.0, 63.0],
+            "LOW": [59.0, 61.0],
+            "CLOSE": [60.5, 62.36],
+        }
+    )
+
+    out = normalize_equity_history(raw, "SBIN")
+    assert [d.strftime("%Y-%m-%d") for d in out["date"]] == ["2026-12-01", "2026-12-04"]

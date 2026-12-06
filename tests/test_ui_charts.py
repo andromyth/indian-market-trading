@@ -74,6 +74,52 @@ def test_charts_handle_case_colliding_and_date_column_frames():
     assert "layer" in px.to_dict()
 
 
+def test_candlestick_forecast_axis_uses_trading_sessions_without_weekend_dates():
+    dates = pd.bdate_range("2026-10-15", "2026-12-04", tz="Asia/Kolkata") + pd.Timedelta(hours=9, minutes=15)
+    hist = pd.DataFrame(
+        {
+            "open": [50.0 + i * 0.2 for i in range(len(dates))],
+            "high": [51.0 + i * 0.2 for i in range(len(dates))],
+            "low": [49.0 + i * 0.2 for i in range(len(dates))],
+            "close": [50.5 + i * 0.2 for i in range(len(dates))],
+        },
+        index=dates,
+    )
+    forecast = {
+        "status": "CALCULATED",
+        "target_sessions": [
+            "2026-12-07",
+            "2026-12-08",
+            "2026-12-09",
+            "2026-12-10",
+            "2026-12-11",
+            "2026-12-14",
+            "2026-12-15",
+        ],
+        "forecasts": [
+            {"horizon": i + 1, "open": 62.5, "high": 63.5, "low": 61.0, "close": 62.4}
+            for i in range(7)
+        ],
+    }
+
+    chart = ui_charts.build_delivery_candlestick_forecast_chart(hist, forecast)
+    assert chart is not None
+    spec = chart.to_dict(validate=True)
+    x_enc = spec["layer"][0]["encoding"]["x"]
+    assert x_enc["field"] == "bar_idx"
+    axis_expr = x_enc["axis"]["labelExpr"]
+    assert "07 Dec" in axis_expr
+    assert "15 Dec" in axis_expr
+    assert "05 Dec" not in axis_expr
+    assert "13 Dec" not in axis_expr
+
+    # Forecast-only chart should still validate and configure the x-axis.
+    fc_only = ui_charts.build_delivery_candlestick_forecast_chart(pd.DataFrame(), forecast)
+    assert fc_only is not None
+    fc_spec = fc_only.to_dict(validate=True)
+    assert fc_spec["layer"][0]["encoding"]["x"]["axis"]["values"] == list(range(7))
+
+
 def test_intraday_price_and_slot_charts_handle_valid_and_empty_inputs():
     assert ui_charts.build_intraday_price_chart(pd.DataFrame()) is None
     assert ui_charts.build_slot_trajectory_chart([]) is None

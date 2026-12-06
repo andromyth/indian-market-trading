@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import json
 from typing import Any
 
 import altair as alt
@@ -292,6 +293,38 @@ def _extract_chart_timestamps(df: pd.DataFrame) -> pd.Series:
     return _to_ist_naive_timestamp(raw_dt)
 
 
+def _select_session_tick_indices(
+    total_bars: int,
+    forecast_indices: list[int] | None = None,
+) -> list[int]:
+    """Select well-spaced trading-session bar indices for clean x-axis ticks."""
+    if total_bars <= 0:
+        return []
+    if total_bars <= 12:
+        return list(range(total_bars))
+
+    step = max(2, round(total_bars / 10))
+    selected: set[int] = set()
+    if forecast_indices:
+        first_fc = min(forecast_indices)
+        last_fc = max(forecast_indices)
+        selected.add(first_fc)
+        selected.add(last_fc)
+        if last_fc - first_fc >= 4:
+            selected.add((first_fc + last_fc) // 2)
+        cursor = first_fc - step
+    else:
+        selected.add(total_bars - 1)
+        cursor = (total_bars - 1) - step
+
+    while cursor >= 0:
+        selected.add(cursor)
+        cursor -= step
+    if min(selected) >= max(2, step // 2):
+        selected.add(0)
+    return sorted(selected)
+
+
 def build_delivery_candlestick_forecast_chart(
     history_df: pd.DataFrame | None,
     ohlc_forecast: dict[str, Any] | None,
@@ -302,8 +335,9 @@ def build_delivery_candlestick_forecast_chart(
     if isinstance(history_df, pd.DataFrame) and not history_df.empty:
         df = _normalize_chart_frame(history_df)
         if {"open", "high", "low", "close"}.issubset(df.columns):
-            df["session_dt"] = _extract_chart_timestamps(df)
+            df["session_dt"] = _extract_chart_timestamps(df).dt.normalize()
             df = df.dropna(subset=["session_dt", "open", "high", "low", "close"]).sort_values("session_dt")
+            df = df.drop_duplicates(subset=["session_dt"], keep="last")
             df = df.tail(max(10, int(lookback_sessions))).copy()
             for col in ("open", "high", "low", "close"):
                 df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -324,11 +358,11 @@ def build_delivery_candlestick_forecast_chart(
             high_v = pd.to_numeric(item.get("high"), errors="coerce")
             low_v = pd.to_numeric(item.get("low"), errors="coerce")
             open_v = pd.to_numeric(item.get("open"), errors="coerce")
-            dt = pd.to_datetime(targets[idx], errors="coerce")
+            dt = _to_ist_naive_timestamp(pd.Series([targets[idx]])).dt.normalize().iloc[0]
             if pd.notna(dt) and pd.notna(close_v):
                 fc_list.append(
                     {
-                        "session_dt": dt.tz_localize(None) if dt.tzinfo is not None else dt,
+                        "session_dt": dt,
                         "date_str": dt.strftime("%d %b"),
                         "open": float(open_v) if pd.notna(open_v) else float(close_v),
                         "high": float(high_v) if pd.notna(high_v) else float(close_v),
@@ -341,6 +375,41 @@ def build_delivery_candlestick_forecast_chart(
 
     if hist_rows.empty and fc_df.empty:
         return None
+
+    # Plot historical + forecast sessions on sequential trading-session indices
+    # rather than a calendar-day temporal axis so weekend gaps and non-trading
+    # weekend axis labels (which visually shift dates relative to bars) do not appear.
+    combined_dates: list[pd.Timestamp] = []
+    if not hist_rows.empty:
+        combined_dates.extend(hist_rows["session_dt"].tolist())
+    if not fc_df.empty:
+        combined_dates.extend(fc_df["session_dt"].tolist())
+    ordered_dates = sorted(set(combined_dates))
+    date_to_idx = {dt: i for i, dt in enumerate(ordered_dates)}
+    total_bars = len(ordered_dates)
+
+    if not hist_rows.empty:
+        hist_rows["bar_idx"] = hist_rows["session_dt"].map(date_to_idx)
+    if not fc_df.empty:
+        fc_df["bar_idx"] = fc_df["session_dt"].map(date_to_idx)
+
+    fc_indices = fc_df["bar_idx"].tolist() if not fc_df.empty else None
+    tick_indices = _select_session_tick_indices(total_bars, forecast_indices=fc_indices)
+    label_expr = (
+        " : ".join(
+            f"datum.value === {idx} ? {json.dumps(ordered_dates[idx].strftime('%d %b'))}"
+            for idx in tick_indices
+        )
+        + ' : ""'
+    )
+    x_scale = alt.Scale(domain=[-0.7, max(0.7, total_bars - 0.3)], nice=False)
+    x_axis = alt.Axis(
+        values=tick_indices,
+        tickMinStep=1,
+        labelExpr=label_expr,
+        labelAngle=-25,
+        labelAlign="right",
+    )
 
     # Dynamic, stock-value based Y domain: scale to this stock's own price
     # action rather than a fixed axis so small absolute moves stay legible.
@@ -363,7 +432,7 @@ def build_delivery_candlestick_forecast_chart(
             alt.Chart(hist_rows)
             .mark_rule(strokeWidth=1.4)
             .encode(
-                x=alt.X("session_dt:T", title=None, axis=alt.Axis(format="%d %b", labelAngle=-25)),
+                x=alt.X("bar_idx:Q", title=None, scale=x_scale, axis=x_axis),
                 y=alt.Y("low:Q", title="Price (₹)", scale=y_scale),
                 y2="high:Q",
                 color=alt.Color("dir:N", scale=color_scale, legend=None),
@@ -373,7 +442,7 @@ def build_delivery_candlestick_forecast_chart(
             alt.Chart(hist_rows)
             .mark_bar(size=6, cornerRadius=1.5)
             .encode(
-                x=alt.X("session_dt:T", title=None),
+                x=alt.X("bar_idx:Q", title=None, scale=x_scale),
                 y=alt.Y("open:Q", scale=y_scale),
                 y2="close:Q",
                 color=alt.Color("dir:N", scale=color_scale, legend=None),
@@ -390,12 +459,13 @@ def build_delivery_candlestick_forecast_chart(
 
     if not fc_df.empty:
         # Anchor forecast line cleanly to latest historical close when available
-        line_df = fc_df[["session_dt", "date_str", "close", "low", "high", "horizon"]].copy()
+        line_df = fc_df[["bar_idx", "session_dt", "date_str", "close", "low", "high", "horizon"]].copy()
         if not hist_rows.empty:
             last_hist = hist_rows.iloc[-1]
             anchor = pd.DataFrame(
                 [
                     {
+                        "bar_idx": int(last_hist["bar_idx"]),
                         "session_dt": last_hist["session_dt"],
                         "date_str": last_hist["date_str"],
                         "close": float(last_hist["close"]),
@@ -407,11 +477,16 @@ def build_delivery_candlestick_forecast_chart(
             )
             line_df = pd.concat([anchor, line_df], ignore_index=True)
 
+        band_x = (
+            alt.X("bar_idx:Q", title=None, scale=x_scale, axis=x_axis)
+            if hist_rows.empty
+            else alt.X("bar_idx:Q", title=None, scale=x_scale)
+        )
         band = (
             alt.Chart(fc_df)
             .mark_area(color="#0f766e", opacity=0.16)
             .encode(
-                x=alt.X("session_dt:T", title=None),
+                x=band_x,
                 y=alt.Y("low:Q", scale=y_scale),
                 y2="high:Q",
             )
@@ -420,7 +495,7 @@ def build_delivery_candlestick_forecast_chart(
             alt.Chart(line_df)
             .mark_line(color="#0f766e", strokeWidth=2.4, strokeDash=[5, 4])
             .encode(
-                x=alt.X("session_dt:T", title=None),
+                x=alt.X("bar_idx:Q", title=None, scale=x_scale),
                 y=alt.Y("close:Q", scale=y_scale),
             )
         )
@@ -428,7 +503,7 @@ def build_delivery_candlestick_forecast_chart(
             alt.Chart(fc_df)
             .mark_circle(color="#0f766e", size=62, stroke="#ffffff", strokeWidth=1.5)
             .encode(
-                x=alt.X("session_dt:T", title=None),
+                x=alt.X("bar_idx:Q", title=None, scale=x_scale),
                 y=alt.Y("close:Q", scale=y_scale),
                 tooltip=[
                     alt.Tooltip("horizon:N", title="Forecast"),

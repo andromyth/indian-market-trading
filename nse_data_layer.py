@@ -258,6 +258,26 @@ def _drive_upload(local_path: Path, remote_path: str, mime: str = "application/o
         return {"status": "NOT_SYNCED", "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _parse_nse_dates(series: pd.Series, *, dayfirst_fallback: bool = False) -> pd.Series:
+    """Parse NSE date strings safely without inverting ISO YYYY-MM-DD month/day."""
+    raw_dates = series.astype(str).str.strip()
+    parsed = pd.to_datetime(raw_dates, format="%Y-%m-%d", errors="coerce")
+    remaining = parsed.isna()
+    for fmt in ("%d-%b-%Y", "%d-%B-%Y", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%y", "%d/%b/%Y", "%Y%m%d"):
+        if not remaining.any():
+            break
+        candidate = pd.to_datetime(raw_dates.loc[remaining], format=fmt, errors="coerce")
+        parsed.loc[remaining] = candidate
+        remaining = parsed.isna()
+    if remaining.any():
+        kwargs: dict[str, Any] = {"errors": "coerce"}
+        if dayfirst_fallback:
+            kwargs["format"] = "mixed"
+            kwargs["dayfirst"] = True
+        parsed.loc[remaining] = pd.to_datetime(series.loc[remaining], **kwargs)
+    return parsed
+
+
 def normalize_equity_history(frame: pd.DataFrame, symbol: str) -> pd.DataFrame:
     """Normalize current NSE historical equity CSV/JSON into stable columns."""
     if frame is None or frame.empty:
@@ -289,7 +309,7 @@ def normalize_equity_history(frame: pd.DataFrame, symbol: str) -> pd.DataFrame:
     x["symbol"] = x["symbol"].astype(str).str.upper()
     if "date" not in x.columns:
         raise ValueError(f"NSE equity response has no date column: {list(x.columns)}")
-    x["date"] = pd.to_datetime(x["date"], errors="coerce", format="mixed", dayfirst=True)
+    x["date"] = _parse_nse_dates(x["date"], dayfirst_fallback=True)
     for c in ("open", "high", "low", "close", "ltp", "prev_close", "vwap", "volume", "traded_value", "num_trades", "delivery_qty", "delivery_pct"):
         if c in x.columns:
             x[c] = pd.to_numeric(x[c].astype(str).str.replace(",", "", regex=False), errors="coerce")
@@ -1705,37 +1725,7 @@ def _normalize_udiff_common_bhavcopy(frame: pd.DataFrame, trade_date: date) -> p
     # NSE CM-UDiFF commonly supplies ISO dates such as YYYY-MM-DD.
     # Do not parse these with dayfirst=True: that can silently transform
     # 2026-07-01 into 2026-01-07 and similar month/day inversions.
-    raw_dates = x["date"].astype(str).str.strip()
-    parsed_dates = pd.to_datetime(
-        raw_dates,
-        format="%Y-%m-%d",
-        errors="coerce",
-    )
-
-    # Support the other date representations seen in NSE extracts without
-    # applying dayfirst parsing to already-ISO values.
-    remaining = parsed_dates.isna()
-    for fmt in ("%d-%b-%Y", "%d-%B-%Y", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%y", "%d/%b/%Y", "%Y%m%d"):
-        if not remaining.any():
-            break
-        candidate = pd.to_datetime(
-            raw_dates.loc[remaining],
-            format=fmt,
-            errors="coerce",
-        )
-        parsed_dates.loc[remaining] = candidate
-        remaining = parsed_dates.isna()
-
-    # Final fallback for datetime-like values that may already have been
-    # parsed by pandas before normalization.
-    if remaining.any():
-        candidate = pd.to_datetime(
-            x.loc[remaining, "date"],
-            errors="coerce",
-        )
-        parsed_dates.loc[remaining] = candidate
-
-    x["date"] = parsed_dates
+    x["date"] = _parse_nse_dates(x["date"], dayfirst_fallback=False)
     if x["date"].isna().all():
         x["date"] = pd.Timestamp(trade_date)
     if "symbol" not in x.columns:
