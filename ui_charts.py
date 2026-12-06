@@ -376,6 +376,13 @@ def build_delivery_candlestick_forecast_chart(
     if hist_rows.empty and fc_df.empty:
         return None
 
+    # When a forecast is shown, limit the price action to the most recent
+    # trading session (d-1) so the chart window spans exactly d-1 through the
+    # final forecast session (d+7). A long history would bury the 7-session
+    # outlook and make the chart start well before the last trading day.
+    if not fc_df.empty and not hist_rows.empty:
+        hist_rows = hist_rows.tail(1).copy()
+
     # Plot historical + forecast sessions on sequential trading-session indices
     # rather than a calendar-day temporal axis so weekend gaps and non-trading
     # weekend axis labels (which visually shift dates relative to bars) do not appear.

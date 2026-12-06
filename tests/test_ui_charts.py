@@ -166,6 +166,49 @@ def test_forecast_line_starts_at_first_target_session_not_last_history_close():
     )
 
 
+def test_forecast_chart_window_spans_last_trading_day_through_day_plus_7():
+    """The chart should cover d-1 through d+7, not a long history."""
+    dates = pd.bdate_range("2026-10-15", "2026-12-04", tz="Asia/Kolkata") + pd.Timedelta(hours=9, minutes=15)
+    hist = pd.DataFrame(
+        {
+            "open": [50.0 + i * 0.2 for i in range(len(dates))],
+            "high": [51.0 + i * 0.2 for i in range(len(dates))],
+            "low": [49.0 + i * 0.2 for i in range(len(dates))],
+            "close": [50.5 + i * 0.2 for i in range(len(dates))],
+        },
+        index=dates,
+    )
+    targets = [
+        "2026-12-07",
+        "2026-12-08",
+        "2026-12-09",
+        "2026-12-10",
+        "2026-12-11",
+        "2026-12-14",
+        "2026-12-15",
+    ]
+    forecast = {
+        "status": "CALCULATED",
+        "target_sessions": targets,
+        "forecasts": [
+            {"horizon": i + 1, "open": 62.5, "high": 63.5, "low": 61.0, "close": 62.4}
+            for i in range(7)
+        ],
+    }
+
+    spec = ui_charts.build_delivery_candlestick_forecast_chart(hist, forecast).to_dict(validate=True)
+    sessions = sorted(
+        {
+            str(row["session_dt"])[:10]
+            for dataset in spec["datasets"].values()
+            for row in dataset
+            if "session_dt" in row
+        }
+    )
+    assert sessions == ["2026-12-04", *targets]
+    assert len(sessions) == 8
+
+
 def test_intraday_price_and_slot_charts_handle_valid_and_empty_inputs():
     assert ui_charts.build_intraday_price_chart(pd.DataFrame()) is None
     assert ui_charts.build_slot_trajectory_chart([]) is None
