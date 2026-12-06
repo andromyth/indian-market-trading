@@ -33,6 +33,47 @@ def test_delivery_candlestick_forecast_chart_builds_valid_spec():
     assert len(spec["layer"]) == 5
 
 
+def test_charts_handle_case_colliding_and_date_column_frames():
+    dates = pd.date_range("2026-10-01", periods=12, freq="B", tz="Asia/Kolkata")
+    hist_with_dupes = pd.DataFrame(
+        {
+            "Symbol": ["RELIANCE"] * 12,
+            "symbol": ["RELIANCE"] * 12,
+            "Series": ["EQ"] * 12,
+            "Open": [100.0 + i for i in range(12)],
+            "High": [103.0 + i for i in range(12)],
+            "Low": [98.5 + i for i in range(12)],
+            "Close": [101.2 + i for i in range(12)],
+        },
+        index=dates,
+    )
+    candle = ui_charts.build_delivery_candlestick_forecast_chart(hist_with_dupes, None)
+    assert candle is not None
+    candle_spec = candle.to_dict()
+    assert "layer" in candle_spec
+
+    # Direct NSE frames use a RangeIndex and a "date" column instead of DatetimeIndex.
+    hist_range_idx = hist_with_dupes.reset_index().rename(columns={"index": "date"})
+    candle_from_date_col = ui_charts.build_delivery_candlestick_forecast_chart(hist_range_idx, None)
+    assert candle_from_date_col is not None
+    candle_from_date_spec = candle_from_date_col.to_dict()
+    datasets = list(candle_from_date_spec["datasets"].values())
+    assert any("2026-10-01" in str(row["session_dt"]) for ds in datasets for row in ds)
+
+    times = pd.date_range("2026-11-27 09:15", periods=12, freq="5min", tz="Asia/Kolkata")
+    bars_with_dupes = pd.DataFrame(
+        {
+            "Symbol": ["RELIANCE"] * 12,
+            "symbol": ["RELIANCE"] * 12,
+            "close": [820.0 + i * 0.5 for i in range(12)],
+        },
+        index=times,
+    )
+    px = ui_charts.build_intraday_price_chart(bars_with_dupes, target_close=830.0, signal="BUY")
+    assert px is not None
+    assert "layer" in px.to_dict()
+
+
 def test_intraday_price_and_slot_charts_handle_valid_and_empty_inputs():
     assert ui_charts.build_intraday_price_chart(pd.DataFrame()) is None
     assert ui_charts.build_slot_trajectory_chart([]) is None

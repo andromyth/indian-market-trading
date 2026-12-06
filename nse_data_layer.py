@@ -277,10 +277,13 @@ def normalize_equity_history(frame: pd.DataFrame, symbol: str) -> pd.DataFrame:
         "NO OF TRADES": "num_trades", "CH_TOTAL_TRADES": "num_trades",
         "DELIVERY QTY": "delivery_qty", "COP_DELIV_QTY": "delivery_qty",
         "DELIVERY %": "delivery_pct", "COP_DELIV_PERC": "delivery_pct",
-        "CH_SERIES": "series", "CH_SYMBOL": "symbol",
+        "CH_SERIES": "series", "Series": "series", "SERIES": "series",
+        "CH_SYMBOL": "symbol", "Symbol": "symbol", "SYMBOL": "symbol",
     }
     ren = {c: aliases[c] for c in x.columns if c in aliases}
     x = x.rename(columns=ren)
+    if x.columns.duplicated().any():
+        x = x.loc[:, ~x.columns.duplicated(keep="first")].copy()
     if "symbol" not in x.columns:
         x["symbol"] = root_symbol(symbol)
     x["symbol"] = x["symbol"].astype(str).str.upper()
@@ -1694,6 +1697,8 @@ def _normalize_udiff_common_bhavcopy(frame: pd.DataFrame, trade_date: date) -> p
     }
     ren = {c: aliases[c] for c in x.columns if c in aliases}
     x = x.rename(columns=ren)
+    if x.columns.duplicated().any():
+        x = x.loc[:, ~x.columns.duplicated(keep="first")].copy()
     if "date" not in x.columns:
         x["date"] = pd.Timestamp(trade_date)
 

@@ -48,3 +48,31 @@ def test_normalizer_still_uses_last_price_when_close_price_absent():
     assert len(result) == 1
     assert result["Close"].iloc[0] == 101.0
     assert result["Volume"].iloc[0] == 123456
+
+
+def test_nse_equity_history_does_not_produce_duplicate_symbol_columns():
+    from nse_data_layer import normalize_equity_history
+    import ui_charts
+
+    dates = pd.date_range("2026-11-01", periods=12, freq="B").strftime("%d-%b-%Y").tolist()
+    raw = pd.DataFrame(
+        {
+            "Symbol": ["SBIN"] * 12,
+            "Series": ["EQ"] * 12,
+            "Date": dates,
+            "Open Price": [100.0 + i for i in range(12)],
+            "High Price": [103.0 + i for i in range(12)],
+            "Low Price": [98.0 + i for i in range(12)],
+            "Close Price": [101.0 + i for i in range(12)],
+        }
+    )
+
+    nse_norm = normalize_equity_history(raw, "SBIN")
+    assert [str(c).lower() for c in nse_norm.columns].count("symbol") == 1
+
+    df_norm = _normalize_historical_frame(nse_norm.set_index("date"))
+    assert [str(c).lower() for c in df_norm.columns].count("symbol") == 1
+
+    chart = ui_charts.build_delivery_candlestick_forecast_chart(df_norm, None)
+    assert chart is not None
+    assert "layer" in chart.to_dict()

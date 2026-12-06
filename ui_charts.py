@@ -271,6 +271,27 @@ def _price_scale_domain(values, *extra: float | None) -> list[float] | None:
     return [max(0.0, lo - pad), hi + pad]
 
 
+def _normalize_chart_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Lowercase column names and drop duplicate columns before chart serialization."""
+    df = frame.copy()
+    df.columns = [str(col).strip().lower() for col in df.columns]
+    if df.columns.duplicated().any():
+        df = df.loc[:, ~df.columns.duplicated(keep="first")].copy()
+    return df
+
+
+def _extract_chart_timestamps(df: pd.DataFrame) -> pd.Series:
+    """Extract IST-naive timestamps from DatetimeIndex, date/time columns, or index."""
+    if isinstance(df.index, pd.DatetimeIndex):
+        raw_dt = pd.Series(df.index, index=df.index)
+    elif pd.api.types.is_integer_dtype(df.index):
+        dt_col = next((c for c in ("date", "datetime", "timestamp", "time") if c in df.columns), None)
+        raw_dt = df[dt_col] if dt_col is not None else pd.Series(df.index, index=df.index)
+    else:
+        raw_dt = pd.Series(df.index, index=df.index)
+    return _to_ist_naive_timestamp(raw_dt)
+
+
 def build_delivery_candlestick_forecast_chart(
     history_df: pd.DataFrame | None,
     ohlc_forecast: dict[str, Any] | None,
@@ -279,11 +300,9 @@ def build_delivery_candlestick_forecast_chart(
     """Build an interactive candlestick history + 7-session OHLC forecast chart."""
     hist_rows = pd.DataFrame()
     if isinstance(history_df, pd.DataFrame) and not history_df.empty:
-        df = history_df.copy()
-        df.columns = [str(col).strip().lower() for col in df.columns]
+        df = _normalize_chart_frame(history_df)
         if {"open", "high", "low", "close"}.issubset(df.columns):
-            idx = _to_ist_naive_timestamp(pd.Series(df.index, index=df.index))
-            df["session_dt"] = idx
+            df["session_dt"] = _extract_chart_timestamps(df)
             df = df.dropna(subset=["session_dt", "open", "high", "low", "close"]).sort_values("session_dt")
             df = df.tail(max(10, int(lookback_sessions))).copy()
             for col in ("open", "high", "low", "close"):
@@ -292,7 +311,7 @@ def build_delivery_candlestick_forecast_chart(
             if not df.empty:
                 df["date_str"] = df["session_dt"].dt.strftime("%d %b")
                 df["dir"] = np.where(df["close"] >= df["open"], "Up", "Down")
-                hist_rows = df
+                hist_rows = df[["session_dt", "date_str", "open", "high", "low", "close", "dir"]].copy()
 
     fc_list = []
     if isinstance(ohlc_forecast, dict) and str(ohlc_forecast.get("status") or "").upper() == "CALCULATED":
@@ -441,16 +460,16 @@ def build_intraday_price_chart(
     """Build an interactive TradingView-style intraday area chart with optional target rule."""
     if not isinstance(bars_df, pd.DataFrame) or bars_df.empty:
         return None
-    df = bars_df.copy()
-    df.columns = [str(col).strip().lower() for col in df.columns]
+    df = _normalize_chart_frame(bars_df)
     if "close" not in df.columns:
         return None
-    df["bar_dt"] = _to_ist_naive_timestamp(pd.Series(df.index, index=df.index))
+    df["bar_dt"] = _extract_chart_timestamps(df)
     df["close"] = pd.to_numeric(df["close"], errors="coerce")
     df = df.dropna(subset=["bar_dt", "close"]).sort_values("bar_dt").tail(max(10, int(max_points)))
     if df.empty:
         return None
     df["time_str"] = df["bar_dt"].dt.strftime("%d %b %H:%M")
+    df = df[["bar_dt", "time_str", "close"]].copy()
 
     # Dynamic, stock-value based Y domain: use this stock's own price range so
     # a small absolute move stays visible regardless of the share's price band.

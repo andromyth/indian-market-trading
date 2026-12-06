@@ -238,6 +238,9 @@ def _normalize_historical_frame(df):
             frame = frame.iloc[:, keep_positions].copy()
             frame[field] = resolved
     frame = frame.loc[:, ~frame.columns.duplicated(keep="first")]
+    lower_names = pd.Index([str(col).strip().lower() for col in frame.columns])
+    if lower_names.duplicated().any():
+        frame = frame.loc[:, ~lower_names.duplicated(keep="first")].copy()
 
     if "Close" not in frame.columns:
         # Handle any remaining case where Adj Close survived under its original
