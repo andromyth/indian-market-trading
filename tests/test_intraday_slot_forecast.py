@@ -117,3 +117,20 @@ def test_forecast_unpredicted_slots_degrades_cleanly_with_short_history():
     result = forecast_unpredicted_slots(hist, slots)
     assert result["forecast_count"] == 0
     assert "forecast_prediction" not in slots[1]
+
+
+def test_forecast_unpredicted_slots_does_not_supersede_fresher_stored_prediction():
+    hist = _make_synthetic_5m_history(days=18)
+    today = hist.index.max().date()
+    # Keep today's bars only up to 11:00 while a stored prediction already exists at 11:25.
+    trimmed_hist = hist.loc[hist.index <= pd.Timestamp(f"{today:%Y-%m-%d} 11:00", tz=IST)]
+    slots = [
+        {"slot_ist": f"{today:%Y-%m-%d}T11:25:00+05:30", "slot_label": "11:25 IST", "horizon_minutes": 245,
+         "prediction": {"prediction_status": "PREDICTED", "signal": "HOLD", "probability_up": 0.5, "expected_return": 0.001, "predicted_price": 308.5}},
+        {"slot_ist": f"{today:%Y-%m-%d}T11:30:00+05:30", "slot_label": "11:30 IST", "horizon_minutes": 240},
+    ]
+
+    result = forecast_unpredicted_slots(trimmed_hist, slots)
+    assert result["status"] == "STALE_ANCHOR"
+    assert result["forecast_count"] == 0
+    assert "forecast_prediction" not in slots[1]

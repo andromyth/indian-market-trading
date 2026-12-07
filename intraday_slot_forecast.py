@@ -388,6 +388,11 @@ def forecast_unpredicted_slots(
     if today_bars.empty:
         return {"status": "NO_TODAY_ANCHOR", "forecast_count": 0}
     anchor_ts = pd.Timestamp(today_bars.index[-1])
+    if latest_stored is not None:
+        latest_ts = pd.Timestamp(pd.to_datetime(latest_stored["slot_ist"]))
+        latest_ts = latest_ts.tz_localize(IST) if latest_ts.tzinfo is None else latest_ts.tz_convert(IST)
+        if anchor_ts < latest_ts:
+            return {"status": "STALE_ANCHOR", "forecast_count": 0}
     anchor_price = float(today_bars["Close"].iloc[-1])
     anchor_label = anchor_ts.strftime("%H:%M IST")
     if anchor_ts not in base_features.index:

@@ -81,6 +81,100 @@ def _slice_symbol_frame(
     return F2.prepare_fno(frame, symbol)
 
 
+def _slot_observed_price(item: dict[str, Any] | None) -> float | None:
+    """Return the slot's observed market price (live quote snapshot or non-chained prediction price)."""
+    if not item:
+        return None
+    actual = pd.to_numeric(item.get("actual_price"), errors="coerce")
+    if pd.notna(actual) and float(actual) > 0:
+        return float(actual)
+    pred = item.get("prediction") or {}
+    if not pred:
+        return None
+    amv = pd.to_numeric(pred.get("actual_market_value"), errors="coerce")
+    if pd.notna(amv) and float(amv) > 0:
+        return float(amv)
+    ref_src = str(pred.get("reference_price_source") or "").strip().upper()
+    if ref_src != "PREVIOUS_PREDICTED_CLOSE":
+        ref = pd.to_numeric(pred.get("reference_price"), errors="coerce")
+        if pd.notna(ref) and float(ref) > 0:
+            return float(ref)
+    return None
+
+
+def _parse_slot_ts(item: dict[str, Any]) -> pd.Timestamp | None:
+    ts = pd.to_datetime(item.get("slot_ist"), errors="coerce")
+    if pd.isna(ts):
+        return None
+    ts = pd.Timestamp(ts)
+    return ts.tz_localize(IST) if ts.tzinfo is None else ts.tz_convert(IST)
+
+
+def _latest_stored_slot_ts(slots: list[dict[str, Any]]) -> pd.Timestamp | None:
+    latest: pd.Timestamp | None = None
+    for item in slots:
+        if not item.get("prediction"):
+            continue
+        ts = _parse_slot_ts(item)
+        if ts is not None and (latest is None or ts > latest):
+            latest = ts
+    return latest
+
+
+def _merge_slot_prices_into_bars(
+    bars: pd.DataFrame,
+    slots: list[dict[str, Any]],
+    open_ts: pd.Timestamp,
+    now_ts: pd.Timestamp,
+    open_px_val: float | None,
+) -> pd.DataFrame:
+    """Supplement missing today 5m bars (09:20 .. now_ts) using observed slot prices from Drive."""
+    candidates: list[tuple[pd.Timestamp, float]] = []
+    for item in slots:
+        ts = _parse_slot_ts(item)
+        if ts is None or ts <= open_ts or ts > now_ts:
+            continue
+        px = _slot_observed_price(item)
+        if px is not None:
+            candidates.append((ts, px))
+    if not candidates:
+        return bars
+
+    candidates.sort(key=lambda pair: pair[0])
+    known_closes: dict[pd.Timestamp, float] = {
+        pd.Timestamp(idx): float(val)
+        for idx, val in bars["Close"].items()
+        if pd.notna(val) and float(val) > 0
+    }
+    first_bar_ts = open_ts + pd.Timedelta(minutes=5)
+    extra_rows: list[dict[str, Any]] = []
+    for ts, close_px in candidates:
+        if ts in bars.index:
+            continue
+        prev_ts = ts - pd.Timedelta(minutes=5)
+        if ts == first_bar_ts and open_px_val is not None and open_px_val > 0:
+            open_px = float(open_px_val)
+        else:
+            open_px = known_closes.get(prev_ts, close_px)
+        extra_rows.append({
+            "Datetime": ts,
+            "Open": open_px,
+            "High": max(open_px, close_px),
+            "Low": min(open_px, close_px),
+            "Close": close_px,
+            "Volume": np.nan,
+        })
+        known_closes[ts] = close_px
+
+    if not extra_rows:
+        return bars
+    extra = pd.DataFrame(extra_rows).set_index("Datetime")
+    combined = pd.concat([bars, extra]).sort_index()
+    combined = combined.loc[~combined.index.duplicated(keep="first")]
+    combined.index.name = "Datetime"
+    return combined
+
+
 def forecast_slots_with_horizon_bundle(
     deploy_bundle: dict[str, Any],
     history_5m: pd.DataFrame | None,
@@ -129,12 +223,15 @@ def forecast_slots_with_horizon_bundle(
     fno_sym = _slice_symbol_frame(fno_df, sym_clean) if sym_clean else None
     ctx_sym = _slice_symbol_frame(ctx_df, sym_clean, is_context=True, ctx_cols=ctx_cols) if (ctx_df is not None and sym_clean) else None
 
+    open_slot = next((s for s in slots if _parse_slot_ts(s) == open_ts), None)
+    open_px_val = _slot_observed_price(open_slot)
+    bars = _merge_slot_prices_into_bars(bars, slots, open_ts, now_ts, open_px_val)
+
     today_bars = bars.loc[(bars.index >= session_day) & (bars.index < session_day + pd.Timedelta(days=1))]
-    open_slot = next((s for s in slots if pd.Timestamp(s["slot_ist"]).tz_convert(IST) == open_ts), None)
-    open_px = pd.to_numeric((open_slot or {}).get("actual_price"), errors="coerce")
-    if (pd.isna(open_px) or float(open_px) <= 0) and not today_bars.empty:
-        open_px = float(today_bars["Open"].iloc[0])
-    open_px_val = float(open_px) if pd.notna(open_px) and float(open_px) > 0 else None
+    if open_px_val is None and not today_bars.empty:
+        first_open = pd.to_numeric(today_bars["Open"].iloc[0], errors="coerce")
+        if pd.notna(first_open) and float(first_open) > 0:
+            open_px_val = float(first_open)
 
     policy = T.Policy.from_bundle(deploy_bundle)
     scorer: T.BundleScorer | None = None
@@ -166,15 +263,23 @@ def forecast_slots_with_horizon_bundle(
     if origin is None or curve is None or curve.empty:
         return {"status": "NO_TODAY_ANCHOR", "forecast_count": 0}
 
+    # A fresher stored prediction cycle must never be superseded by a future curve
+    # anchored at an older timestamp (such as the 09:15 open prior).
+    latest_stored_ts = _latest_stored_slot_ts(slots)
+    stale_anchor = latest_stored_ts is not None and origin < latest_stored_ts
+
     forecast_count = 0
     for item in slots:
         if item.get("prediction"):
             continue
-        slot_ts = pd.Timestamp(pd.to_datetime(item["slot_ist"]))
-        slot_ts = slot_ts.tz_localize(IST) if slot_ts.tzinfo is None else slot_ts.tz_convert(IST)
+        slot_ts = _parse_slot_ts(item)
+        if slot_ts is None:
+            continue
         actual_val = pd.to_numeric(item.get("actual_price"), errors="coerce")
 
         if slot_ts > origin and slot_ts in curve.index:
+            if stale_anchor:
+                continue
             c = curve.loc[slot_ts]
             p_up = float(c["p_up"])
             exp_ret = float(c["exp_return"])
@@ -232,6 +337,18 @@ def forecast_slots_with_horizon_bundle(
             }
             item["forecast_from_label"] = base_tag
             forecast_count += 1
+
+    if stale_anchor:
+        return {
+            "status": "STALE_ANCHOR",
+            "reason": f"anchor {origin:%H:%M} IST older than latest stored {latest_stored_ts:%H:%M} IST",
+            "forecast_count": forecast_count,
+            "anchor_ist": origin.isoformat(),
+            "anchor_label": f"{origin:%H:%M} IST",
+            "model_family": "pooled_horizon_v2",
+            "model_version": (champion_meta or {}).get("version"),
+            "gate": deploy_bundle.get("gate"),
+        }
 
     return {
         "status": "OK" if forecast_count > 0 else "NO_FORECAST_ROWS",

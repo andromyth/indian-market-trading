@@ -302,3 +302,101 @@ def test_retrain_to_close_job_v2_and_also_horizon(tmp_path):
     hz_bundle = joblib.load(tmp_path / "out_horizon" / "candidate_bundle.joblib")["close"]
     assert primary_bundle.get("horizon_model") is False
     assert hz_bundle.get("horizon_model") is True
+
+
+def _cached_horizon_bundle_for_serving():
+    if not hasattr(_cached_horizon_bundle_for_serving, "_val"):
+        _cached_horizon_bundle_for_serving._val = _fit_horizon_bundle(n_sessions=70, n_symbols=3, seed=21)
+    return _cached_horizon_bundle_for_serving._val
+
+
+def test_horizon_serving_uses_slot_actuals_when_history_lacks_today_bars():
+    bars, mkt, _, bundle = _cached_horizon_bundle_for_serving()
+    sym = bars[bars.symbol == "SYN01"].set_index("Timestamp")[["Open", "High", "Low", "Close", "Volume"]].sort_index()
+    d0 = sorted(set(sym.index.floor("D")))[-1]
+    d0 = d0.tz_convert("Asia/Kolkata") if d0.tzinfo else d0
+    now = d0 + pd.Timedelta(hours=11, minutes=31)
+    latest_stored = d0 + pd.Timedelta(hours=11, minutes=25)
+    close_ts = d0 + pd.Timedelta(hours=15, minutes=30)
+    all_slots = pd.date_range(d0 + pd.Timedelta(hours=9, minutes=15), close_ts, freq="5min")
+
+    slots = []
+    for ts in all_slots:
+        item = {
+            "slot_ist": ts.isoformat(),
+            "slot_label": ts.strftime("%H:%M IST"),
+            "horizon_minutes": int((close_ts - ts).total_seconds() // 60),
+            "actual_price": float(sym.loc[ts, "Close"]) if (ts <= latest_stored and ts in sym.index) else (
+                float(sym[sym.index.floor("D") == d0].iloc[0]["Open"]) if ts == all_slots[0] else None
+            ),
+        }
+        if all_slots[0] <= ts <= latest_stored:
+            item["prediction"] = {
+                "prediction_status": "PREDICTED",
+                "signal": "HOLD",
+                "probability_up": 0.51,
+                "expected_return": 0.001,
+                "predicted_price": 100.1,
+            }
+        slots.append(item)
+
+    prior_hist = sym.loc[sym.index < d0]
+    meta = HS.forecast_slots_with_horizon_bundle(
+        bundle,
+        prior_hist,
+        slots,
+        champion_meta={"version": "v2026-12-07"},
+        symbol="SYN01",
+        market_df=mkt.loc[mkt.index < d0],
+        now_ist=now,
+    )
+    assert meta["status"] == "OK"
+    assert meta["anchor_label"] == "11:25 IST"
+    next_slot = next(s for s in slots if s["slot_label"] == "11:30 IST")
+    assert next_slot["forecast_prediction"]["status_label"].startswith("FORECAST +5m · 11:25")
+
+
+def test_stale_horizon_anchor_does_not_supersede_fresher_stored_prediction():
+    bars, mkt, _, bundle = _cached_horizon_bundle_for_serving()
+    sym = bars[bars.symbol == "SYN01"].set_index("Timestamp")[["Open", "High", "Low", "Close", "Volume"]].sort_index()
+    d0 = sorted(set(sym.index.floor("D")))[-1]
+    d0 = d0.tz_convert("Asia/Kolkata") if d0.tzinfo else d0
+    now = d0 + pd.Timedelta(hours=11, minutes=31)
+    latest_stored = d0 + pd.Timedelta(hours=11, minutes=25)
+    close_ts = d0 + pd.Timedelta(hours=15, minutes=30)
+    all_slots = pd.date_range(d0 + pd.Timedelta(hours=9, minutes=15), close_ts, freq="5min")
+
+    slots = []
+    for ts in all_slots:
+        item = {
+            "slot_ist": ts.isoformat(),
+            "slot_label": ts.strftime("%H:%M IST"),
+            "horizon_minutes": int((close_ts - ts).total_seconds() // 60),
+            "actual_price": float(sym[sym.index.floor("D") == d0].iloc[0]["Open"]) if ts == all_slots[0] else None,
+        }
+        if ts == latest_stored:
+            item["prediction"] = {
+                "prediction_status": "PREDICTED",
+                "signal": "HOLD",
+                "probability_up": 0.51,
+                "expected_return": 0.001,
+                "reference_price": 100.0,
+                "reference_price_source": "PREVIOUS_PREDICTED_CLOSE",
+                "predicted_price": 100.1,
+            }
+        slots.append(item)
+
+    prior_hist = sym.loc[sym.index < d0]
+    meta = HS.forecast_slots_with_horizon_bundle(
+        bundle,
+        prior_hist,
+        slots,
+        champion_meta={"version": "v2026-12-07"},
+        symbol="SYN01",
+        market_df=mkt.loc[mkt.index < d0],
+        now_ist=now,
+    )
+    assert meta["status"] == "STALE_ANCHOR"
+    assert meta["anchor_label"] == "09:15 IST"
+    future_slots = [s for s in slots if s["slot_label"] in {"11:30 IST", "15:30 IST"}]
+    assert all("forecast_prediction" not in s for s in future_slots)

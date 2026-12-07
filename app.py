@@ -540,8 +540,8 @@ def _cached_drive_5m_parquet(remote_parts: tuple[str, ...]) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def _cached_symbol_5m_history(canonical_symbol: str) -> pd.DataFrame:
-    """Load recent 5-minute OHLCV history for one symbol from Drive + recent 5m feed."""
+def _cached_symbol_5m_archive(canonical_symbol: str) -> pd.DataFrame:
+    """Load 60-day historical 5-minute OHLCV archive for one symbol from Drive + history."""
     sym = str(canonical_symbol or "").strip().upper().replace(".NS", "").replace(".BO", "")
     if not sym:
         return pd.DataFrame()
@@ -570,8 +570,8 @@ def _cached_symbol_5m_history(canonical_symbol: str) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def _cached_nifty_5m_history() -> pd.DataFrame:
-    """Load 5-minute NIFTY 50 context from Drive or recent 5m feed."""
+def _cached_nifty_5m_archive() -> pd.DataFrame:
+    """Load 60-day historical 5-minute NIFTY 50 context from Drive or history."""
     parts: list[pd.DataFrame] = []
     drive_df = _cached_drive_5m_parquet((
         "production_data",
@@ -590,6 +590,51 @@ def _cached_nifty_5m_history() -> pd.DataFrame:
             parts.append(recent_df)
     except Exception:
         pass
+    if not parts:
+        return pd.DataFrame()
+    combined = pd.concat(parts).sort_index()
+    return combined.loc[~combined.index.duplicated(keep="last")].tail(60 * 78)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_live_5m_recent(ticker: str, refresh_revision: int = 0) -> pd.DataFrame:
+    """Fetch fresh 5-minute intraday bars (short 60s TTL) so today's bars stay current."""
+    del refresh_revision
+    try:
+        return normalize_5m_ohlcv(
+            get_historical(ticker, period="5d", interval="5m", force_refresh=True)
+        )
+    except Exception:
+        return pd.DataFrame()
+
+
+def _cached_symbol_5m_history(canonical_symbol: str, refresh_revision: int = 0) -> pd.DataFrame:
+    """Combine cached 60-day 5m archive with fresh intraday 5m bars for one symbol."""
+    sym = str(canonical_symbol or "").strip().upper().replace(".NS", "").replace(".BO", "")
+    if not sym:
+        return pd.DataFrame()
+    parts: list[pd.DataFrame] = []
+    archive_df = _cached_symbol_5m_archive(sym)
+    if not archive_df.empty:
+        parts.append(archive_df)
+    live_df = _cached_live_5m_recent(f"{sym}.NS", refresh_revision)
+    if not live_df.empty:
+        parts.append(live_df)
+    if not parts:
+        return pd.DataFrame()
+    combined = pd.concat(parts).sort_index()
+    return combined.loc[~combined.index.duplicated(keep="last")].tail(60 * 78)
+
+
+def _cached_nifty_5m_history(refresh_revision: int = 0) -> pd.DataFrame:
+    """Combine cached NIFTY 50 5m archive with fresh intraday 5m bars."""
+    parts: list[pd.DataFrame] = []
+    archive_df = _cached_nifty_5m_archive()
+    if not archive_df.empty:
+        parts.append(archive_df)
+    live_df = _cached_live_5m_recent("^NSEI", refresh_revision)
+    if not live_df.empty:
+        parts.append(live_df)
     if not parts:
         return pd.DataFrame()
     combined = pd.concat(parts).sort_index()
@@ -915,8 +960,8 @@ def _cached_all_nse_session_close_predictions(
     # forecaster (intraday_slot_forecast.py) or carried latest forecast.
     forecast_meta: dict[str, Any] = {}
     try:
-        symbol_5m = _cached_symbol_5m_history(canonical)
-        nifty_5m = _cached_nifty_5m_history()
+        symbol_5m = _cached_symbol_5m_history(canonical, refresh_revision=refresh_revision)
+        nifty_5m = _cached_nifty_5m_history(refresh_revision=refresh_revision)
         champ_meta, horizon_bundle, hz_reason = _cached_horizon_champion_bundle(refresh_revision)
         if horizon_bundle is not None:
             fno_df, ctx_df = _cached_v2_auxiliary_context()
@@ -932,6 +977,7 @@ def _cached_all_nse_session_close_predictions(
                 now_ist=now_ist,
             )
         if forecast_meta.get("status") != "OK" or int(forecast_meta.get("forecast_count") or 0) == 0:
+            hz_meta_reason = forecast_meta.get("reason")
             fallback_meta = forecast_unpredicted_slots(
                 symbol_5m,
                 slots,
@@ -939,6 +985,8 @@ def _cached_all_nse_session_close_predictions(
             )
             if horizon_bundle is None:
                 fallback_meta["horizon_bundle_reason"] = hz_reason
+            elif hz_meta_reason:
+                fallback_meta["horizon_bundle_reason"] = hz_meta_reason
             forecast_meta = fallback_meta
     except Exception as exc:
         forecast_meta = {"status": "ERROR", "reason": f"{type(exc).__name__}: {str(exc)[:180]}"}
