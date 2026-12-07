@@ -880,29 +880,52 @@ def build_daily_history_chart(
     )
 
 
-def render_slot_predictions_table(slot_predictions: dict[str, Any], selected_symbol: str) -> None:
-    """Render interactive slot trajectory chart and formatted 5-min session-close predictions."""
+def _slot_predictions_status(
+    slot_predictions: dict[str, Any],
+) -> tuple[bool, str | None, str | None]:
+    """Shared status gate for the slot section header and the table grid."""
     status = slot_predictions.get("status")
     if status == "DRIVE_UNAVAILABLE":
-        st.warning(str(slot_predictions.get("reason") or "Per-slot predictions unavailable (Drive unreachable)."))
-        return
-    if status in {"SESSION_CLOSED", "PRE_OPEN_RESET"}:
-        st.info(
-            "The intraday prediction table resets two hours before the next "
-            "NSE open."
+        return (
+            False,
+            str(slot_predictions.get("reason") or "Per-slot predictions unavailable (Drive unreachable)."),
+            "warning",
         )
-        return
+    if status in {"SESSION_CLOSED", "PRE_OPEN_RESET"}:
+        return (
+            False,
+            "The intraday prediction table resets two hours before the next NSE open.",
+            "info",
+        )
     if status != "OK":
         reason = str(slot_predictions.get("reason") or "").strip()
-        msg = f"Per-slot predictions unavailable ({status})" + (f": {reason}" if reason else ".")
-        st.warning(msg)
+        message = f"Per-slot predictions unavailable ({status})" + (f": {reason}" if reason else ".")
+        return False, message, "warning"
+    if not (slot_predictions.get("slots") or []):
+        return False, "No 5-minute prediction slots found for today's session.", "info"
+    return True, None, None
+
+
+def _show_slot_predictions_status(slot_predictions: dict[str, Any]) -> bool:
+    ok, message, kind = _slot_predictions_status(slot_predictions)
+    if not ok and message:
+        if kind == "warning":
+            st.warning(message)
+        else:
+            st.info(message)
+    return ok
+
+
+def render_slot_predictions_head(slot_predictions: dict[str, Any], selected_symbol: str) -> None:
+    """Render the slot-section title, context captions and trajectory chart.
+
+    This is the slower-moving part of the slot section; the grid can rerun on
+    its own 60-second cadence without repainting this header or chart.
+    """
+    if not _show_slot_predictions_status(slot_predictions):
         return
 
     slots = slot_predictions.get("slots") or []
-    if not slots:
-        st.info("No 5-minute prediction slots found for today's session.")
-        return
-
     session_date = slot_predictions.get("session_date", "today")
     st.markdown(f"#### 5-Minute Session Slots · {selected_symbol} ({session_date})")
 
@@ -952,9 +975,7 @@ def render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sym
                     f"{forecast_count} forward slot(s) via per-symbol fallback (no promoted horizon champion yet)"
                 )
         if carried_count:
-            parts.append(
-                f"{carried_count} fallback slot(s) carried (status LATEST)"
-            )
+            parts.append(f"{carried_count} fallback slot(s) carried (status LATEST)")
         st.caption(" · ".join(parts) + ".")
     else:
         st.info(
@@ -967,8 +988,18 @@ def render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sym
     if traj_chart is not None:
         st.altair_chart(traj_chart, width="stretch")
 
-    table_rows = build_slot_table_rows(slots)
 
+def render_slot_predictions_grid(slot_predictions: dict[str, Any], selected_symbol: str) -> None:
+    """Render only the formatted slot table grid.
+
+    Safe to rerun every 60 seconds: no title, captions or chart are redrawn.
+    """
+    del selected_symbol  # kept for a stable, explicit signature alongside head()
+    ok, _, _ = _slot_predictions_status(slot_predictions)
+    if not ok:
+        return  # status messages are rendered by render_slot_predictions_head()
+
+    table_rows = build_slot_table_rows(slot_predictions.get("slots") or [])
     st.dataframe(
         table_rows,
         width="stretch",
@@ -983,3 +1014,9 @@ def render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sym
             # a formatted NumberColumn prints null cells as the literal "None".
         },
     )
+
+
+def render_slot_predictions_table(slot_predictions: dict[str, Any], selected_symbol: str) -> None:
+    """Backward-compatible combined renderer used by the paper-trading view."""
+    render_slot_predictions_head(slot_predictions, selected_symbol)
+    render_slot_predictions_grid(slot_predictions, selected_symbol)

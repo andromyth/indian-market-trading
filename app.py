@@ -30,8 +30,11 @@ from ui_charts import (
     inject_terminal_theme_css,
     render_probability_gauge_html,
     render_slot_predictions_table,
+    render_slot_predictions_head,
+    render_slot_predictions_grid,
     signal_pill_html,
 )
+
 from slot_table import carry_reason
 from intraday_slot_forecast import (
     forecast_unpredicted_slots,
@@ -2329,6 +2332,15 @@ def _render_slot_predictions_table(slot_predictions: dict[str, Any], selected_sy
     """Render interactive slot trajectory chart and formatted 5-min session-close predictions."""
     render_slot_predictions_table(slot_predictions, selected_symbol)
 
+def _render_slot_predictions_head(slot_predictions: dict[str, Any], selected_symbol: str) -> None:
+    """Render the slower-moving slot section title, captions and chart."""
+    render_slot_predictions_head(slot_predictions, selected_symbol)
+
+
+def _render_slot_predictions_grid(slot_predictions: dict[str, Any], selected_symbol: str) -> None:
+    """Render only the slot grid; safe for the 60-second auto-refresh."""
+    render_slot_predictions_grid(slot_predictions, selected_symbol)
+
 
 if interface_mode == "Live Test":
     now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
@@ -2564,105 +2576,125 @@ if interface_mode == "Live Test":
         _render_market_overview_panel()
 
     elif workspace == "5-minute NSE snapshots":
-        @st.fragment(run_every=_live_refresh_every(60, market_open), key="desk_5m_snapshots")
-        def _render_5m_snapshots_panel():
+        # Keep the screener's live data body sectional: KPIs/breadth update on a
+        # five-minute cadence, while the grid and its filters update every 60s.
+
+        def _load_5m_snapshot():
+            return _cached_latest_all_nse_5m_snapshot(
+                refresh_revision, prefer_ready_cycles=False
+            )
+
+        def _roster_5m_rows(stored_view):
+            rows_5m = stored_view["rows"].copy()
+            if roster_set and "symbol" in rows_5m.columns:
+                rows_5m = rows_5m.loc[
+                    rows_5m["symbol"]
+                    .astype(str)
+                    .str.strip()
+                    .str.upper()
+                    .str.replace(".NS", "", regex=False)
+                    .isin(roster_set)
+                ].copy()
+            return rows_5m
+
+        @st.fragment(run_every=_live_refresh_every(300, market_open), key="desk_5m_summary")
+        def _render_5m_summary():
+            stored_view = _load_5m_snapshot()
+            if stored_view.get("status") != "OK":
+                return
+            rows_5m = _roster_5m_rows(stored_view)
+            capture_manifest = stored_view.get("capture_manifest") or {}
+            prediction_manifest = stored_view.get("prediction_manifest") or {}
+            captured_count = int(rows_5m["capture_complete"].sum()) if "capture_complete" in rows_5m else 0
+            sig_series = rows_5m["signal"].astype(str).str.upper() if "signal" in rows_5m else pd.Series(dtype=str)
+            buy_count = int((sig_series == "BUY").sum())
+            sell_count = int((sig_series == "SELL").sum())
+
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Universe Scanned", f"{len(rows_5m):,}")
+            k2.metric("Live Quotes", f"{captured_count:,}")
+            k3.metric("BUY Signals", f"{buy_count:,}")
+            k4.metric("SELL Signals", f"{sell_count:,}")
+
+            breadth = build_market_breadth_chart(rows_5m)
+            if breadth is not None:
+                st.altair_chart(breadth, width="stretch")
+            with st.expander("Technical slot & manifest metadata", expanded=False):
+                st.json({"capture": capture_manifest, "prediction": prediction_manifest})
+
+        @st.fragment(run_every=_live_refresh_every(60, market_open), key="desk_5m_table")
+        def _render_5m_table():
             h1, h2 = st.columns([4.2, 1.0])
             h1.markdown("#### Full-NSE 5-Minute Screener")
             if h2.button("↻ Refresh 5m", key="refresh_all_nse_5m", use_container_width=True):
+                # A widget inside this fragment already triggers a fragment-only
+                # rerun on click; clearing the cache here refreshes just the grid.
                 _cached_latest_all_nse_5m_snapshot.clear()
-            with st.spinner("Loading latest 5-minute NSE snapshot..."):
-                stored_view = _cached_latest_all_nse_5m_snapshot(
-                    refresh_revision, prefer_ready_cycles=False
-                )
+
+            stored_view = _load_5m_snapshot()
             if stored_view.get("status") != "OK":
                 st.info(stored_view.get("reason") or "No 5-minute persisted records available.")
-            else:
-                rows_5m = stored_view["rows"].copy()
-                if roster_set and "symbol" in rows_5m.columns:
-                    rows_5m = rows_5m.loc[
-                        rows_5m["symbol"]
-                        .astype(str)
-                        .str.strip()
-                        .str.upper()
-                        .str.replace(".NS", "", regex=False)
-                        .isin(roster_set)
-                    ].copy()
-                capture_manifest = stored_view.get("capture_manifest") or {}
-                prediction_manifest = stored_view.get("prediction_manifest") or {}
-                cycle_minute = str(stored_view.get("cycle_minute_ist") or "Unknown")
-                captured_count = int(rows_5m["capture_complete"].sum()) if "capture_complete" in rows_5m else 0
-                sig_series = rows_5m["signal"].astype(str).str.upper() if "signal" in rows_5m else pd.Series(dtype=str)
-                buy_count = int((sig_series == "BUY").sum())
-                sell_count = int((sig_series == "SELL").sum())
+                return
+            rows_5m = _roster_5m_rows(stored_view)
+            cycle_minute = str(stored_view.get("cycle_minute_ist") or "Unknown")
+            st.caption(f"Slot: {cycle_minute} · Session: {stored_view.get('session_date')}")
 
-                k1, k2, k3, k4 = st.columns(4)
-                k1.metric("Universe Scanned", f"{len(rows_5m):,}")
-                k2.metric("Live Quotes", f"{captured_count:,}")
-                k3.metric("BUY Signals", f"{buy_count:,}")
-                k4.metric("SELL Signals", f"{sell_count:,}")
+            f1, f2 = st.columns([1.4, 2.2])
+            search_symbol = f1.text_input("Filter ticker", key="all_nse_5m_symbol_filter", placeholder="e.g. RELIANCE, TCS").strip().upper()
+            view_filter = f2.segmented_control(
+                "Signal filter",
+                ["All", "BUY", "SELL", "HOLD", "Flagged"],
+                default="All",
+                key="all_nse_5m_status_filter",
+                label_visibility="collapsed",
+                width="stretch",
+            ) or "All"
 
-                breadth = build_market_breadth_chart(rows_5m)
-                if breadth is not None:
-                    st.altair_chart(breadth, width="stretch")
-                st.caption(f"Slot: {cycle_minute} · Session: {stored_view.get('session_date')}")
+            filtered = rows_5m.copy()
+            if search_symbol:
+                filtered = filtered.loc[filtered["symbol"].astype(str).str.upper().str.contains(search_symbol, regex=False)]
+            prob_col = "probability_up_session_close" if "probability_up_session_close" in filtered else ("probability_up_30m" if "probability_up_30m" in filtered else None)
+            exp_col = "expected_return_session_close" if "expected_return_session_close" in filtered else ("expected_return_30m" if "expected_return_30m" in filtered else None)
+            if view_filter in {"BUY", "SELL", "HOLD"} and "signal" in filtered:
+                filtered = filtered.loc[filtered["signal"].astype(str).str.upper() == view_filter]
+            elif view_filter == "Flagged":
+                has_pred = pd.to_numeric(filtered[prob_col], errors="coerce").notna() if prob_col else pd.Series(False, index=filtered.index)
+                filtered = filtered.loc[~filtered["capture_complete"] | ~has_pred]
 
-                f1, f2 = st.columns([1.4, 2.2])
-                search_symbol = f1.text_input("Filter ticker", key="all_nse_5m_symbol_filter", placeholder="e.g. RELIANCE, TCS").strip().upper()
-                view_filter = f2.segmented_control(
-                    "Signal filter",
-                    ["All", "BUY", "SELL", "HOLD", "Flagged"],
-                    default="All",
-                    key="all_nse_5m_status_filter",
-                    label_visibility="collapsed",
-                    width="stretch",
-                ) or "All"
+            clean_df = pd.DataFrame({"Symbol": filtered["symbol"]})
+            ltp_src = filtered["actual_market_value"] if "actual_market_value" in filtered else filtered.get("actual_observed_price")
+            if ltp_src is not None:
+                clean_df["LTP (₹)"] = pd.to_numeric(ltp_src, errors="coerce")
+            if "signal" in filtered:
+                clean_df["Signal"] = filtered["signal"]
+            if prob_col:
+                clean_df["P(up)"] = pd.to_numeric(filtered[prob_col], errors="coerce") * 100.0
+            if exp_col:
+                clean_df["Exp. Move (%)"] = pd.to_numeric(filtered[exp_col], errors="coerce") * 100.0
+            if "data_readiness_score" in filtered:
+                clean_df["Readiness (%)"] = pd.to_numeric(filtered["data_readiness_score"], errors="coerce") * 100.0
+            if "prediction_status" in filtered:
+                clean_df["Status"] = filtered["prediction_status"]
+            if "model_version" in filtered:
+                clean_df["Model"] = filtered["model_version"]
+            if "Exp. Move (%)" in clean_df:
+                clean_df = clean_df.sort_values("Exp. Move (%)", ascending=False, na_position="last")
 
-                filtered = rows_5m.copy()
-                if search_symbol:
-                    filtered = filtered.loc[filtered["symbol"].astype(str).str.upper().str.contains(search_symbol, regex=False)]
-                prob_col = "probability_up_session_close" if "probability_up_session_close" in filtered else ("probability_up_30m" if "probability_up_30m" in filtered else None)
-                exp_col = "expected_return_session_close" if "expected_return_session_close" in filtered else ("expected_return_30m" if "expected_return_30m" in filtered else None)
-                if view_filter in {"BUY", "SELL", "HOLD"} and "signal" in filtered:
-                    filtered = filtered.loc[filtered["signal"].astype(str).str.upper() == view_filter]
-                elif view_filter == "Flagged":
-                    has_pred = pd.to_numeric(filtered[prob_col], errors="coerce").notna() if prob_col else pd.Series(False, index=filtered.index)
-                    filtered = filtered.loc[~filtered["capture_complete"] | ~has_pred]
+            st.dataframe(
+                clean_df,
+                width="stretch",
+                hide_index=True,
+                height=540,
+                column_config={
+                    "LTP (₹)": st.column_config.NumberColumn(format="₹%.2f"),
+                    "P(up)": st.column_config.ProgressColumn("P(up)", format="%.1f%%", min_value=0, max_value=100),
+                    "Exp. Move (%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                    "Readiness (%)": st.column_config.ProgressColumn("Readiness", format="%.0f%%", min_value=0, max_value=100),
+                },
+            )
 
-                clean_df = pd.DataFrame({"Symbol": filtered["symbol"]})
-                ltp_src = filtered["actual_market_value"] if "actual_market_value" in filtered else filtered.get("actual_observed_price")
-                if ltp_src is not None:
-                    clean_df["LTP (₹)"] = pd.to_numeric(ltp_src, errors="coerce")
-                if "signal" in filtered:
-                    clean_df["Signal"] = filtered["signal"]
-                if prob_col:
-                    clean_df["P(up)"] = pd.to_numeric(filtered[prob_col], errors="coerce") * 100.0
-                if exp_col:
-                    clean_df["Exp. Move (%)"] = pd.to_numeric(filtered[exp_col], errors="coerce") * 100.0
-                if "data_readiness_score" in filtered:
-                    clean_df["Readiness (%)"] = pd.to_numeric(filtered["data_readiness_score"], errors="coerce") * 100.0
-                if "prediction_status" in filtered:
-                    clean_df["Status"] = filtered["prediction_status"]
-                if "model_version" in filtered:
-                    clean_df["Model"] = filtered["model_version"]
-                if "Exp. Move (%)" in clean_df:
-                    clean_df = clean_df.sort_values("Exp. Move (%)", ascending=False, na_position="last")
-
-                st.dataframe(
-                    clean_df,
-                    width="stretch",
-                    hide_index=True,
-                    height=540,
-                    column_config={
-                        "LTP (₹)": st.column_config.NumberColumn(format="₹%.2f"),
-                        "P(up)": st.column_config.ProgressColumn("P(up)", format="%.1f%%", min_value=0, max_value=100),
-                        "Exp. Move (%)": st.column_config.NumberColumn(format="%+.2f%%"),
-                        "Readiness (%)": st.column_config.ProgressColumn("Readiness", format="%.0f%%", min_value=0, max_value=100),
-                    },
-                )
-                with st.expander("Technical slot & manifest metadata", expanded=False):
-                    st.json({"capture": capture_manifest, "prediction": prediction_manifest})
-
-        _render_5m_snapshots_panel()
+        _render_5m_summary()
+        _render_5m_table()
 
     elif workspace == "Delivery · 7 sessions":
         @st.fragment(run_every=_live_refresh_every(300, market_open), key="desk_delivery_7day")
@@ -2885,36 +2917,28 @@ if interface_mode == "Live Test":
         top_l, top_r = st.columns([3.0, 1.2])
         top_l.markdown(f"#### {selected_root} · Intraday 5-Minute Desk")
         auto_refresh = top_r.toggle(
-            "Auto-refresh (60s)",
+            "Auto-refresh table (60s)",
             value=True,
             key=f"intraday_auto_refresh::{selected_root or 'none'}",
         )
 
-        @st.fragment(run_every="60s" if auto_refresh and market_open else None, key="selected_intraday_prediction_panel")
-        def _render_selected_intraday_panel():
-            snapshot = _cached_latest_all_nse_5m_snapshot(refresh_revision)
-            slot_predictions = _cached_all_nse_session_close_predictions(selected_root, refresh_revision)
-            try:
-                intraday_bars, _ = _live_5m_price_frame(selected_symbol, force_refresh=bool(refresh_revision))
-            except Exception:
-                intraday_bars = pd.DataFrame()
+        summary_every = _live_refresh_every(300, market_open) if auto_refresh else None
+        table_every = _live_refresh_every(60, market_open) if auto_refresh else None
 
+        @st.fragment(run_every=summary_every, key="intraday_live_summary")
+        def _render_intraday_live_summary():
+            summary_now = pd.Timestamp.now(tz="Asia/Kolkata")
+            snapshot = _cached_latest_all_nse_5m_snapshot(refresh_revision)
             if snapshot.get("status") != "OK":
                 st.warning(str(snapshot.get("reason") or snapshot.get("status")))
-                if slot_predictions.get("status") == "OK" and slot_predictions.get("slots"):
-                    _render_slot_predictions_table(slot_predictions, selected_root)
                 return
             rows = snapshot.get("rows")
             if not isinstance(rows, pd.DataFrame) or rows.empty:
                 st.warning("Latest 5-minute snapshot has no symbol rows.")
-                if slot_predictions.get("status") == "OK" and slot_predictions.get("slots"):
-                    _render_slot_predictions_table(slot_predictions, selected_root)
                 return
             symbol_rows = rows.loc[rows["symbol"].astype(str).str.upper().eq(selected_root.upper())]
             if symbol_rows.empty:
                 st.info(f"{selected_root} is not in the latest 5-minute universe snapshot.")
-                if slot_predictions.get("status") == "OK" and slot_predictions.get("slots"):
-                    _render_slot_predictions_table(slot_predictions, selected_root)
                 return
 
             row = symbol_rows.iloc[0]
@@ -2924,13 +2948,12 @@ if interface_mode == "Live Test":
                 return
             cycle_ts = cycle_ts.tz_localize("Asia/Kolkata") if cycle_ts.tzinfo is None else cycle_ts.tz_convert("Asia/Kolkata")
             slots_behind = int(snapshot.get("slots_behind") or 0)
-            now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
-            freshness = classify_cycle_status(now_ist, cycle_ts, slots_behind, _last_completed_nse_session(now_ist))
-
+            freshness = classify_cycle_status(
+                summary_now, cycle_ts, slots_behind,
+                _last_completed_nse_session(summary_now),
+            )
             if freshness.status in {LIVE_STALE, NO_CYCLE_FOR_SESSION}:
                 st.warning(f"Intraday pipeline status: {freshness.status.replace('_', ' ')}")
-                if slot_predictions.get("status") == "OK" and slot_predictions.get("slots"):
-                    _render_slot_predictions_table(slot_predictions, selected_root)
                 return
 
             newest_cycle = str(snapshot.get("newest_snapshot_cycle_minute") or "")
@@ -2961,23 +2984,15 @@ if interface_mode == "Live Test":
             )
             reference_price = pd.to_numeric(row.get("reference_price"), errors="coerce")
             if pd.isna(reference_price):
-                reference_price = pd.to_numeric(
-                    row.get("actual_market_value"), errors="coerce"
-                )
-            predicted_price = pd.to_numeric(
-                row.get("predicted_price_session_close"), errors="coerce"
-            )
+                reference_price = pd.to_numeric(row.get("actual_market_value"), errors="coerce")
+            predicted_price = pd.to_numeric(row.get("predicted_price_session_close"), errors="coerce")
             if pd.isna(predicted_price):
                 predicted_price = (
                     float(reference_price) * (1.0 + float(expected_return))
                     if pd.notna(reference_price) and pd.notna(expected_return) else np.nan
                 )
             reference_source = str(row.get("reference_price_source") or "").upper()
-            reference_label = (
-                "Chained close"
-                if reference_source == "PREVIOUS_PREDICTED_CLOSE"
-                else "Snapshot LTP"
-            )
+            reference_label = "Chained close" if reference_source == "PREVIOUS_PREDICTED_CLOSE" else "Snapshot LTP"
             freshness_badge_cls = "pill-live" if market_open and not freshness.is_final else "pill-closed"
             freshness_badge_text = "FINAL CYCLE" if freshness.is_final else str(freshness.status).replace("_", " ")
             exp_ret_str = f"{float(expected_return):+.2%}" if pd.notna(expected_return) else "—"
@@ -3013,6 +3028,10 @@ if interface_mode == "Live Test":
             readiness_v = pd.to_numeric(row.get("data_readiness_score"), errors="coerce")
             p4.metric("Data Readiness", f"{float(readiness_v):.0%}" if pd.notna(readiness_v) else "—")
 
+            try:
+                intraday_bars, _ = _live_5m_price_frame(selected_symbol, force_refresh=bool(refresh_revision))
+            except Exception:
+                intraday_bars = pd.DataFrame()
             px_chart = build_intraday_price_chart(
                 intraday_bars,
                 target_close=float(predicted_price) if pd.notna(predicted_price) else None,
@@ -3023,7 +3042,7 @@ if interface_mode == "Live Test":
                 st.altair_chart(px_chart, width="stretch")
 
             target_ts = pd.to_datetime(row.get("forecast_target_timestamp_utc"), errors="coerce", utc=True)
-            target_reached = pd.notna(target_ts) and target_ts.tz_convert("Asia/Kolkata") < now_ist
+            target_reached = pd.notna(target_ts) and target_ts.tz_convert("Asia/Kolkata") < summary_now
             if target_reached and pd.notna(reference_price) and reference_price > 0:
                 target_date = target_ts.tz_convert("Asia/Kolkata").date()
                 try:
@@ -3052,11 +3071,28 @@ if interface_mode == "Live Test":
                 except Exception:
                     pass
 
-            if slot_predictions.get("status") == "OK" and slot_predictions.get("slots"):
-                _render_slot_predictions_table(slot_predictions, selected_root)
+        @st.fragment(run_every=summary_every, key="intraday_slot_section_head")
+        def _render_intraday_slot_head():
+            slot_predictions = _cached_all_nse_session_close_predictions(selected_root, refresh_revision)
+            _render_slot_predictions_head(slot_predictions, selected_root)
 
-        _render_selected_intraday_panel()
+        @st.fragment(run_every=table_every, key="intraday_slot_table_grid")
+        def _render_intraday_slot_grid():
+            slot_predictions = _cached_all_nse_session_close_predictions(selected_root, refresh_revision)
+            _render_slot_predictions_grid(slot_predictions, selected_root)
 
+        _render_intraday_live_summary()
+        _render_intraday_slot_head()
+        _render_intraday_slot_grid()
+
+    st.stop()
+
+
+
+
+
+
+# These are populated later by the NSE official-universe section. Initialize
     st.stop()
 
 

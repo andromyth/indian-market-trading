@@ -395,3 +395,72 @@ def test_render_slot_predictions_table_handles_all_states(monkeypatch):
     assert len(df_calls) == 1
     assert tuple(df_calls[0].columns) == SLOT_TABLE_COLUMNS
     assert len(df_calls[0]) == 2
+
+
+def test_slot_head_and_grid_render_independently(monkeypatch):
+    events: list[tuple[str, object]] = []
+
+    class _ColumnConfig:
+        @staticmethod
+        def NumberColumn(*args, **kwargs):
+            return ("NumberColumn", args, kwargs)
+
+        @staticmethod
+        def ProgressColumn(*args, **kwargs):
+            return ("ProgressColumn", args, kwargs)
+
+    class _FakeSt:
+        column_config = _ColumnConfig()
+
+        def warning(self, msg):
+            events.append(("warning", str(msg)))
+
+        def info(self, msg):
+            events.append(("info", str(msg)))
+
+        def markdown(self, msg, **kwargs):
+            events.append(("markdown", str(msg)))
+
+        def caption(self, msg):
+            events.append(("caption", str(msg)))
+
+        def altair_chart(self, chart, **kwargs):
+            events.append(("altair_chart", chart))
+
+        def dataframe(self, df, **kwargs):
+            events.append(("dataframe", df))
+
+    monkeypatch.setattr(ui_charts, "st", _FakeSt())
+    payload = {
+        "status": "OK",
+        "session_date": "2026-12-07",
+        "slots": [
+            {
+                "slot_label": "09:30 IST",
+                "horizon_minutes": 360,
+                "actual_price": 100.5,
+                "prediction": {
+                    "signal": "BUY",
+                    "probability_up": 0.6,
+                    "expected_return": 0.01,
+                    "reference_price": 100.0,
+                    "predicted_price": 101.0,
+                    "prediction_status": "PREDICTED",
+                },
+            }
+        ],
+    }
+
+    ui_charts.render_slot_predictions_head(payload, "SBIN")
+    assert any(kind == "markdown" for kind, _ in events)
+    assert not any(kind == "dataframe" for kind, _ in events)
+
+    events.clear()
+    ui_charts.render_slot_predictions_grid(payload, "SBIN")
+    assert not any(kind in {"markdown", "altair_chart"} for kind, _ in events)
+    assert len([kind for kind, _ in events if kind == "dataframe"]) == 1
+
+    events.clear()
+    ui_charts.render_slot_predictions_grid({"status": "DRIVE_UNAVAILABLE"}, "SBIN")
+    assert events == []
+

@@ -74,7 +74,7 @@ streamlit run app.py
 
 Open the local address printed by Streamlit in your browser.
 
-The dashboard uses sectional Streamlit fragments for live updates: the desk clock, each desk workspace, paper trading, the champion screener, and the replay/history result panels rerun independently. Changing the instrument, workspace, mode, or pressing the global Refresh intentionally reruns the full page so every section is rebound to the new selection.
+The dashboard uses sectional Streamlit fragments for live updates: the desk clock, each desk workspace, paper trading, the champion screener, and the replay/history result panels rerun independently. During NSE hours the intraday slot table and the 5-minute screener grid refresh every 60 seconds, while their summary and chart sections refresh every 5 minutes. Changing the instrument, workspace, mode, or pressing the global Refresh intentionally reruns the full page so every section is rebound to the new selection.
 
 Some features require separately configured data access or persistent storage. Configure these through an appropriate local environment or managed secret store. Do not put credentials, access tokens, private keys or private datasets in source files, screenshots, issue reports or public documentation.
 
