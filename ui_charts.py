@@ -10,6 +10,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from slot_table import build_slot_table_rows
+
 
 def inject_terminal_theme_css() -> None:
     """Apply clean fintech broker styling across all application modes."""
@@ -875,4 +877,109 @@ def build_daily_history_chart(
         alt.vconcat(equity_area, pnl_bars, spacing=8)
         .configure_axis(gridColor="#e2e8f0", gridOpacity=0.55, domainColor="#cbd5e1", labelColor="#475569")
         .configure_view(strokeWidth=0)
+    )
+
+
+def render_slot_predictions_table(slot_predictions: dict[str, Any], selected_symbol: str) -> None:
+    """Render interactive slot trajectory chart and formatted 5-min session-close predictions."""
+    status = slot_predictions.get("status")
+    if status == "DRIVE_UNAVAILABLE":
+        st.warning(str(slot_predictions.get("reason") or "Per-slot predictions unavailable (Drive unreachable)."))
+        return
+    if status in {"SESSION_CLOSED", "PRE_OPEN_RESET"}:
+        st.info(
+            "The intraday prediction table resets two hours before the next "
+            "NSE open."
+        )
+        return
+    if status != "OK":
+        reason = str(slot_predictions.get("reason") or "").strip()
+        msg = f"Per-slot predictions unavailable ({status})" + (f": {reason}" if reason else ".")
+        st.warning(msg)
+        return
+
+    slots = slot_predictions.get("slots") or []
+    if not slots:
+        st.info("No 5-minute prediction slots found for today's session.")
+        return
+
+    session_date = slot_predictions.get("session_date", "today")
+    st.markdown(f"#### 5-Minute Session Slots · {selected_symbol} ({session_date})")
+
+    if slot_predictions.get("retained_after_close"):
+        retention_ts = pd.to_datetime(
+            slot_predictions.get("retention_until"), errors="coerce"
+        )
+        if pd.notna(retention_ts):
+            if retention_ts.tzinfo is None:
+                retention_ts = retention_ts.tz_localize("Asia/Kolkata")
+            else:
+                retention_ts = retention_ts.tz_convert("Asia/Kolkata")
+            retention_label = retention_ts.strftime("%d %b %Y %H:%M IST")
+        else:
+            retention_label = "07:15 IST on the next trading day"
+        st.caption(
+            "Last completed NSE session · retained after close until "
+            f"{retention_label} (two hours before the next NSE open)."
+        )
+
+    stored_slots = [slot for slot in slots if slot.get("prediction")]
+    forecast_count = sum(1 for slot in slots if not slot.get("prediction") and slot.get("forecast_prediction"))
+    carried_count = sum(1 for slot in slots if not slot.get("prediction") and not slot.get("forecast_prediction") and slot.get("carried_prediction"))
+    chained_count = sum(
+        1 for slot in stored_slots
+        if str(
+            (slot.get("prediction") or {}).get("reference_price_source") or ""
+        ).upper() == "PREVIOUS_PREDICTED_CLOSE"
+    )
+    forecast_meta = slot_predictions.get("forecast_meta") or {}
+    if stored_slots or forecast_count:
+        parts = [f"{len(stored_slots)} stored cycle(s)"]
+        if stored_slots:
+            latest_label = stored_slots[-1].get("slot_label", "—")
+            parts.append(f"latest {latest_label}")
+        if chained_count:
+            parts.append(f"{chained_count} chained missing-quote cycle(s)")
+        if forecast_count:
+            if forecast_meta.get("model_family") == "pooled_horizon_v2":
+                ver = forecast_meta.get("model_version") or "v2"
+                gate = forecast_meta.get("gate") or "UNKNOWN"
+                parts.append(
+                    f"{forecast_count} slot(s) via pooled horizon v2 ({ver}, gate {gate})"
+                )
+            else:
+                parts.append(
+                    f"{forecast_count} forward slot(s) via per-symbol fallback (no promoted horizon champion yet)"
+                )
+        if carried_count:
+            parts.append(
+                f"{carried_count} fallback slot(s) carried (status LATEST)"
+            )
+        st.caption(" · ".join(parts) + ".")
+    else:
+        st.info(
+            "No stored 5-minute prediction is available for this symbol in the "
+            "displayed window yet. The desk never fabricates a forecast: slots "
+            "stay PENDING until the capture worker persists them."
+        )
+
+    traj_chart = build_slot_trajectory_chart(slots)
+    if traj_chart is not None:
+        st.altair_chart(traj_chart, width="stretch")
+
+    table_rows = build_slot_table_rows(slots)
+
+    st.dataframe(
+        table_rows,
+        width="stretch",
+        hide_index=True,
+        height=min(520, 42 + 34 * len(table_rows)),
+        column_config={
+            "Horizon (min)": st.column_config.NumberColumn(format="%d"),
+            "P(up)": st.column_config.ProgressColumn(
+                "P(up)", format="%.1f%%", min_value=0, max_value=100
+            ),
+            # Exp. return, Target close and Actual are pre-formatted strings:
+            # a formatted NumberColumn prints null cells as the literal "None".
+        },
     )

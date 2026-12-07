@@ -27,6 +27,7 @@ from ui_charts import (
     build_portfolio_allocation_chart,
     build_realised_equity_curve_chart,
     render_probability_gauge_html,
+    render_slot_predictions_table,
 )
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -2377,6 +2378,7 @@ def render_paper_trading(
     available_symbols: list[str] | None = None,
     intraday_chart_loader=None,
     daily_history_loader=None,
+    intraday_slot_prediction_loader=None,
 ) -> None:
     """Render a broker-style two-column NSE cash-equity paper trading terminal."""
     init_db()
@@ -2914,6 +2916,17 @@ def render_paper_trading(
 
             if prediction_status != "READY" and prediction_unavailable_reason:
                 st.caption(f"Model gate: {prediction_unavailable_reason}")
+
+            if intraday_slot_prediction_loader is not None and symbol:
+                try:
+                    slot_predictions = intraday_slot_prediction_loader(symbol, revision) or {}
+                except Exception as exc:
+                    slot_predictions = {
+                        "status": "ERROR",
+                        "reason": f"{type(exc).__name__}: {str(exc)[:180]}",
+                    }
+                if slot_predictions:
+                    render_slot_predictions_table(slot_predictions, symbol)
         else:
             forecasts = delivery_forecast.get("forecasts", []) or []
             target_dates = delivery_forecast.get("target_sessions", []) or []

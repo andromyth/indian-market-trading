@@ -1212,3 +1212,235 @@ def test_google_drive_store_delete_file_is_idempotent():
     missing = store.delete_file(paper.REMOTE_MEMORY_PATH)
     assert missing["status"] == "MISSING"
     assert deleted == ["file-1"]
+
+
+def test_render_paper_trading_displays_intraday_slot_prediction_table(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper.sqlite3"))
+    paper.init_db()
+    paper.create_account(100_000, fee_bps=10.0, slippage_bps=5.0)
+
+    class _Ctx:
+        def __init__(self, st_obj):
+            self._st = st_obj
+
+        def __enter__(self):
+            return self._st
+
+        def __exit__(self, *exc):
+            return False
+
+        def __getattr__(self, name):
+            return getattr(self._st, name)
+
+    class _ColumnConfig:
+        @staticmethod
+        def NumberColumn(*args, **kwargs):
+            return ("NumberColumn", args, kwargs)
+
+        @staticmethod
+        def ProgressColumn(*args, **kwargs):
+            return ("ProgressColumn", args, kwargs)
+
+    class _FakeSt:
+        def __init__(self, segment: str):
+            self.session_state = {
+                "paper_memory_hydrated": True,
+                "paper_trading_segment": segment,
+                "paper_symbol_input": "SBIN",
+            }
+            self.column_config = _ColumnConfig()
+            self.dataframes = []
+            self.charts = []
+            self.warnings = []
+            self.markdowns = []
+
+        def markdown(self, msg, **kwargs):
+            self.markdowns.append(str(msg))
+
+        def info(self, *args, **kwargs):
+            pass
+
+        def warning(self, msg, *args, **kwargs):
+            self.warnings.append(str(msg))
+
+        def error(self, *args, **kwargs):
+            pass
+
+        def success(self, *args, **kwargs):
+            pass
+
+        def caption(self, *args, **kwargs):
+            pass
+
+        def divider(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def rerun(self):
+            pass
+
+        def metric(self, *args, **kwargs):
+            pass
+
+        def button(self, *args, **kwargs):
+            return False
+
+        def checkbox(self, *args, **kwargs):
+            return False
+
+        def form_submit_button(self, *args, **kwargs):
+            return False
+
+        def download_button(self, *args, **kwargs):
+            return False
+
+        def number_input(self, label, value=0.0, min_value=0.0, key=None, **kwargs):
+            if key and key in self.session_state:
+                return self.session_state[key]
+            return value if value is not None else min_value
+
+        def text_input(self, label, key=None, **kwargs):
+            return self.session_state.get(key, "SBIN") if key else "SBIN"
+
+        def selectbox(self, label, options, index=0, key=None, **kwargs):
+            if key and key in self.session_state and self.session_state[key] in options:
+                return self.session_state[key]
+            return options[index] if options else ""
+
+        def radio(self, label, options, key=None, **kwargs):
+            if key and key in self.session_state and self.session_state[key] in options:
+                return self.session_state[key]
+            return options[0]
+
+        def segmented_control(self, label, options, default=None, key=None, **kwargs):
+            if key and key in self.session_state and self.session_state[key] in options:
+                return self.session_state[key]
+            return default if default is not None else options[0]
+
+        def columns(self, spec, **kwargs):
+            count = spec if isinstance(spec, int) else len(spec)
+            return [_Ctx(self) for _ in range(count)]
+
+        def container(self, **kwargs):
+            return _Ctx(self)
+
+        def form(self, *args, **kwargs):
+            return _Ctx(self)
+
+        def popover(self, *args, **kwargs):
+            return _Ctx(self)
+
+        def expander(self, *args, **kwargs):
+            return _Ctx(self)
+
+        def tabs(self, labels):
+            return [_Ctx(self) for _ in labels]
+
+        def altair_chart(self, chart, **kwargs):
+            self.charts.append(chart)
+
+        def dataframe(self, df, **kwargs):
+            self.dataframes.append(df)
+
+    snapshot_payload = {
+        "symbol": "SBIN",
+        "price": 825.50,
+        "price_fresh": True,
+        "source": "INDSTOCKS",
+        "quote_timestamp": "2026-12-07T11:25:00+05:30",
+        "prediction_ready": True,
+        "prediction": {
+            "signal": "BUY",
+            "probability_up": 0.63,
+            "expected_return": 0.007,
+            "minutes_to_close": 245,
+            "model_version": "v2",
+        },
+    }
+    slot_calls: list[tuple[str, int]] = []
+
+    def _fake_slot_loader(sym: str, rev: int):
+        slot_calls.append((sym, rev))
+        return {
+            "status": "OK",
+            "session_date": "2026-12-07",
+            "slots": [
+                {
+                    "slot_label": "11:20 IST",
+                    "horizon_minutes": 250,
+                    "actual_price": 824.0,
+                    "prediction": {
+                        "signal": "BUY",
+                        "probability_up": 0.61,
+                        "expected_return": 0.006,
+                        "reference_price": 824.0,
+                        "predicted_price": 828.94,
+                        "prediction_status": "PREDICTED",
+                    },
+                },
+                {
+                    "slot_label": "11:25 IST",
+                    "horizon_minutes": 245,
+                    "actual_price": 825.5,
+                    "forecast_from_label": "11:20 IST",
+                    "forecast_prediction": {
+                        "signal": "BUY",
+                        "probability_up": 0.63,
+                        "expected_return": 0.007,
+                        "reference_price": 825.5,
+                        "predicted_price": 831.28,
+                    },
+                },
+            ],
+            "forecast_meta": {"status": "OK", "model_family": "pooled_horizon_v2", "model_version": "v2", "gate": "PASS"},
+        }
+
+    # 1. INTRADAY renders the 5-minute session-slots table and chart under the same logic.
+    fake_st_intraday = _FakeSt("INTRADAY")
+    monkeypatch.setattr(paper, "st", fake_st_intraday)
+    import ui_charts
+    monkeypatch.setattr(ui_charts, "st", fake_st_intraday)
+
+    paper.render_paper_trading(
+        lambda sym, rev, intra: snapshot_payload,
+        available_symbols=["SBIN", "RELIANCE"],
+        intraday_slot_prediction_loader=_fake_slot_loader,
+    )
+    assert slot_calls == [("SBIN", 0)]
+    assert any("5-Minute Session Slots · SBIN (2026-12-07)" in m for m in fake_st_intraday.markdowns)
+    assert len(fake_st_intraday.charts) >= 1
+    assert any(
+        isinstance(df, pd.DataFrame) and "Slot (IST)" in df.columns and len(df) == 2
+        for df in fake_st_intraday.dataframes
+    )
+
+    # 2. DELIVERY does not invoke the intraday slot prediction loader.
+    slot_calls.clear()
+    fake_st_delivery = _FakeSt("DELIVERY")
+    monkeypatch.setattr(paper, "st", fake_st_delivery)
+    monkeypatch.setattr(ui_charts, "st", fake_st_delivery)
+
+    paper.render_paper_trading(
+        lambda sym, rev, intra: snapshot_payload,
+        delivery_prediction_loader=lambda sym, rev: {"status": "UNAVAILABLE", "reason": "No data"},
+        available_symbols=["SBIN", "RELIANCE"],
+        intraday_slot_prediction_loader=_fake_slot_loader,
+    )
+    assert slot_calls == []
+
+    # 3. Loader exceptions surface as a warning without breaking the desk.
+    fake_st_err = _FakeSt("INTRADAY")
+    monkeypatch.setattr(paper, "st", fake_st_err)
+    monkeypatch.setattr(ui_charts, "st", fake_st_err)
+
+    def _boom_loader(sym: str, rev: int):
+        raise RuntimeError("drive timeout")
+
+    paper.render_paper_trading(
+        lambda sym, rev, intra: snapshot_payload,
+        available_symbols=["SBIN"],
+        intraday_slot_prediction_loader=_boom_loader,
+    )
+    assert any("Per-slot predictions unavailable (ERROR)" in w and "drive timeout" in w for w in fake_st_err.warnings)

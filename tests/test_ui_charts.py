@@ -288,3 +288,110 @@ def test_ui_selectors_and_chips_stay_inside_authoritative_500_roster():
     assert "paper_symbols: list[str] | None = _pinned_roster_symbols() or None" in app_text
     assert "pinned_roster = _pinned_roster_symbols()" in app_text
     assert ".isin(roster_set)" in app_text
+    assert "intraday_slot_prediction_loader=_cached_all_nse_session_close_predictions" in app_text
+
+
+def test_render_slot_predictions_table_handles_all_states(monkeypatch):
+    from slot_table import SLOT_TABLE_COLUMNS
+
+    events: list[tuple[str, object]] = []
+
+    class _ColumnConfig:
+        @staticmethod
+        def NumberColumn(*args, **kwargs):
+            return ("NumberColumn", args, kwargs)
+
+        @staticmethod
+        def ProgressColumn(*args, **kwargs):
+            return ("ProgressColumn", args, kwargs)
+
+    class _FakeSt:
+        column_config = _ColumnConfig()
+
+        def warning(self, msg):
+            events.append(("warning", str(msg)))
+
+        def info(self, msg):
+            events.append(("info", str(msg)))
+
+        def markdown(self, msg, **kwargs):
+            events.append(("markdown", str(msg)))
+
+        def caption(self, msg):
+            events.append(("caption", str(msg)))
+
+        def altair_chart(self, chart, **kwargs):
+            events.append(("altair_chart", chart))
+
+        def dataframe(self, df, **kwargs):
+            events.append(("dataframe", df))
+
+    monkeypatch.setattr(ui_charts, "st", _FakeSt())
+
+    ui_charts.render_slot_predictions_table(
+        {"status": "DRIVE_UNAVAILABLE", "reason": "Drive offline"},
+        "SBIN",
+    )
+    assert events[-1] == ("warning", "Drive offline")
+
+    ui_charts.render_slot_predictions_table({"status": "PRE_OPEN_RESET"}, "SBIN")
+    assert events[-1] == (
+        "info",
+        "The intraday prediction table resets two hours before the next NSE open.",
+    )
+
+    ui_charts.render_slot_predictions_table({"status": "OK", "slots": []}, "SBIN")
+    assert events[-1] == ("info", "No 5-minute prediction slots found for today's session.")
+
+    events.clear()
+    ui_charts.render_slot_predictions_table(
+        {
+            "status": "OK",
+            "session_date": "2026-12-04",
+            "retained_after_close": True,
+            "retention_until": "2026-12-07T07:15:00+05:30",
+            "forecast_meta": {
+                "status": "OK",
+                "model_family": "pooled_horizon_v2",
+                "model_version": "v2.1",
+                "gate": "PASS",
+            },
+            "slots": [
+                {
+                    "slot_label": "15:20 IST",
+                    "horizon_minutes": 10,
+                    "actual_price": 820.0,
+                    "prediction": {
+                        "signal": "BUY",
+                        "probability_up": 0.64,
+                        "expected_return": 0.008,
+                        "reference_price": 820.0,
+                        "predicted_price": 826.56,
+                        "prediction_status": "PREDICTED",
+                    },
+                },
+                {
+                    "slot_label": "15:25 IST",
+                    "horizon_minutes": 5,
+                    "forecast_from_label": "15:20 IST",
+                    "forecast_prediction": {
+                        "signal": "BUY",
+                        "probability_up": 0.62,
+                        "expected_return": 0.005,
+                        "reference_price": 820.0,
+                        "predicted_price": 824.10,
+                    },
+                },
+            ],
+        },
+        "SBIN",
+    )
+    assert ("markdown", "#### 5-Minute Session Slots · SBIN (2026-12-04)") in events
+    captions = [val for kind, val in events if kind == "caption"]
+    assert any("07 Dec 2026 07:15 IST" in c for c in captions)
+    assert any("1 stored cycle(s)" in c and "pooled horizon v2" in c for c in captions)
+    assert any(kind == "altair_chart" for kind, _ in events)
+    df_calls = [val for kind, val in events if kind == "dataframe"]
+    assert len(df_calls) == 1
+    assert tuple(df_calls[0].columns) == SLOT_TABLE_COLUMNS
+    assert len(df_calls[0]) == 2
