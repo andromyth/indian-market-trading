@@ -14,6 +14,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
+from market_session_guard import CLOSE, OPEN, is_nse_trading_day
 from persistent_store import GoogleDriveStore
 from prediction_universe import authoritative_roster
 from ui_charts import build_market_breadth_chart, inject_terminal_theme_css, signal_pill_html
@@ -202,6 +203,8 @@ with refresh_col:
     if st.button("↻ Refresh", key="champion_prediction_refresh", type="primary", use_container_width=True):
         _load_predictions.clear()
         _load_champion.clear()
+        # Both cached Drive reads feed the results fragment below; clearing them
+        # requires a genuine full-app rerun, not a fragment-only refresh.
         st.rerun()
 with slots_col:
     slots = st.slider("5-minute slots", 1, 24, 6)
@@ -239,92 +242,104 @@ with st.expander("Admin: Retrain & Promote", expanded=False):
         else:
             st.error(f"{label} failed: {info}")
 
-champion = _load_champion()
-if champion:
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Champion Version", str(champion.get("version") or "—"))
-    c2.metric("Trained Through", str(champion.get("trained_through") or "—"))
-    c3.metric("Pass Streak", str(champion.get("pass_streak") or "—"))
-    c4.metric("Serving", "ACTIVE" if champion.get("active") else "HOLD")
-else:
-    st.info("No champion pointer found in Drive yet.")
+# Tick the results section once a minute only while NSE cash is open. The
+# interval is chosen on every full app run (same pattern as app.py).
+_now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
+_market_open = is_nse_trading_day(_now_ist.date()) and OPEN <= _now_ist.time() < CLOSE
 
-with st.spinner("Loading predictions..."):
-    predictions = _load_predictions(slots)
 
-if predictions.empty:
-    st.info("No to-close prediction rows available in Drive yet.")
-    st.stop()
+@st.fragment(run_every="60s" if _market_open else None, key="champion_results")
+def _render_champion_results(slots: int) -> None:
+    """Render champion metrics, screener and charts as one sectional view."""
+    champion = _load_champion()
+    if champion:
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Champion Version", str(champion.get("version") or "—"))
+        c2.metric("Trained Through", str(champion.get("trained_through") or "—"))
+        c3.metric("Pass Streak", str(champion.get("pass_streak") or "—"))
+        c4.metric("Serving", "ACTIVE" if champion.get("active") else "HOLD")
+    else:
+        st.info("No champion pointer found in Drive yet.")
 
-latest_slot = sorted(predictions["slot"].astype(str).unique())[-1]
-latest = predictions.loc[predictions["slot"] == latest_slot].copy()
+    with st.spinner("Loading predictions..."):
+        predictions = _load_predictions(slots)
 
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("Latest Slot", latest_slot)
-m2.metric("Symbols Scanned", f"{len(latest):,}")
-m3.metric("BUY Signals", int((latest.get("signal", pd.Series(dtype=str)) == "BUY").sum()))
-m4.metric("SELL Signals", int((latest.get("signal", pd.Series(dtype=str)) == "SELL").sum()))
+    if predictions.empty:
+        st.info("No to-close prediction rows available in Drive yet.")
+        return  # Sectional stop: nothing is rendered after this section.
 
-breadth = build_market_breadth_chart(latest)
-if breadth is not None:
-    st.altair_chart(breadth, width="stretch")
+    latest_slot = sorted(predictions["slot"].astype(str).unique())[-1]
+    latest = predictions.loc[predictions["slot"] == latest_slot].copy()
 
-f1, f2 = st.columns([1.4, 2.0])
-search = f1.text_input("Search symbol", key="champion_pred_search", placeholder="e.g. RELIANCE, SBIN").strip().upper()
-signal_filter = f2.segmented_control(
-    "Signal filter", ["All", "BUY", "SELL", "HOLD"], default="All", key="champion_signal_filter", label_visibility="collapsed", width="stretch"
-) or "All"
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Latest Slot", latest_slot)
+    m2.metric("Symbols Scanned", f"{len(latest):,}")
+    m3.metric("BUY Signals", int((latest.get("signal", pd.Series(dtype=str)) == "BUY").sum()))
+    m4.metric("SELL Signals", int((latest.get("signal", pd.Series(dtype=str)) == "SELL").sum()))
 
-view = latest.copy()
-if search:
-    view = view.loc[view["symbol"].astype(str).str.contains(search, regex=False)]
-if signal_filter != "All" and "signal" in view:
-    view = view.loc[view["signal"] == signal_filter]
+    breadth = build_market_breadth_chart(latest)
+    if breadth is not None:
+        st.altair_chart(breadth, width="stretch")
 
-screener = pd.DataFrame({"Symbol": view["symbol"]})
-if "signal" in view:
-    screener["Signal"] = view["signal"]
-if "probability_up_session_close" in view:
-    screener["P(up)"] = pd.to_numeric(view["probability_up_session_close"], errors="coerce") * 100.0
-if "expected_return_session_close" in view:
-    screener["Exp. Move (%)"] = pd.to_numeric(view["expected_return_session_close"], errors="coerce") * 100.0
-if "data_readiness_score" in view:
-    screener["Readiness (%)"] = pd.to_numeric(view["data_readiness_score"], errors="coerce") * 100.0
-if "prediction_status" in view:
-    screener["Status"] = view["prediction_status"]
-if "Exp. Move (%)" in screener:
-    screener = screener.sort_values("Exp. Move (%)", ascending=False, na_position="last")
+    f1, f2 = st.columns([1.4, 2.0])
+    search = f1.text_input("Search symbol", key="champion_pred_search", placeholder="e.g. RELIANCE, SBIN").strip().upper()
+    signal_filter = f2.segmented_control(
+        "Signal filter", ["All", "BUY", "SELL", "HOLD"], default="All", key="champion_signal_filter", label_visibility="collapsed", width="stretch"
+    ) or "All"
 
-st.dataframe(
-    screener,
-    width="stretch",
-    hide_index=True,
-    height=560,
-    column_config={
-        "P(up)": st.column_config.ProgressColumn("P(up)", format="%.1f%%", min_value=0, max_value=100),
-        "Exp. Move (%)": st.column_config.NumberColumn(format="%+.2f%%"),
-        "Readiness (%)": st.column_config.ProgressColumn("Readiness", format="%.0f%%", min_value=0, max_value=100),
-    },
-)
+    view = latest.copy()
+    if search:
+        view = view.loc[view["symbol"].astype(str).str.contains(search, regex=False)]
+    if signal_filter != "All" and "signal" in view:
+        view = view.loc[view["signal"] == signal_filter]
 
-if "expected_return_session_close" in predictions and "symbol" in predictions:
-    st.markdown("#### Multi-Slot Expected Move (%)")
-    chart_symbols = sorted(predictions["symbol"].unique().tolist())
-    default_symbols = [s for s in ["RELIANCE", "INFY", "TATASTEEL", "SBIN"] if s in chart_symbols]
-    selected = st.multiselect("Compare tickers", chart_symbols, default=default_symbols, key="champion_chart_symbols")
-    if selected:
-        chart = (
-            predictions.loc[predictions["symbol"].isin(selected)]
-            .sort_values("slot")
-            .pivot_table(index="slot", columns="symbol", values="expected_return_session_close")
-        )
-        st.line_chart(chart * 100)
+    screener = pd.DataFrame({"Symbol": view["symbol"]})
+    if "signal" in view:
+        screener["Signal"] = view["signal"]
+    if "probability_up_session_close" in view:
+        screener["P(up)"] = pd.to_numeric(view["probability_up_session_close"], errors="coerce") * 100.0
+    if "expected_return_session_close" in view:
+        screener["Exp. Move (%)"] = pd.to_numeric(view["expected_return_session_close"], errors="coerce") * 100.0
+    if "data_readiness_score" in view:
+        screener["Readiness (%)"] = pd.to_numeric(view["data_readiness_score"], errors="coerce") * 100.0
+    if "prediction_status" in view:
+        screener["Status"] = view["prediction_status"]
+    if "Exp. Move (%)" in screener:
+        screener = screener.sort_values("Exp. Move (%)", ascending=False, na_position="last")
 
-with st.expander("Technical metadata", expanded=False):
-    st.json({
-        "champion": champion,
-        "slot": latest_slot,
-        "rows": int(len(latest)),
-        "status_counts": latest.get("prediction_status", pd.Series(dtype=str)).value_counts().to_dict(),
-        "signal_counts": latest.get("signal", pd.Series(dtype=str)).value_counts().to_dict(),
-    })
+    st.dataframe(
+        screener,
+        width="stretch",
+        hide_index=True,
+        height=560,
+        column_config={
+            "P(up)": st.column_config.ProgressColumn("P(up)", format="%.1f%%", min_value=0, max_value=100),
+            "Exp. Move (%)": st.column_config.NumberColumn(format="%+.2f%%"),
+            "Readiness (%)": st.column_config.ProgressColumn("Readiness", format="%.0f%%", min_value=0, max_value=100),
+        },
+    )
+
+    if "expected_return_session_close" in predictions and "symbol" in predictions:
+        st.markdown("#### Multi-Slot Expected Move (%)")
+        chart_symbols = sorted(predictions["symbol"].unique().tolist())
+        default_symbols = [s for s in ["RELIANCE", "INFY", "TATASTEEL", "SBIN"] if s in chart_symbols]
+        selected = st.multiselect("Compare tickers", chart_symbols, default=default_symbols, key="champion_chart_symbols")
+        if selected:
+            chart = (
+                predictions.loc[predictions["symbol"].isin(selected)]
+                .sort_values("slot")
+                .pivot_table(index="slot", columns="symbol", values="expected_return_session_close")
+            )
+            st.line_chart(chart * 100)
+
+    with st.expander("Technical metadata", expanded=False):
+        st.json({
+            "champion": champion,
+            "slot": latest_slot,
+            "rows": int(len(latest)),
+            "status_counts": latest.get("prediction_status", pd.Series(dtype=str)).value_counts().to_dict(),
+            "signal_counts": latest.get("signal", pd.Series(dtype=str)).value_counts().to_dict(),
+        })
+
+
+_render_champion_results(slots)

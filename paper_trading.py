@@ -4,6 +4,7 @@ The ledger records simulated fills in SQLite. It never submits broker orders.
 """
 from __future__ import annotations
 
+import functools
 import html
 import json
 import math
@@ -2372,6 +2373,31 @@ def _pnl_color_class(value: float) -> str:
     return "text-muted"
 
 
+def _st_fragment_with_direct_call(func):
+    """Apply ``st.fragment`` in a Streamlit run, but stay callable in unit tests.
+
+    ``st.fragment`` returns ``None`` when there is no script run context, which
+    would silently skip the view in direct (non-Streamlit) calls such as those in
+    tests/test_paper_trading.py. In a real Streamlit run this is exactly
+    ``st.fragment``; outside one, the original function runs eagerly.
+    """
+    fragment_func = st.fragment(func)
+
+    @functools.wraps(func)
+    def _call(*args, **kwargs):
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+
+        if get_script_run_ctx() is None:
+            return func(*args, **kwargs)
+        return fragment_func(*args, **kwargs)
+
+    return _call
+
+
+# Paper Trading is one sectional view: widget changes and order/settings
+# mutations rerun only this desk via ``st.rerun(scope="fragment")``. The
+# compatibility wrapper applies st.fragment during real Streamlit runs.
+@_st_fragment_with_direct_call
 def render_paper_trading(
     snapshot_loader,
     delivery_prediction_loader=None,
@@ -2427,7 +2453,7 @@ def render_paper_trading(
                     intraday_margin_multiplier=float(initial_margin),
                 )
                 st.success("Paper account opened.")
-                st.rerun()
+                st.rerun(scope="fragment")
             except Exception as exc:
                 st.error(f"Could not create paper account: {type(exc).__name__}: {exc}")
         return
@@ -2479,7 +2505,7 @@ def render_paper_trading(
         hydrated_res = hydrate_account_memory(force=True)
         if hydrated_res.get("hydrated"):
             st.session_state.pop("paper_memory_last_sync_sig", None)
-            st.rerun()
+            st.rerun(scope="fragment")
     revision = int(st.session_state.get("paper_refresh_revision", 0))
 
     # Resolve symbol & fetch current snapshot / forecast early so Top KPI Strip and Order Ticket share live marks.
@@ -2671,7 +2697,7 @@ def render_paper_trading(
                             "success",
                             f"{segment.title()} Book Cap updated to ₹{updated_caps[segment]:,.2f}.",
                         )
-                        st.rerun()
+                        st.rerun(scope="fragment")
                     except Exception as exc:
                         st.error(f"Book Cap update rejected: {exc}")
             with b_custom.popover("Set Cap", use_container_width=True):
@@ -2692,7 +2718,7 @@ def render_paper_trading(
                             "success",
                             f"{segment.title()} Book Cap set to ₹{updated_caps[segment]:,.2f}.",
                         )
-                        st.rerun()
+                        st.rerun(scope="fragment")
                     except Exception as exc:
                         st.error(f"Book Cap update rejected: {exc}")
 
@@ -2720,7 +2746,7 @@ def render_paper_trading(
                             f"Intraday margin updated to {int(chosen_margin)}x "
                             f"(buying power: {int(chosen_margin)}x available margin).",
                         )
-                        st.rerun()
+                        st.rerun(scope="fragment")
                     except Exception as exc:
                         st.error(f"Could not update margin: {exc}")
             else:
@@ -2786,7 +2812,7 @@ def render_paper_trading(
                     "info",
                     f"Loaded {res['side']} {res['quantity']} {res['symbol']} into Order Ticket. {res['reason']}",
                 )
-            st.rerun()
+            st.rerun(scope="fragment")
         except Exception as exc:
             st.error(f"Could not {action_name.replace('_', ' ')} {target_sym}: {exc}")
 
@@ -3204,7 +3230,7 @@ def render_paper_trading(
                                 f"Simulated Fill: {fill['side']} {fill['quantity']} {fill['symbol']} @ "
                                 f"₹{fill['fill_price']:,.2f} · Charges ₹{fill['charges']:,.2f}"
                             )
-                            st.rerun()
+                            st.rerun(scope="fragment")
                         except Exception as exc:
                             st.error(f"Paper order rejected: {type(exc).__name__}: {exc}")
 
@@ -3333,7 +3359,7 @@ def render_paper_trading(
                         "success",
                         f"Account memory synced ({sync_res['days_consolidated']} day(s) consolidated).",
                     )
-                    st.rerun()
+                    st.rerun(scope="fragment")
 
         with st.expander("Danger zone · Delete account memory", expanded=False):
             st.caption(
@@ -3366,7 +3392,7 @@ def render_paper_trading(
                             "success",
                             "Paper-trading memory deleted and a fresh account was created.",
                         )
-                    st.rerun()
+                    st.rerun(scope="fragment")
                 except Exception as exc:
                     st.error(
                         f"Could not delete paper-trading memory: {type(exc).__name__}: {exc}"
@@ -3521,6 +3547,9 @@ def render_paper_trading(
             st.caption("No fills recorded in the selected book filter.")
 
     with tab_watchlist:
+        # This helper keeps its own ``st.rerun()`` (left untouched above line
+        # 2375): "Refresh market watch" clears a cached loader shared with the
+        # rest of the app, so it intentionally still requests a full refresh.
         _render_live_market_overview(fills, snapshot, snapshot_loader, revision)
         candidate_watch = (
             {symbol}
@@ -3568,7 +3597,7 @@ def render_paper_trading(
                         "success",
                         f"Intraday Book Cap updated to ₹{updated_caps['INTRADAY']:,.2f}.",
                     )
-                    st.rerun()
+                    st.rerun(scope="fragment")
                 except Exception as exc:
                     st.error(f"Could not update Intraday Book Cap: {type(exc).__name__}: {exc}")
         with cap_set2:
@@ -3589,7 +3618,7 @@ def render_paper_trading(
                         "success",
                         f"Delivery Book Cap updated to ₹{updated_caps['DELIVERY']:,.2f}.",
                     )
-                    st.rerun()
+                    st.rerun(scope="fragment")
                 except Exception as exc:
                     st.error(f"Could not update Delivery Book Cap: {type(exc).__name__}: {exc}")
 
@@ -3620,7 +3649,7 @@ def render_paper_trading(
                     intraday_allocation, delivery_allocation, legacy_allocation
                 )
                 st.success("Strategy cash allocations saved.")
-                st.rerun()
+                st.rerun(scope="fragment")
             except Exception as exc:
                 st.error(f"Could not save cash allocations: {type(exc).__name__}: {exc}")
 
@@ -3642,7 +3671,7 @@ def render_paper_trading(
                 try:
                     update_cost_settings(fee_value, slippage_value)
                     st.success("Cost settings saved.")
-                    st.rerun()
+                    st.rerun(scope="fragment")
                 except Exception as exc:
                     st.error(f"Could not save settings: {type(exc).__name__}: {exc}")
         with right_set:
@@ -3661,7 +3690,7 @@ def render_paper_trading(
                     try:
                         reset_account(reset_capital)
                         st.success("All paper-trading tracks reset.")
-                        st.rerun()
+                        st.rerun(scope="fragment")
                     except Exception as exc:
                         st.error(f"Could not reset account: {type(exc).__name__}: {exc}")
 
