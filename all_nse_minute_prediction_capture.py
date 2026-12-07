@@ -2974,6 +2974,20 @@ class AllNSEMinutePredictor:
             ) = self._load_completed_fno_context(minute)
             fno_context_by_symbol = self._merge_daily_context(fno_context_by_symbol, minute, symbols)
 
+        feature_names: list[str] = (
+            _model_feature_names(self._model_api)
+            if self._model_api is not None
+            else []
+        )
+        prepared_market_features = None
+        if model_error is None and self._model_api is not None:
+            prepare_mkt = getattr(self._model_api, "prepare_market_features", None)
+            if callable(prepare_mkt):
+                try:
+                    prepared_market_features = prepare_mkt(market_history_before_minute)
+                except Exception:
+                    prepared_market_features = None
+
         current_rows: list[dict[str, Any]] = []
         feature_rows: list[dict[str, float]] = []
         feature_symbols: list[str] = []
@@ -3053,7 +3067,7 @@ class AllNSEMinutePredictor:
                                     minute.date(),
                                     open_px,
                                     fno=fno_context_by_symbol.get(symbol),
-                                    feature_names=_model_feature_names(self._model_api),
+                                    feature_names=feature_names,
                                 )
                                 quote_info["history_input_mode"] = "OPEN_PRIOR_FEATURES"
                                 quote_info["decision_bar_ist"] = minute.isoformat()
@@ -3074,24 +3088,42 @@ class AllNSEMinutePredictor:
                     feature_history = hist.tail(HISTORY_LOOKBACK_BARS)
                     quote_info["history_input_mode"] = "CLOSED_5M_HISTORY_ONLY"
                     quote_info["decision_bar_ist"] = decision_ts.isoformat()
-                    feature_names = _model_feature_names(self._model_api)
                     try:
-                        model_feature_row = self._model_api._latest_features(
-                            feature_history,
-                            market_df=market_history_before_minute,
-                            fno=fno_context_by_symbol.get(symbol),
-                            decision_timestamp=decision_ts,
-                            feature_names=feature_names,
-                        )
+                        if prepared_market_features is not None:
+                            model_feature_row = self._model_api._latest_features(
+                                feature_history,
+                                market_df=market_history_before_minute,
+                                fno=fno_context_by_symbol.get(symbol),
+                                decision_timestamp=decision_ts,
+                                feature_names=feature_names,
+                                prepared_market_features=prepared_market_features,
+                            )
+                        else:
+                            model_feature_row = self._model_api._latest_features(
+                                feature_history,
+                                market_df=market_history_before_minute,
+                                fno=fno_context_by_symbol.get(symbol),
+                                decision_timestamp=decision_ts,
+                                feature_names=feature_names,
+                            )
                     except TypeError:
                         # Older adapters (and test doubles) predate the
-                        # manifest-driven feature list.
-                        model_feature_row = self._model_api._latest_features(
-                            feature_history,
-                            market_df=market_history_before_minute,
-                            fno=fno_context_by_symbol.get(symbol),
-                            decision_timestamp=decision_ts,
-                        )
+                        # manifest-driven feature list or precomputed market kwarg.
+                        try:
+                            model_feature_row = self._model_api._latest_features(
+                                feature_history,
+                                market_df=market_history_before_minute,
+                                fno=fno_context_by_symbol.get(symbol),
+                                decision_timestamp=decision_ts,
+                                feature_names=feature_names,
+                            )
+                        except TypeError:
+                            model_feature_row = self._model_api._latest_features(
+                                feature_history,
+                                market_df=market_history_before_minute,
+                                fno=fno_context_by_symbol.get(symbol),
+                                decision_timestamp=decision_ts,
+                            )
                     feature_rows.append(model_feature_row)
                     feature_symbols.append(symbol)
                     current_rows.append(quote_info)
@@ -3122,7 +3154,7 @@ class AllNSEMinutePredictor:
             "missing_count_by_feature": {},
         }
         inference_frame = pd.DataFrame(
-            feature_rows, columns=_model_feature_names(self._model_api)
+            feature_rows, columns=feature_names
         ) if feature_rows and self._model_api is not None else pd.DataFrame()
         if not inference_frame.empty:
             row_coverage = inference_frame.notna().mean(axis=1) * 100.0
@@ -3136,13 +3168,20 @@ class AllNSEMinutePredictor:
                 },
             })
         signal_min_edge = _model_signal_min_edge(self._model_api)
+        buy_threshold, sell_threshold = _model_signal_thresholds(self._model_api)
         if feature_rows and not model_error:
             try:
                 x = inference_frame
-                # Infer one symbol at a time. A malformed feature row or model
-                # exception for one stock must not suppress the rest of the
-                # independently eligible snapshot universe.
-                from concurrent.futures import ThreadPoolExecutor
+                row_readiness = x.notna().mean(axis=1).to_numpy(dtype=float)
+                row_non_missing = x.notna().sum(axis=1).to_numpy(dtype=int)
+                feature_count_total = len(feature_names)
+                prob_cal_method = self._model_status.get("probability_calibration_method")
+                trained_until_label = self._model_status.get("trained_until") or "all-nse-pooled"
+                base_model_version = self._production_model_version()
+                model_coverage_symbols = int(
+                    self._model_status.get("training_symbol_count")
+                    or len(self._trained_symbols)
+                )
 
                 record_by_symbol = {str(row["symbol"]): row for row in current_rows}
 
@@ -3167,10 +3206,48 @@ class AllNSEMinutePredictor:
                             f"{type(exc).__name__}: {str(exc)[:240]}",
                         )
 
-                # Eight read-only workers share the loaded model. Drive persistence
-                # remains single-writer after every symbol has completed.
-                with ThreadPoolExecutor(max_workers=8, thread_name_prefix="nse-symbol-inference") as pool:
-                    inference_results = list(pool.map(infer_symbol, enumerate(feature_symbols)))
+                # Prefer one vectorized batch inference call across the entire
+                # feature matrix to avoid N*2 per-row sklearn calls and OpenMP
+                # thread contention. If the batch fails (e.g., a malformed row),
+                # fall back to per-symbol isolation so one stock never blocks others.
+                inference_results = None
+                try:
+                    batch_fn = getattr(self._model_api, "predict_raw_batch", None)
+                    if callable(batch_fn) and getattr(self._classifier, "_ms", None) is not None:
+                        raw_probs, pred_returns = batch_fn(x)
+                    else:
+                        raw_probs = self._classifier.predict_proba(x)[:, 1]
+                        pred_returns = self._regressor.predict(x)
+                    raw_probs = np.clip(np.asarray(raw_probs, dtype=float), 0.0, 1.0)
+                    pred_returns = np.asarray(pred_returns, dtype=float)
+                    if len(raw_probs) == len(feature_symbols) and len(pred_returns) == len(feature_symbols):
+                        batch_cal = getattr(self._model_api, "calibrate_probabilities", None)
+                        if callable(batch_cal):
+                            cal_probs = np.asarray(batch_cal(raw_probs), dtype=float)
+                        else:
+                            cal_probs = np.array(
+                                [_model_calibrate_probability(self._model_api, float(p)) for p in raw_probs],
+                                dtype=float,
+                            )
+                        inference_results = [
+                            (
+                                idx,
+                                symbol,
+                                float(cal_probs[idx]),
+                                float(raw_probs[idx]),
+                                float(pred_returns[idx]),
+                                None,
+                            )
+                            for idx, symbol in enumerate(feature_symbols)
+                        ]
+                except Exception:
+                    inference_results = None
+
+                if inference_results is None:
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="nse-symbol-inference") as pool:
+                        inference_results = list(pool.map(infer_symbol, enumerate(feature_symbols)))
 
                 for idx, symbol, probability, raw_probability, predicted_return, inference_error in inference_results:
                     row = record_by_symbol[symbol]
@@ -3189,7 +3266,7 @@ class AllNSEMinutePredictor:
                     expected_return = (
                         predicted_return if np.isfinite(predicted_return) else None
                     )
-                    readiness = float(x.iloc[idx].notna().mean())
+                    readiness = float(row_readiness[idx])
                     # The model's minutes_to_close feature is measured from the CLOSED decision bar (exact 5-minute
                     # grid). The quote observation time jitters by up to a minute, so measuring the stored horizon from
                     # it printed 339/334/329 beside a model that saw 340/335/330. Use the bar when the row has one.
@@ -3206,9 +3283,6 @@ class AllNSEMinutePredictor:
                             "error": "No forward session-close target remains at/after 15:30 IST",
                         })
                         continue
-                    buy_threshold, sell_threshold = _model_signal_thresholds(
-                        self._model_api
-                    )
                     _, proposed_signal = _signal(
                         probability, readiness, buy_threshold, sell_threshold
                     )
@@ -3260,9 +3334,7 @@ class AllNSEMinutePredictor:
                             "buy": buy_threshold,
                             "sell": sell_threshold,
                         },
-                        "probability_calibration_applied": bool(
-                            self._model_status.get("probability_calibration_method")
-                        ),
+                        "probability_calibration_applied": bool(prob_cal_method),
                         "expected_return_session_close": expected_return,
                         "confidence": (
                             "HIGH" if abs(probability - 0.5) >= 0.25
@@ -3271,24 +3343,20 @@ class AllNSEMinutePredictor:
                         ),
                         "model_family": "logistic_regression+ridge",
                         "model_target": TARGET_NAME,
-                        "model_coverage_symbols": int(
-                            self._model_status.get("training_symbol_count")
-                            or len(self._trained_symbols)
-                        ),
-                        "feature_count": len(_model_feature_names(self._model_api)),
-                        "non_missing_feature_count": int(x.iloc[idx].notna().sum()),
+                        "model_coverage_symbols": model_coverage_symbols,
+                        "feature_count": feature_count_total,
+                        "non_missing_feature_count": int(row_non_missing[idx]),
                         "data_readiness_score": readiness if np.isfinite(readiness) else None,
                         "data_limited": data_limited,
                         "forecast_target_timestamp_utc": target.tz_convert("UTC").isoformat(),
                         "signal_horizon_end": target.isoformat(),
                         "forecast_key": (
                             f"{symbol}|{decision_ts.tz_convert('UTC').isoformat()}|{HORIZON_NAME}|"
-                            f"{self._model_status.get('trained_until') or 'all-nse-pooled'}"
+                            f"{trained_until_label}"
                         ),
                         "error": None,
                     })
 
-                    base_model_version = self._production_model_version()
                     readiness_segment = (
                         "READINESS_UNKNOWN" if not np.isfinite(readiness)
                         else "READINESS_LOW" if data_limited

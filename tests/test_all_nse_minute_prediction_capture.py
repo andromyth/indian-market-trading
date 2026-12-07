@@ -1784,3 +1784,108 @@ def test_no_closed_decision_bar_is_warmup_not_feature_error(tmp_path, monkeypatc
     assert result["prediction_status_counts"].get("FEATURE_BUILD_ERROR", 0) == 0
     assert result["prediction_status_counts"].get("WARMING_HISTORY") == 1
     assert "decision_timestamp" not in seen
+
+
+def test_run_for_capture_hoists_thresholds_batches_inference_and_reuses_market_features(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import all_nse_minute_prediction_capture as capture
+    import prediction_universe
+
+    minute = pd.Timestamp("2026-10-21 10:20:00", tz=IST)
+    idx = pd.date_range(end=minute, periods=13, freq="5min", tz=IST, name="Datetime")
+    syms = ["AAA", "BBB", "CCC"]
+    roster = syms + [f"X{i:03d}" for i in range(497)]
+    monkeypatch.setattr(prediction_universe, "authoritative_roster", lambda: roster)
+    monkeypatch.setattr(
+        "persistent_store.GoogleDriveStore",
+        lambda: SimpleNamespace(
+            upload_or_update=lambda local_path, remote, mime_type="application/octet-stream": {
+                "status": "OK", "remote_path": remote,
+            }
+        ),
+    )
+
+    predictor = capture.AllNSEMinutePredictor(tmp_path)
+    predictor._load_completed_fno_context = lambda _minute: ({}, "UNAVAILABLE", None)
+    predictor._trained_symbols = set(syms)
+    predictor._model_status = {"manifest_sha256_match": True, "training_symbol_count": 3}
+    predictor._history = {
+        sym: pd.DataFrame(
+            {"Open": 100.0 + i, "High": 102.0 + i, "Low": 99.0 + i, "Close": 101.0 + i, "Volume": 1000.0},
+            index=idx,
+        )
+        for i, sym in enumerate(syms)
+    }
+    predictor._market_history = pd.DataFrame(
+        {"Open": 24000.0, "High": 24010.0, "Low": 23990.0, "Close": 24005.0, "Volume": 0.0},
+        index=idx,
+    )
+
+    counts = {"thresholds": 0, "prepare_mkt": 0, "latest_features": 0, "batch_proba": 0, "batch_reg": 0}
+
+    def fake_thresholds():
+        counts["thresholds"] += 1
+        return 0.60, 0.40
+
+    def fake_prepare_market(mkt_df):
+        counts["prepare_mkt"] += 1
+        return {"prepared": len(mkt_df)}
+
+    def fake_latest_features(price_df, market_df=None, fno=None, decision_timestamp=None,
+                             feature_names=None, prepared_market_features=None):
+        counts["latest_features"] += 1
+        assert prepared_market_features == {"prepared": len(idx)}
+        return {"f1": float(price_df["Close"].iloc[-1])}
+
+    def fake_predict_proba(frame):
+        counts["batch_proba"] += 1
+        return np.tile([0.3, 0.7], (len(frame), 1))
+
+    def fake_predict_reg(frame):
+        counts["batch_reg"] += 1
+        return np.full(len(frame), 0.015)
+
+    predictor._model_api = SimpleNamespace(
+        FEATURES=["f1"],
+        active_feature_names=lambda: ["f1"],
+        signal_thresholds=fake_thresholds,
+        prepare_market_features=fake_prepare_market,
+        _latest_features=fake_latest_features,
+    )
+    predictor._classifier = SimpleNamespace(predict_proba=fake_predict_proba)
+    predictor._regressor = SimpleNamespace(predict=fake_predict_reg)
+
+    snapshot_dir = tmp_path / "all_universe_minute_snapshots"
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([
+        {
+            "symbol": sym,
+            "instrument_code": f"NSE_{i+1}",
+            "cycle_minute_ist": minute.isoformat(),
+            "quote_status": "PASS",
+            "actual_observed_price": 101.0 + i,
+            "quote_observed_at_ist": (minute + pd.Timedelta(seconds=10)).isoformat(),
+            "day_volume": 10000,
+        }
+        for i, sym in enumerate(syms)
+    ]).to_parquet(snapshot_dir / f"snapshot_{minute:%Y%m%d_%H%M}.parquet", index=False)
+
+    res = predictor.run_for_capture(
+        {
+            "cycle_minute_ist": minute.isoformat(),
+            "status": "STORED",
+            "snapshot_persisted": True,
+            "expected_symbol_count": 500,
+            "row_count": len(syms),
+            "snapshot_drive_path": f"production_data/all_universe_minute_snapshots/{minute:%Y/%m/%d}/snapshot_{minute:%Y%m%d_%H%M}.parquet",
+        },
+        worker_root=tmp_path,
+        drive_only=True,
+    )
+    assert res["status"] == "STORED"
+    assert res["prediction_count"] == 3
+    assert counts["thresholds"] == 1
+    assert counts["prepare_mkt"] == 1
+    assert counts["latest_features"] == 3
+    assert counts["batch_proba"] == 1
+    assert counts["batch_reg"] == 1

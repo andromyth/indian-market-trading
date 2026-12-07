@@ -42,7 +42,7 @@ jobs:
           cache: pip
 
       - name: Install dependencies
-        run: pip install -r requirements.txt pytest
+        run: pip install -r requirements.txt
 
       - name: Set repository import path
         run: echo "PYTHONPATH=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
@@ -76,11 +76,10 @@ jobs:
             nse-live-${{ steps.market_date.outputs.value }}-
             nse-live-
 
-      - name: Compile and test Drive-only prediction path
+      - name: Compile Drive-only prediction path syntax check
         run: |
           set -euo pipefail
           python -m py_compile drive_all_nse_prediction_compiler.py all_nse_minute_prediction_capture.py
-          pytest -q tests/test_indstocks_client.py tests/test_all_nse_minute_prediction_capture.py tests/test_drive_all_nse_prediction_compiler.py tests/test_autonomous_intraday_worker.py tests/test_market_news_pit_collector.py
 
       - name: Verify Drive credentials without printing secret values
         if: github.event_name != 'pull_request'

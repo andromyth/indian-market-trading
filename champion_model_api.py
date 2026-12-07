@@ -30,9 +30,11 @@ import features_5m_v2 as F2
 
 FEATURES = list(FEATURES_5M)
 _LOCK = threading.Lock()
+_POLICY_LOCK = threading.Lock()
 _CFG: dict[str, Any] = {"store": None, "session_dates": lambda: [], "holidays": frozenset(), "now": None, "ledger": lambda: pd.DataFrame(columns=D.LEDGER_COLS),
                         "max_lag": 1, "recheck_seconds": 120.0}
-_STATE: dict[str, Any] = {"stamp": None, "champion": None, "bundle": None, "error": "not configured", "checked": 0.0, "served_stamp": None}
+_STATE: dict[str, Any] = {"stamp": None, "champion": None, "bundle": None, "error": "not configured", "checked": 0.0, "served_stamp": None,
+                          "policy": None, "policy_checked": 0.0, "policy_stamp": None, "policy_day": None}
 _NEVER = (1.01, -0.01)           # thresholds that cannot fire: BUY needs p >= 1.01, SELL needs p <= -0.01
 
 
@@ -47,7 +49,8 @@ def configure(store, session_dates=None, ledger=None, max_lag_sessions: int = 1,
         _CFG["session_dates"] = session_dates
     _CFG["ledger"] = ledger if ledger is not None else (lambda: D.read_ledger(store))
     with _LOCK:
-        _STATE.update(stamp=None, champion=None, bundle=None, error="not loaded", checked=0.0)
+        _STATE.update(stamp=None, champion=None, bundle=None, error="not loaded", checked=0.0,
+                      policy=None, policy_checked=0.0, policy_stamp=None, policy_day=None)
 
 
 def _refresh(force: bool = False) -> None:
@@ -64,7 +67,8 @@ def _refresh(force: bool = False) -> None:
         if not force and stamp == _STATE["stamp"] and _STATE["bundle"] is not None:
             return                                           # nothing changed: keep the verified bundle in memory
         champ, bundle, err = D.load_champion_bundle(store)
-        _STATE.update(stamp=stamp, champion=champ, bundle=bundle, error=err)
+        _STATE.update(stamp=stamp, champion=champ, bundle=bundle, error=err,
+                      policy=None, policy_checked=0.0, policy_stamp=None, policy_day=None)
 
 
 def champion_changed() -> bool:
@@ -96,11 +100,49 @@ def expected_sessions(trained_through: str) -> list[str]:
 
 def serving_policy() -> dict:
     _refresh()
-    if _STATE["champion"] is None:
-        return D._hold_policy(_STATE["error"] or "unavailable")
-    champ = _STATE["champion"]
-    dates = sorted(set(expected_sessions(champ["trained_through"])) | {str(d) for d in _CFG["session_dates"]()})
-    return D.serving_policy(champ, dates, _CFG["ledger"](), _CFG["max_lag"])
+    with _LOCK:
+        champ = _STATE["champion"]
+        stamp = _STATE["stamp"]
+        err = _STATE["error"]
+    if champ is None:
+        return D._hold_policy(err or "unavailable")
+    now_ist = _CFG["now"]() if _CFG["now"] else pd.Timestamp.now(tz="Asia/Kolkata")
+    today = pd.Timestamp(now_ist).date()
+    recheck = float(_CFG.get("recheck_seconds") or 0.0)
+    now_mono = time.monotonic()
+    with _LOCK:
+        cached = _STATE.get("policy")
+        if (
+            cached is not None
+            and recheck > 0.0
+            and _STATE.get("policy_stamp") == stamp
+            and _STATE.get("policy_day") == today
+            and (now_mono - float(_STATE.get("policy_checked") or 0.0)) < recheck
+        ):
+            return cached
+    with _POLICY_LOCK:
+        now_mono = time.monotonic()
+        with _LOCK:
+            champ = _STATE["champion"]
+            stamp = _STATE["stamp"]
+            err = _STATE["error"]
+            cached = _STATE.get("policy")
+            if (
+                champ is not None
+                and cached is not None
+                and recheck > 0.0
+                and _STATE.get("policy_stamp") == stamp
+                and _STATE.get("policy_day") == today
+                and (now_mono - float(_STATE.get("policy_checked") or 0.0)) < recheck
+            ):
+                return cached
+        if champ is None:
+            return D._hold_policy(err or "unavailable")
+        dates = sorted(set(expected_sessions(champ["trained_through"])) | {str(d) for d in _CFG["session_dates"]()})
+        pol = D.serving_policy(champ, dates, _CFG["ledger"](), _CFG["max_lag"])
+        with _LOCK:
+            _STATE.update(policy=pol, policy_checked=time.monotonic(), policy_stamp=stamp, policy_day=today)
+        return pol
 
 
 def serving_mode() -> str:
@@ -155,6 +197,22 @@ def _models():
     with _LOCK:
         _STATE["served_stamp"] = _STATE["stamp"]
     return _EnsembleClassifier(ms), _EnsembleRegressor(ms)
+
+
+def predict_raw_batch(X: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Run one batched raw probability + expected-return inference across all rows."""
+    _, ms = _target()
+    return P.predict_raw(ms, X[_declared(ms)].astype("float32"))
+
+
+def calibrate_probabilities(probabilities: Any) -> np.ndarray:
+    """Vectorized isotonic probability calibration matching calibrate_probability."""
+    arr = np.asarray(probabilities, dtype=float)
+    try:
+        _, ms = _target()
+        return np.asarray(apply_probability_calibration(arr, ms.get("calibration")), dtype=float)
+    except Exception:                                        # noqa: BLE001 - never take the capture down
+        return arr
 
 
 def calibrate_probability(probability: float) -> float:
@@ -231,8 +289,22 @@ def _append_horizon_cols(row: pd.Series, ms: dict) -> pd.Series:
     return row
 
 
+def prepare_market_features(market_df: pd.DataFrame | None) -> pd.DataFrame | None:
+    """Precompute benchmark features once per bar across all symbols."""
+    if market_df is None or len(market_df) == 0:
+        return None
+    _, ms = _target()
+    mdf = _norm(market_df)
+    if mdf.empty:
+        return None
+    if ms.get("feature_set") == "v2":
+        return F2.market_features_5m_v2(mdf)
+    return market_features_5m(mdf)
+
+
 def _latest_features(price_df: pd.DataFrame, market_df: pd.DataFrame | None = None, fno: dict[str, Any] | None = None,
-                     decision_timestamp: Any = None, feature_names: list[str] | None = None) -> dict[str, float]:
+                     decision_timestamp: Any = None, feature_names: list[str] | None = None,
+                     prepared_market_features: pd.DataFrame | None = None) -> dict[str, float]:
     x = _norm(price_df)
     if x.empty:
         raise ValueError("No usable intraday OHLC data")
@@ -241,14 +313,21 @@ def _latest_features(price_df: pd.DataFrame, market_df: pd.DataFrame | None = No
     x = x.loc[x.index <= ts]
     _, ms = _target()
     warm = int(ms.get("feature_warmup", DEFAULT_WARMUP))
-    mdf = _norm(market_df) if market_df is not None and len(market_df) else None
     if ms.get("feature_set") == "v2":
         ctx_cols = list(ms.get("ctx_columns") or [])
-        mkt = F2.market_features_5m_v2(mdf) if mdf is not None else None
+        if prepared_market_features is not None:
+            mkt = prepared_market_features
+        else:
+            mdf = _norm(market_df) if market_df is not None and len(market_df) else None
+            mkt = F2.market_features_5m_v2(mdf) if mdf is not None else None
         f = F2.make_features_5m_v2(x, mkt, None, warm, None, ctx_cols, True, include_open=False)
     else:
         ctx_cols = []
-        mkt = market_features_5m(mdf) if mdf is not None else None
+        if prepared_market_features is not None:
+            mkt = prepared_market_features
+        else:
+            mdf = _norm(market_df) if market_df is not None and len(market_df) else None
+            mkt = market_features_5m(mdf) if mdf is not None else None
         f = make_features_5m(x, mkt, None, warm)
     if ts not in f.index:
         raise ValueError("Feature row unavailable: the decision bar must be a closed 5-minute candle on the grid, with "

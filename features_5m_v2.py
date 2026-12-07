@@ -395,60 +395,71 @@ def make_features_5m_v2(x: pd.DataFrame, mkt: pd.DataFrame | None = None, fno_sy
     key_all = pd.Series(sess_all, index=x.index)
     key = key_all.reindex(idx)
 
-    ex = pd.DataFrame(index=idx)
+    ex_cols: dict[str, Any] = {}
     # first-30-minute return and opening range: only readable once those bars have closed
     day_open = x["Open"].astype(float).groupby(sess_all).transform("first")
     c6 = c.where(pos_all == 5).groupby(sess_all).transform("max")
     ret6 = (c6 / day_open - 1.0).reindex(idx).to_numpy()
-    ex["ret_first6b"] = np.where((pos >= 5) & gapless, ret6, np.nan)
+    ex_cols["ret_first6b"] = np.where((pos >= 5) & gapless, ret6, np.nan)
     or_hi = x["High"].astype(float).where(pos_all < 3).groupby(sess_all).transform("max").reindex(idx).to_numpy()
     or_lo = x["Low"].astype(float).where(pos_all < 3).groupby(sess_all).transform("min").reindex(idx).to_numpy()
     cc = c.reindex(idx).to_numpy()
     with np.errstate(divide="ignore", invalid="ignore"):
         orp = (cc - or_lo) / (or_hi - or_lo)
-    ex["or_pos"] = np.where((pos >= 2) & gapless & np.isfinite(orp) & ((or_hi - or_lo) > 0), np.clip(orp, -3, 4), np.nan)
+    ex_cols["or_pos"] = np.where((pos >= 2) & gapless & np.isfinite(orp) & ((or_hi - or_lo) > 0), np.clip(orp, -3, 4), np.nan)
 
     prev = _prev_session_table(x)
     pv = prev.reindex(key.to_numpy())
     blk = _daily_block(cc, pv["p_high"].to_numpy(), pv["p_low"].to_numpy(), pv["p_close"].to_numpy())
-    for k, v in blk.items():
-        ex[k] = v
+    ex_cols.update(blk)
     hi_run = x["High"].astype(float).groupby(sess_all).cummax().reindex(idx).to_numpy()
     lo_run = x["Low"].astype(float).groupby(sess_all).cummin().reindex(idx).to_numpy()
     do = day_open.reindex(idx).to_numpy()
     with np.errstate(divide="ignore", invalid="ignore"):
-        ex["range_so_far_pct"] = (hi_run - lo_run) / do
-        ex["range_vs_prev"] = ex["range_so_far_pct"].to_numpy() / ex["prev_range_pct"].to_numpy()
-    ex["range_vs_prev"] = ex["range_vs_prev"].replace([np.inf, -np.inf], np.nan).clip(upper=10)
+        range_so_far = (hi_run - lo_run) / do
+        range_vs_prev = range_so_far / ex_cols["prev_range_pct"]
+    range_vs_prev = np.where(np.isinf(range_vs_prev), np.nan, np.clip(range_vs_prev, None, 10.0))
+    ex_cols["range_so_far_pct"] = range_so_far
+    ex_cols["range_vs_prev"] = range_vs_prev
 
     # cumulative volume vs the last 3 sessions at the same bar (min 2 sessions)
     v = x["Volume"].astype(float)
     cum = v.groupby(sess_all).cumsum()
-    piv = pd.DataFrame({"s": sess_all, "p": pos_all, "cv": cum.to_numpy()}).pivot_table(index="s", columns="p", values="cv",
-                                                                                         aggfunc="last")
-    ref = piv.shift(1).rolling(3, min_periods=2).mean()
-    refv = ref.stack().rename("ref").reset_index()
-    refmap = pd.Series(refv["ref"].to_numpy(), index=pd.MultiIndex.from_arrays([refv["s"], refv["p"]]))
-    look = pd.MultiIndex.from_arrays([key.to_numpy(), pos.astype(int)])
-    refx = refmap.reindex(look).to_numpy()
+    uniq_sess, sess_codes = np.unique(sess_all, return_inverse=True)
+    n_sess = len(uniq_sess)
+    max_pos = int(pos_all.max()) if len(pos_all) else 0
+    piv_arr = np.full((n_sess, max_pos + 1), np.nan, dtype=float)
+    piv_arr[sess_codes, pos_all] = cum.to_numpy(dtype=float)
+    ref_arr = np.full((n_sess, max_pos + 1), np.nan, dtype=float)
+    for s_idx in range(2, n_sess):
+        window = piv_arr[max(0, s_idx - 3):s_idx]
+        cnt = np.sum(np.isfinite(window), axis=0)
+        tot = np.nansum(window, axis=0)
+        valid_p = cnt >= 2
+        ref_arr[s_idx, valid_p] = tot[valid_p] / cnt[valid_p]
+    sess_idx_map = {s: i for i, s in enumerate(uniq_sess)}
+    key_codes = np.fromiter((sess_idx_map[s] for s in key.to_numpy()), dtype=int, count=len(key))
+    pos_int = pos.astype(int)
+    refx = np.where(pos_int <= max_pos, ref_arr[key_codes, np.clip(pos_int, 0, max_pos)], np.nan)
     cvx = cum.reindex(idx).to_numpy()
     with np.errstate(divide="ignore", invalid="ignore"):
         cvr = cvx / refx
-    ex["cum_vol_ratio"] = np.where(gapless & np.isfinite(cvr) & (refx > 0), np.clip(cvr, 0, 10), np.nan)
+    ex_cols["cum_vol_ratio"] = np.where(gapless & np.isfinite(cvr) & (refx > 0), np.clip(cvr, 0, 10), np.nan)
 
-    ex["dow_sin"], ex["dow_cos"] = _dow(idx)
+    ex_cols["dow_sin"], ex_cols["dow_cos"] = _dow(idx)
     vol12 = base["vol_12b"].to_numpy(float)
-    sig = _sigma_bar(vol12, ex["prev_range_pct"].to_numpy(float))
-    ex["exp_move_to_close"] = exp_move(sig, base["minutes_to_close"].to_numpy(float))
+    sig = _sigma_bar(vol12, np.asarray(ex_cols["prev_range_pct"], float))
+    ex_cols["exp_move_to_close"] = exp_move(sig, base["minutes_to_close"].to_numpy(float))
 
     if mkt is not None and "mkt_pc_ret" in getattr(mkt, "columns", []):
         mpc = mkt["mkt_pc_ret"].reindex(idx).to_numpy()
     else:
         mpc = np.full(len(idx), np.nan)
-    ex["mkt_pc_ret"] = mpc
-    ex["rel_pc_ret"] = ex["prev_close_ratio"].to_numpy() - mpc
+    ex_cols["mkt_pc_ret"] = mpc
+    ex_cols["rel_pc_ret"] = ex_cols["prev_close_ratio"] - mpc
+    ex = pd.DataFrame({col: ex_cols[col] for col in EXTRA_V2}, index=idx)
 
-    out = pd.concat([base, ex[EXTRA_V2]], axis=1)
+    out = pd.concat([base, ex], axis=1)
     if ctx_columns:
         out = pd.concat([out, ctx_asof(idx, ctx_sym, ctx_columns, exact=ctx_exact)], axis=1)
 

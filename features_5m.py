@@ -189,32 +189,32 @@ def make_features_5m(x: pd.DataFrame, mkt: pd.DataFrame | None = None,
     sess, pos, valid, contig = _session_info(idx, warmup)
     g = lambda s: s.groupby(sess)  # noqa: E731
 
-    f = pd.DataFrame(index=idx)
+    cols: dict[str, Any] = {}
     for n in (1, 3, 6, 12):
-        f[f"ret_{n}b"] = c.pct_change(n, fill_method=None)
-    f["rsi6b"], f["rsi12b"] = _rsi(c, 6), _rsi(c, 12)
+        cols[f"ret_{n}b"] = c.pct_change(n, fill_method=None)
+    cols["rsi6b"], cols["rsi12b"] = _rsi(c, 6), _rsi(c, 12)
     pc = c.shift(1)
-    tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
-    f["atr12b_pct"] = tr.rolling(WIN).mean() / c
+    tr = np.fmax(np.fmax(h.to_numpy() - l.to_numpy(), np.abs(h.to_numpy() - pc.to_numpy())), np.abs(l.to_numpy() - pc.to_numpy()))
+    cols["atr12b_pct"] = pd.Series(tr, index=idx).rolling(WIN).mean().to_numpy() / c.to_numpy()
     for n in (6, 12):
-        f[f"ma{n}_ratio"] = c / c.rolling(n).mean() - 1
+        cols[f"ma{n}_ratio"] = c / c.rolling(n).mean() - 1
     r1 = c.pct_change(fill_method=None)
-    f["vol_6b"], f["vol_12b"] = r1.rolling(6).std(), r1.rolling(WIN).std()
-    f["session_return"] = c / g(o).transform("first") - 1
-    f["day_high_ratio"] = c / g(h).cummax() - 1
-    f["day_low_ratio"] = c / g(l).cummin() - 1
+    cols["vol_6b"], cols["vol_12b"] = r1.rolling(6).std(), r1.rolling(WIN).std()
+    cols["session_return"] = c / g(o).transform("first") - 1
+    cols["day_high_ratio"] = c / g(h).cummax() - 1
+    cols["day_low_ratio"] = c / g(l).cummin() - 1
     pv = (h + l + c) / 3.0 * v
-    f["vwap_ratio"] = c / (g(pv).cumsum() / g(v).cumsum()) - 1
-    f["range_pct"], f["body_pct"] = (h - l) / c, (c - o) / o
+    cols["vwap_ratio"] = c / (g(pv).cumsum() / g(v).cumsum()) - 1
+    cols["range_pct"], cols["body_pct"] = (h - l) / c, (c - o) / o
     vm = v.rolling(WIN).mean()
-    f["volume_ratio_12"] = v / vm
-    f["volume_z12"] = (v - vm) / v.rolling(WIN).std()
-    f["volume_trend"] = v.rolling(3).mean() / vm - 1
-    f["ret_accel"] = f["ret_1b"] - f["ret_6b"] / 6.0
+    cols["volume_ratio_12"] = v / vm
+    cols["volume_z12"] = (v - vm) / v.rolling(WIN).std()
+    cols["volume_trend"] = v.rolling(3).mean() / vm - 1
+    cols["ret_accel"] = cols["ret_1b"] - cols["ret_6b"] / 6.0
     clock = idx.hour * 60 + idx.minute
     ang = 2 * np.pi * np.clip(clock - OPEN_MIN, 0, 375) / 375.0
-    f["tod_sin"], f["tod_cos"] = np.sin(ang), np.cos(ang)
-    f["minutes_to_close"] = np.clip(CLOSE_MIN - clock, 0, None).astype(float)
+    cols["tod_sin"], cols["tod_cos"] = np.sin(ang), np.cos(ang)
+    cols["minutes_to_close"] = np.clip(CLOSE_MIN - clock, 0, None).astype(float)
 
     # Daily context known at the open: overnight gap and the previous session's return.
     day_open = o.groupby(sess).first()
@@ -223,24 +223,24 @@ def make_features_5m(x: pd.DataFrame, mkt: pd.DataFrame | None = None,
     gap = (day_open / day_close.shift(1) - 1).mask(stale)
     prev_ret = day_close.pct_change(fill_method=None).shift(1).mask(stale)
     key = pd.Series(sess, index=idx)
-    f["gap_pct"] = key.map(gap).to_numpy()
-    f["prev_day_ret"] = key.map(prev_ret).to_numpy()
-    f["log_price"] = np.log1p(c.clip(lower=0))
+    cols["gap_pct"] = key.map(gap).to_numpy()
+    cols["prev_day_ret"] = key.map(prev_ret).to_numpy()
+    cols["log_price"] = np.log1p(c.clip(lower=0))
 
     if mkt is not None and len(mkt):
         mf = mkt.reindex(idx)
     else:
         mf = pd.DataFrame(np.nan, index=idx, columns=["mkt_ret_1b", "mkt_ret_3b", "mkt_ret_6b", "mkt_ret_12b", "mkt_vol_12b"])
     for col in mf.columns:
-        f[col] = mf[col].to_numpy()
+        cols[col] = mf[col].to_numpy()
     for n in (1, 3, 6, 12):
-        f[f"rel_ret_{n}b"] = f[f"ret_{n}b"] - f[f"mkt_ret_{n}b"]
+        cols[f"rel_ret_{n}b"] = cols[f"ret_{n}b"] - cols[f"mkt_ret_{n}b"]
 
     fn = _fno_asof(idx, fno_sym)
     for col in FNO_COLS + ["fno_available"]:
-        f[col] = fn[col].to_numpy()
+        cols[col] = fn[col].to_numpy()
 
-    f = _mask_windows(f[FEATURES_5M].copy(), pos, contig)
+    f = _mask_windows(pd.DataFrame({col: cols[col] for col in FEATURES_5M}, index=idx), pos, contig)
     f = f.loc[valid & (clock <= CLOSE_MIN - 5)]
     return f.replace([np.inf, -np.inf], np.nan)
 

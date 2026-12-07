@@ -114,9 +114,9 @@ secrets_arg="$(IFS=,; echo "${secret_mappings[*]}")"
 # Cloud Run is the only INDstocks token owner and always uses TOTP.
 INDSTOCKS_AUTH_MODE="totp"
 
-# Cloud Scheduler calls /tick during the NSE session. Request-based billing and
-# min-instances=0 let Cloud Run scale down overnight/weekends instead of charging
-# for always-allocated CPU when the market is closed.
+# Cloud Scheduler calls /tick during the NSE session. min-instances=1 keeps the
+# singleton INDstocks token, 500-symbol 5m history cache, and champion bundle warm
+# across 5-minute ticks instead of paying cold-start history seeding mid-session.
 gcloud run deploy "$SERVICE_NAME" \
   --project "$PROJECT_ID" \
   --region "$REGION" \
@@ -125,14 +125,14 @@ gcloud run deploy "$SERVICE_NAME" \
   --port 8080 \
   --cpu 2 \
   --memory 8Gi \
-  --min 0 \
+  --min 1 \
   --max 1 \
   --no-cpu-throttling \
   --cpu-boost \
   --concurrency 1 \
   --timeout 900 \
   --no-allow-unauthenticated \
-  --set-env-vars "INDSTOCKS_AUTH_MODE=${INDSTOCKS_AUTH_MODE},AUTONOMOUS_INTRADAY_ROOT=/tmp/autonomous_intraday,AUTONOMOUS_INTRADAY_MAX_STOCKS=5,AUTONOMOUS_INTRADAY_INTERVAL_SECONDS=300,ALL_NSE_CAPTURE_WORKERS=8,ALL_NSE_CAPTURE_GRACE_MINUTES=3,ALL_NSE_BACKLOG_DRAIN=1,ALL_NSE_BACKLOG_MAX_SLOTS=12,ALL_NSE_BACKLOG_DEADLINE_SECONDS=90,ALL_NSE_TICK_LEASE=0,QUANT_TIMEFRAME_DIAGNOSTICS=1" \
+  --set-env-vars "INDSTOCKS_AUTH_MODE=${INDSTOCKS_AUTH_MODE},AUTONOMOUS_INTRADAY_ROOT=/tmp/autonomous_intraday,AUTONOMOUS_INTRADAY_MAX_STOCKS=5,AUTONOMOUS_INTRADAY_INTERVAL_SECONDS=300,ALL_NSE_CAPTURE_WORKERS=1,ALL_NSE_CAPTURE_GRACE_MINUTES=4,ALL_NSE_TICK_BUDGET_SECONDS=240,ALL_NSE_IN_WORKER_PREDICTION=1,ALL_NSE_IN_WORKER_PREDICTION_DEADLINE_SECONDS=180,ALL_NSE_BACKLOG_DRAIN=1,ALL_NSE_BACKLOG_MAX_SLOTS=12,ALL_NSE_BACKLOG_DEADLINE_SECONDS=90,ALL_NSE_TICK_LEASE=0,QUANT_TIMEFRAME_DIAGNOSTICS=1" \
   --set-secrets "$secrets_arg"
 
 SERVICE_URL="$(gcloud run services describe "$SERVICE_NAME" \

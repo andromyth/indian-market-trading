@@ -120,3 +120,108 @@ def test_champion_api_respects_legacy_switch(tmp_path, monkeypatch):
     predictor = _predictor(tmp_path)
     monkeypatch.setenv("ALL_NSE_MODEL_API", "legacy")
     assert predictor._champion_api() is None
+
+
+def test_champion_api_caches_serving_policy_and_matches_batch_and_prepared_market(tmp_path):
+    import numpy as np
+    import champion_model_api as api
+    import daily_cycle as D
+    import features_5m_v2 as F2
+    import pretrain_pipeline as P
+
+    idx = pd.date_range("2026-12-03 09:20", periods=75, freq="5min", tz=IST)
+    for day in ("2026-12-04", "2026-12-05", "2026-12-07"):
+        idx = idx.append(pd.date_range(f"{day} 09:20", periods=75, freq="5min", tz=IST))
+    rng = np.random.default_rng(7)
+    close = 100.0 + rng.normal(0.0, 0.2, size=len(idx)).cumsum()
+    sym_df = pd.DataFrame({
+        "Open": close - 0.1,
+        "High": close + 0.3,
+        "Low": close - 0.3,
+        "Close": close,
+        "Volume": rng.integers(1000, 10000, size=len(idx)).astype(float),
+    }, index=idx)
+    mkt_df = pd.DataFrame({
+        "Open": 24000.0 + rng.normal(0.0, 1.0, size=len(idx)).cumsum(),
+        "High": 24010.0 + rng.normal(0.0, 1.0, size=len(idx)).cumsum(),
+        "Low": 23990.0 + rng.normal(0.0, 1.0, size=len(idx)).cumsum(),
+        "Close": 24000.0 + rng.normal(0.0, 1.0, size=len(idx)).cumsum(),
+        "Volume": np.zeros(len(idx)),
+    }, index=idx)
+
+    X_train = pd.DataFrame(rng.normal(size=(400, len(F2.FEATURES_5M_V2))), columns=F2.FEATURES_5M_V2).astype("float32")
+    y_train = (rng.normal(size=400) > 0).astype(int)
+    fr_train = rng.normal(size=400) * 0.01
+    models = P.fit_models(X_train, y_train, fr_train, np.ones(len(X_train)), seed=11)
+    bundle = {
+        "close": {
+            **models,
+            "features": list(F2.FEATURES_5M_V2),
+            "feature_set": "v2",
+            "feature_warmup": 12,
+            "ctx_columns": [],
+            "calibration": {"method": "isotonic", "x": [0.1, 0.5, 0.9], "y": [0.2, 0.5, 0.8]},
+        }
+    }
+    champ = {
+        "version": "v-test",
+        "trained_through": "2026-12-06",
+        "bundle_path": "bundle.joblib",
+        "bundle_sha256": "abc",
+        "horizons": {
+            "close": {
+                "active": True,
+                "pass_streak": 3,
+                "verdict": "PASS",
+                "thresholds": {"buy_p": 0.62, "sell_p": 0.38, "min_edge": 0.001},
+            }
+        },
+    }
+
+    class _FakeStore:
+        def stamp(self, rel):
+            return "stamp-1"
+
+    store = _FakeStore()
+    ledger_calls = {"count": 0}
+
+    def fake_ledger():
+        ledger_calls["count"] += 1
+        return pd.DataFrame(columns=D.LEDGER_COLS)
+
+    api.configure(
+        store,
+        session_dates=lambda: ["2026-12-06"],
+        ledger=fake_ledger,
+        max_lag_sessions=2,
+        recheck_seconds=120.0,
+        now=lambda: pd.Timestamp("2026-12-07 11:00", tz=IST),
+    )
+    api._STATE.update(stamp="stamp-1", champion=champ, bundle=bundle, error=None, checked=1e18)
+
+    try:
+        # Calling signal_thresholds 50 times must only query the ledger once.
+        for _ in range(50):
+            assert api.signal_thresholds() == (0.62, 0.38)
+        assert ledger_calls["count"] == 1
+
+        ts = idx[-2]
+        prepared = api.prepare_market_features(mkt_df)
+        f_direct = api._latest_features(sym_df, market_df=mkt_df, decision_timestamp=ts)
+        f_cached = api._latest_features(sym_df, market_df=mkt_df, decision_timestamp=ts, prepared_market_features=prepared)
+        assert set(f_direct) == set(f_cached)
+        for key in f_direct:
+            if pd.isna(f_direct[key]):
+                assert pd.isna(f_cached[key])
+            else:
+                assert f_direct[key] == pytest.approx(f_cached[key], rel=1e-12, abs=1e-12)
+
+        clf, reg = api._models()
+        batch_df = pd.DataFrame([f_direct, f_cached], columns=F2.FEATURES_5M_V2)
+        p_raw_batch, er_batch = api.predict_raw_batch(batch_df)
+        p_cal_batch = api.calibrate_probabilities(p_raw_batch)
+        assert p_raw_batch[0] == pytest.approx(float(clf.predict_proba(batch_df.iloc[[0]])[0, 1]), rel=1e-6)
+        assert er_batch[0] == pytest.approx(float(reg.predict(batch_df.iloc[[0]])[0]), rel=1e-6)
+        assert p_cal_batch[0] == pytest.approx(api.calibrate_probability(float(p_raw_batch[0])), rel=1e-12)
+    finally:
+        api.configure(None)

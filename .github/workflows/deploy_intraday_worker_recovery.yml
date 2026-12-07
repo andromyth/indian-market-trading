@@ -127,8 +127,8 @@ jobs:
           set -euo pipefail
           FLAG="${{ github.event.inputs.in_worker_prediction }}"
           if [[ -z "$FLAG" ]]; then
-            # push deployments keep the previous, safe delegation behaviour
-            FLAG="0"
+            # push deployments also run same-slot inference in-worker to stay within the 5m slot
+            FLAG="1"
           fi
           case "$FLAG" in
             1|0) ;;
@@ -162,7 +162,7 @@ jobs:
             --no-allow-unauthenticated \
             --no-traffic \
             --tag=preflight5m \
-            --update-env-vars "INDSTOCKS_AUTH_MODE=totp,AUTONOMOUS_INTRADAY_ROOT=/tmp/autonomous_intraday,AUTONOMOUS_INTRADAY_MAX_STOCKS=5,AUTONOMOUS_INTRADAY_INTERVAL_SECONDS=300,ALL_NSE_CAPTURE_WORKERS=8,ALL_NSE_CAPTURE_GRACE_MINUTES=4,ALL_NSE_TICK_BUDGET_SECONDS=240,ALL_NSE_BACKLOG_DRAIN=1,ALL_NSE_BACKLOG_MAX_SLOTS=6,ALL_NSE_BACKLOG_DEADLINE_SECONDS=120,ALL_NSE_TICK_LEASE=0,QUANT_TIMEFRAME_DIAGNOSTICS=1,ALL_NSE_IN_WORKER_PREDICTION=${ALL_NSE_IN_WORKER_PREDICTION_FLAG},ALL_NSE_IN_WORKER_PREDICTION_DEADLINE_SECONDS=120" \
+            --update-env-vars "INDSTOCKS_AUTH_MODE=totp,AUTONOMOUS_INTRADAY_ROOT=/tmp/autonomous_intraday,AUTONOMOUS_INTRADAY_MAX_STOCKS=5,AUTONOMOUS_INTRADAY_INTERVAL_SECONDS=300,ALL_NSE_CAPTURE_WORKERS=1,ALL_NSE_CAPTURE_GRACE_MINUTES=4,ALL_NSE_TICK_BUDGET_SECONDS=240,ALL_NSE_BACKLOG_DRAIN=1,ALL_NSE_BACKLOG_MAX_SLOTS=6,ALL_NSE_BACKLOG_DEADLINE_SECONDS=120,ALL_NSE_TICK_LEASE=0,QUANT_TIMEFRAME_DIAGNOSTICS=1,ALL_NSE_IN_WORKER_PREDICTION=${ALL_NSE_IN_WORKER_PREDICTION_FLAG},ALL_NSE_IN_WORKER_PREDICTION_DEADLINE_SECONDS=180" \
             --update-secrets "GOOGLE_DRIVE_ROOT_ID=google-drive-root-id:latest,GDRIVE_ROOT_FOLDER_ID=google-drive-root-id:latest,GOOGLE_OAUTH_TOKEN_JSON=google-oauth-token-json:latest"
 
       - name: Validate staged five-minute model bundle with runtime credentials
