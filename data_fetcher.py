@@ -20,9 +20,19 @@ try:
     fetch_nse_bulk_symbol_history,
     fetch_index_history,
     nse_last_diagnostic,
+    resolve_symbol_alias,
 )
 except Exception:
     fetch_equity_history = fetch_intraday_1m_current = fetch_quote = nse_last_diagnostic = None
+    _FALLBACK_RENAME_MAP = {"ZOMATO": "ETERNAL", "TATAMOTORS": "TMPV"}
+
+    def resolve_symbol_alias(symbol: str) -> str:
+        raw = str(symbol or "").strip().upper()
+        for suffix in (".NS", ".BO"):
+            if raw.endswith(suffix):
+                root = raw[: -len(suffix)]
+                return f"{_FALLBACK_RENAME_MAP.get(root, root)}{suffix}"
+        return _FALLBACK_RENAME_MAP.get(raw, raw)
 
 import feedparser
 import requests
@@ -303,6 +313,7 @@ def _yahoo_chart_history(symbol: str, period: str, interval: str):
     Yahoo's chart service is used only as the non-NSE fallback. query2 is
     attempted first because some hosted environments route query1 poorly.
     """
+    symbol = resolve_symbol_alias(symbol)
     period1, period2 = _yahoo_period_bounds(period, interval)
     params = {
         "period1": period1,
@@ -374,7 +385,7 @@ def fetch_live_intraday_1m(symbol: str, days: int = 3) -> tuple[pd.DataFrame, st
     Dhan is tried first when configured, then Yahoo Finance. NSE is handled
     separately by the primary caller so its provenance remains distinct.
     """
-    ticker = str(symbol).strip().upper()
+    ticker = resolve_symbol_alias(str(symbol).strip().upper())
     if not ticker.endswith(".NS"):
         ticker = f"{ticker}.NS"
 
@@ -438,13 +449,42 @@ def fetch_yahoo_intraday_1m(symbol: str, days: int = 3) -> pd.DataFrame:
         days = max(1, min(int(days), 7))
     except Exception:
         days = 3
-    ticker = str(symbol).strip().upper()
+    ticker = resolve_symbol_alias(str(symbol).strip().upper())
     if not ticker.endswith(".NS"):
         ticker = f"{ticker}.NS"
     return _yahoo_chart_history(ticker, f"{days}d", "1m")
 def _yahoo_history(symbol: str, period: str, interval: str):
-    """Yahoo reference fallback without yfinance."""
-    return _yahoo_chart_history(symbol, period, interval)
+    """Yahoo reference fallback with yfinance backup when chart endpoint rate-limits."""
+    resolved = resolve_symbol_alias(symbol)
+    frame = _yahoo_chart_history(resolved, period, interval)
+    if frame is not None and not frame.empty:
+        return frame
+    try:
+        import yfinance as yf
+
+        iv = str(interval).lower().replace("min", "m")
+        days = _period_days(period)
+        if iv == "1m":
+            p = f"{min(days, 7)}d"
+        elif iv in {"2m", "5m", "15m", "30m", "60m", "90m", "1h"}:
+            p = f"{min(days, 60)}d"
+        else:
+            p = period
+        raw = yf.download(
+            resolved,
+            period=p,
+            interval=iv,
+            auto_adjust=False,
+            progress=False,
+            threads=False,
+            timeout=15,
+        )
+        normalized = _normalize_historical_frame(raw)
+        if not normalized.empty:
+            return normalized
+    except Exception:
+        pass
+    return pd.DataFrame()
 
 def source_diagnostics() -> dict:
     """Return safe, compact diagnostics for the most recent official NSE attempt."""
@@ -465,6 +505,7 @@ def get_historical(symbol: str, period: str = "1y", interval: str = "1d", force_
 
     The UI never makes the NSE quote endpoint a prerequisite for history.
     """
+    symbol = resolve_symbol_alias(symbol)
     is_nse = str(symbol).upper().endswith(".NS")
     root = str(symbol).upper().replace(".NS", "").replace(".BO", "")
     iv = str(interval).lower()
@@ -564,58 +605,211 @@ def get_historical(symbol: str, period: str = "1y", interval: str = "1d", force_
     return _yahoo_history(symbol, period, interval)
 
 
-def get_intraday(symbol: str, interval: str = "1m"):
-    if str(symbol).upper().endswith(".NS") and str(interval).lower() in {"1m", "1min"} and fetch_intraday_1m_current is not None:
+def broker_adapter_status() -> dict:
+    """Report whether an authenticated real-time broker adapter is configured."""
+    ind_ok = False
+    try:
+        ind_ok = bool(indstocks_configured is not None and indstocks_configured())
+    except Exception:
+        ind_ok = False
+    dhan_ok = _dhan_configured()
+    active = "INDSTOCKS" if ind_ok else ("DHAN" if dhan_ok else None)
+    return {
+        "indstocks_configured": ind_ok,
+        "dhan_configured": dhan_ok,
+        "broker_ready": ind_ok or dhan_ok,
+        "active_broker": active,
+    }
+
+
+def download_universe_histories(
+    symbols: list[str],
+    period: str = "60d",
+    interval: str = "5m",
+    *,
+    fail_on_missing: bool = True,
+) -> dict[str, pd.DataFrame]:
+    """Download historical bars for a symbol universe; fail closed on missing data."""
+    frames: dict[str, pd.DataFrame] = {}
+    missing: list[str] = []
+    for raw_symbol in symbols:
+        resolved = resolve_symbol_alias(raw_symbol)
+        ticker = resolved if resolved.startswith("^") or resolved.endswith((".NS", ".BO")) else f"{resolved}.NS"
+        df = get_historical(ticker, period=period, interval=interval)
+        if df is None or df.empty:
+            missing.append(str(raw_symbol))
+        else:
+            frames[resolved.replace(".NS", "").replace(".BO", "")] = df
+    if fail_on_missing and missing:
+        raise RuntimeError(
+            f"Missing market data download for {len(missing)} universe symbol(s): {', '.join(missing[:15])}"
+        )
+    return frames
+
+
+def get_intraday(
+    symbol: str,
+    interval: str = "1m",
+    *,
+    broker_first: bool = True,
+    allow_delayed_fallback: bool = True,
+):
+    resolved = resolve_symbol_alias(symbol)
+    is_nse = str(resolved).upper().endswith(".NS")
+    iv = str(interval).lower()
+
+    if broker_first and is_nse:
+        if indstocks_configured is not None and indstocks_historical is not None:
+            try:
+                if indstocks_configured():
+                    end_dt = dt.datetime.now(IST)
+                    start_dt = end_dt - dt.timedelta(days=5)
+                    df = indstocks_historical(resolved, start_dt, end_dt, interval=iv, max_calls=2)
+                    norm = _normalize_historical_frame(df)
+                    if not norm.empty:
+                        return norm
+            except Exception:
+                pass
+        if _dhan_configured():
+            try:
+                df = _dhan_history(resolved, "5d", interval)
+                if not df.empty:
+                    return _normalize_historical_frame(df)
+            except Exception:
+                pass
+
+    if is_nse and iv in {"1m", "1min"} and fetch_intraday_1m_current is not None:
         try:
-            nse_1m = fetch_intraday_1m_current(str(symbol).upper().replace(".NS", ""), sync_drive=False)
+            nse_1m = fetch_intraday_1m_current(str(resolved).upper().replace(".NS", ""), sync_drive=False)
             if not nse_1m.empty:
                 return _normalize_historical_frame(nse_1m)
         except Exception:
             pass
-    if _dhan_configured() and str(symbol).upper().endswith(".NS"):
+
+    if not broker_first and _dhan_configured() and is_nse:
         try:
-            df = _dhan_history(symbol, "5d", interval)
+            df = _dhan_history(resolved, "5d", interval)
             if not df.empty:
                 return _normalize_historical_frame(df)
         except Exception:
             pass
-    return _yahoo_chart_history(symbol, "5d", interval)
+
+    if not allow_delayed_fallback:
+        raise RuntimeError(
+            f"Live broker/NSE intraday bars unavailable for {resolved}; delayed Yahoo fallback disabled."
+        )
+    return _yahoo_chart_history(resolved, "5d", interval)
 
 
-def get_latest_price(symbol: str) -> float | None:
-    if str(symbol).upper().endswith(".NS") and fetch_quote is not None:
-        try:
-            quote = fetch_quote(str(symbol).upper().replace(".NS", ""))
-            value = quote.get("priceInfo", {}).get("lastPrice")
-            if value is not None:
-                return float(value)
-        except Exception:
-            pass
-    # Use the authenticated broker quote after the official NSE quote attempt.
-    if indstocks_configured is not None and indstocks_latest_price is not None:
-        try:
-            if indstocks_configured():
-                broker_price = indstocks_latest_price(symbol)
-                if broker_price is not None:
-                    return float(broker_price)
-        except Exception:
-            pass
-    if _dhan_configured() and str(symbol).upper().endswith(".NS"):
-        try:
-            cfg = DhanConfig.from_env()
-            info = resolve_equity_symbol(symbol)
-            from dhan_client import ltp
-            vals = ltp(cfg, [info["security_id"]])
-            value = vals.get(info["security_id"])
-            if value is not None:
-                return float(value)
-        except Exception:
-            pass
-    df = _yahoo_chart_history(symbol, "1d", "1m")
-    if df.empty or "Close" not in df.columns:
+def get_latest_quote_with_source(
+    symbol: str,
+    *,
+    broker_first: bool = True,
+    allow_delayed_fallback: bool = True,
+) -> dict:
+    """Fetch latest price using broker-first precedence with explicit provenance."""
+    resolved = resolve_symbol_alias(symbol)
+    is_nse = str(resolved).upper().endswith(".NS")
+    nse_error: str | None = None
+
+    def _try_brokers() -> dict | None:
+        if indstocks_configured is not None and indstocks_latest_price is not None:
+            try:
+                if indstocks_configured():
+                    broker_price = indstocks_latest_price(resolved)
+                    if broker_price is not None:
+                        return {
+                            "symbol": resolved,
+                            "price": float(broker_price),
+                            "source": "INDSTOCKS_API",
+                            "delayed": False,
+                            "broker_authenticated": True,
+                        }
+            except Exception:
+                pass
+        if _dhan_configured() and is_nse:
+            try:
+                cfg = DhanConfig.from_env()
+                info = resolve_equity_symbol(resolved)
+                from dhan_client import ltp
+                vals = ltp(cfg, [info["security_id"]])
+                value = vals.get(info["security_id"])
+                if value is not None:
+                    return {
+                        "symbol": resolved,
+                        "price": float(value),
+                        "source": "DHAN_API",
+                        "delayed": False,
+                        "broker_authenticated": True,
+                    }
+            except Exception:
+                pass
         return None
+
+    def _try_nse() -> dict | None:
+        nonlocal nse_error
+        if is_nse and fetch_quote is not None:
+            try:
+                quote = fetch_quote(str(resolved).upper().replace(".NS", ""))
+                value = quote.get("priceInfo", {}).get("lastPrice")
+                if value is not None:
+                    return {
+                        "symbol": resolved,
+                        "price": float(value),
+                        "source": "NSE_OFFICIAL_QUOTE",
+                        "delayed": False,
+                        "broker_authenticated": False,
+                    }
+            except Exception as exc:
+                nse_error = f"{type(exc).__name__}: {exc}"
+        return None
+
+    if broker_first:
+        hit = _try_brokers() or _try_nse()
+    else:
+        hit = _try_nse() or _try_brokers()
+    if hit is not None:
+        return hit
+
+    if not allow_delayed_fallback:
+        raise RuntimeError(
+            f"Live quote unavailable for {resolved} (NSE error: {nse_error or 'unavailable'}); "
+            "configure Dhan or INDstocks broker credentials for live quotes."
+        )
+
+    df = _yahoo_chart_history(resolved, "1d", "1m")
+    if df.empty or "Close" not in df.columns:
+        return {
+            "symbol": resolved,
+            "price": None,
+            "source": "UNAVAILABLE",
+            "delayed": True,
+            "broker_authenticated": False,
+            "nse_error": nse_error,
+        }
     value = pd.to_numeric(df["Close"], errors="coerce").dropna()
-    return float(value.iloc[-1]) if not value.empty else None
+    return {
+        "symbol": resolved,
+        "price": float(value.iloc[-1]) if not value.empty else None,
+        "source": "YAHOO_DELAYED_1M",
+        "delayed": True,
+        "broker_authenticated": False,
+        "nse_error": nse_error,
+    }
+
+
+def get_latest_price(
+    symbol: str,
+    *,
+    broker_first: bool = True,
+    allow_delayed_fallback: bool = True,
+) -> float | None:
+    quote = get_latest_quote_with_source(
+        symbol,
+        broker_first=broker_first,
+        allow_delayed_fallback=allow_delayed_fallback,
+    )
+    return quote.get("price")
 
 
 def benchmark_for_symbol(symbol: str) -> str:

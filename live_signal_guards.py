@@ -14,6 +14,8 @@ import pandas as pd
 IST = "Asia/Kolkata"
 MIN_LIVE_FEATURE_COVERAGE = 0.70
 MAX_LIVE_BAR_AGE_SECONDS = 5 * 60
+DEFAULT_MAX_MODEL_AGE_DAYS = 14
+DEFAULT_MAX_ONE_SIDED_FRACTION = 0.95
 
 
 def feature_coverage_fraction(frame: pd.DataFrame | None, features: Iterable[str]) -> float:
@@ -159,4 +161,125 @@ def assess_horizon_completeness(
         "status": status,
         "missing_horizons": missing,
         "reason": "Required live horizon output unavailable — " + "; ".join(details),
+    }
+
+
+def check_degenerate_probabilities(
+    probabilities: Iterable[float],
+    *,
+    min_rows: int = 5,
+    max_one_sided_fraction: float = DEFAULT_MAX_ONE_SIDED_FRACTION,
+    buy_threshold: float = 0.55,
+    sell_threshold: float = 0.45,
+    min_std: float = 1e-4,
+) -> dict[str, Any]:
+    """Block degenerate or collapsed batch probability outputs before signal emission."""
+    probs = np.asarray(list(probabilities), dtype=float)
+    if probs.size == 0:
+        return {"ok": False, "status": "EMPTY", "reason": "No probability predictions returned."}
+    if not np.all(np.isfinite(probs)):
+        return {"ok": False, "status": "NON_FINITE", "reason": "Model returned NaN or infinite probabilities."}
+    if probs.size < max(1, int(min_rows)):
+        return {
+            "ok": True,
+            "status": "PASS",
+            "reason": None,
+            "count": int(probs.size),
+            "mean": float(np.mean(probs)),
+            "std": float(np.std(probs)),
+        }
+
+    buy_frac = float((probs >= float(buy_threshold)).mean())
+    sell_frac = float((probs <= float(sell_threshold)).mean())
+    one_sided_action = max(buy_frac, sell_frac)
+    above_half = float((probs > 0.5).mean())
+    below_half = float((probs < 0.5).mean())
+    one_sided_half = max(above_half, below_half)
+    mean_p = float(np.mean(probs))
+    std_p = float(np.std(probs))
+
+    base = {
+        "count": int(probs.size),
+        "mean": mean_p,
+        "std": std_p,
+        "buy_fraction": buy_frac,
+        "sell_fraction": sell_frac,
+    }
+    if one_sided_action > float(max_one_sided_fraction):
+        return {
+            **base,
+            "ok": False,
+            "status": "DEGENERATE_ONE_SIDED",
+            "reason": (
+                f"Degenerate live probability output: {one_sided_action:.1%} of {probs.size} symbols "
+                f"exceed actionable one-sided limit ({max_one_sided_fraction:.0%})."
+            ),
+        }
+    if std_p < float(min_std):
+        return {
+            **base,
+            "ok": False,
+            "status": "DEGENERATE_COLLAPSED",
+            "reason": f"Degenerate live probability output: probability std={std_p:.6f} is collapsed.",
+        }
+    if one_sided_half > float(max_one_sided_fraction):
+        return {
+            **base,
+            "ok": False,
+            "status": "DEGENERATE_ONE_SIDED",
+            "reason": (
+                f"Degenerate live probability output: {one_sided_half:.1%} of {probs.size} symbols "
+                f"fall on one side of 0.5 (>{max_one_sided_fraction:.0%})."
+            ),
+        }
+    return {**base, "ok": True, "status": "PASS", "reason": None}
+
+
+def check_model_freshness(
+    training_end_exclusive: Any,
+    *,
+    now: Any = None,
+    max_age_days: int = DEFAULT_MAX_MODEL_AGE_DAYS,
+) -> dict[str, Any]:
+    """Ensure a model manifest's training cutoff is within ``max_age_days``."""
+    if not training_end_exclusive:
+        return {
+            "ok": False,
+            "status": "UNKNOWN_MODEL_AGE",
+            "age_days": None,
+            "max_age_days": int(max_age_days),
+            "reason": "Model manifest is missing training_end_exclusive timestamp.",
+        }
+    try:
+        end_ts = pd.Timestamp(training_end_exclusive)
+        end_ts = end_ts.tz_localize("UTC") if end_ts.tzinfo is None else end_ts.tz_convert("UTC")
+        now_ts = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+        now_ts = now_ts.tz_localize("UTC") if now_ts.tzinfo is None else now_ts.tz_convert("UTC")
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": "INVALID_MODEL_TIMESTAMP",
+            "age_days": None,
+            "max_age_days": int(max_age_days),
+            "reason": f"Invalid model training timestamp: {type(exc).__name__}: {exc}",
+        }
+
+    age_days = max(0, int((now_ts - end_ts).total_seconds() // 86400))
+    if age_days > int(max_age_days):
+        return {
+            "ok": False,
+            "status": "STALE_MODEL",
+            "age_days": age_days,
+            "max_age_days": int(max_age_days),
+            "reason": (
+                f"Model artifact is {age_days} days old (training_end_exclusive={end_ts.isoformat()}); "
+                f"maximum allowed is {int(max_age_days)} days."
+            ),
+        }
+    return {
+        "ok": True,
+        "status": "PASS",
+        "age_days": age_days,
+        "max_age_days": int(max_age_days),
+        "reason": None,
     }

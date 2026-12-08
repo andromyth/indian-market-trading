@@ -1,0 +1,10 @@
+{
+  "status": "STORED",
+  "snapshot_persisted": true,
+  "cycle_minute_ist": "2026-12-08T15:10:00+05:30",
+  "snapshot_drive_path": "fixtures/all_nse_capture/all_universe_minute_snapshots/2026/12/08/snapshot_20261208_1510.parquet",
+  "expected_symbol_count": 13,
+  "symbol_count": 13,
+  "source": "LOCAL_FIXTURE",
+  "is_fixture": true
+}

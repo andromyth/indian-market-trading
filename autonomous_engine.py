@@ -244,10 +244,15 @@ def intraday_predictions(items: list[dict[str, Any]], sync_drive: bool = True) -
             if not predictions:
                 raise RuntimeError("Certified Intraday model returned no prediction row")
             r = predictions[0]
+            horizon_min = int(r.get("horizon_minutes") or 30)
             r["prediction_status"] = "PASS"
             r["mode"] = "Intraday"
-            r["prediction_horizon"] = "30m"
-            r["model_version"] = "2026-certified-30m-137-feature"
+            r["prediction_horizon"] = str(r.get("prediction_horizon") or f"{horizon_min}m")
+            r["model_version"] = (
+                "2026-market-only-15m-fallback"
+                if r.get("model_role") == "market_only_fallback"
+                else "2026-certified-30m-137-feature"
+            )
         except Exception as exc:
             r = {
                 "prediction_status": "ERROR",
@@ -257,8 +262,9 @@ def intraday_predictions(items: list[dict[str, Any]], sync_drive: bool = True) -
             }
         if r.get("prediction_status", "PASS") == "PASS":
             r["mode"] = "Intraday"
-            r["prediction_horizon"] = "30m"
-            r["model_version"] = "2026-all-nse-intraday-multifactor-replacement"
+            r["prediction_horizon"] = str(r.get("prediction_horizon") or "30m")
+            if not r.get("model_version"):
+                r["model_version"] = "2026-all-nse-intraday-multifactor-replacement"
             append_prediction(r, sync_drive=sync_drive)
         results.append(r)
     return results

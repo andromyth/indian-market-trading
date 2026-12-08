@@ -1,0 +1,9 @@
+{
+  "status": "STORED",
+  "cycle_minute_ist": "2026-12-08T15:10:00+05:30",
+  "prediction_count": 13,
+  "model_role": "market_only_fallback",
+  "prediction_horizon": "15m",
+  "source": "LOCAL_FIXTURE",
+  "is_fixture": true
+}

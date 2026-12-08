@@ -2150,6 +2150,78 @@ def fetch_nse_bulk_symbol_history(symbol: str, start: date | datetime, end: date
 EQUITY_UNIVERSE_URL = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
 UNIVERSE_FALLBACK_TTL_SECONDS = 86400
 _SUPPORTED_UNIVERSE_SERIES = {"EQ", "BE", "BZ", "SM", "ST", "SZ", "GB", "RR"}
+# Maintained NSE corporate-action / ticker-rename map so delisted/renamed
+# tickers resolve to their active Yahoo/NSE equity symbols.
+SYMBOL_RENAME_MAP: dict[str, str] = {
+    "ZOMATO": "ETERNAL",
+    "TATAMOTORS": "TMPV",
+    "MINDTREE": "LTIM",
+    "LTI": "LTIM",
+    "HDFC": "HDFCBANK",
+    "IDFC": "IDFCFIRSTB",
+    "ADANITRANS": "ADANIENSOL",
+    "UJJIVAN": "UJJIVANSFB",
+}
+
+
+def resolve_symbol_alias(
+    symbol: str,
+    symbol_map: dict[str, str] | None = None,
+) -> str:
+    """Resolve retired/renamed NSE symbols (e.g. ZOMATO->ETERNAL, TATAMOTORS->TMPV)."""
+    raw = str(symbol or "").strip().upper()
+    suffix = ""
+    for candidate in (".NS", ".BO"):
+        if raw.endswith(candidate):
+            suffix = candidate
+            raw = raw[: -len(candidate)]
+            break
+    mapping = SYMBOL_RENAME_MAP if symbol_map is None else symbol_map
+    resolved = mapping.get(raw, raw)
+    return f"{resolved}{suffix}" if suffix else resolved
+
+
+def build_equity_universe(
+    equity_l_path: str | Path | None = None,
+    *,
+    symbol_map: dict[str, str] | None = None,
+    series_filter: set[str] | None = None,
+    force_refresh: bool = False,
+) -> pd.DataFrame:
+    """Build a canonical NSE equity universe from EQUITY_L.csv plus a symbol map."""
+    if equity_l_path is not None:
+        path = Path(equity_l_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"EQUITY_L.csv not found: {path}")
+        raw_df = pd.read_csv(path)
+    else:
+        raw_df = fetch_nse_equity_universe(force_refresh=force_refresh)
+
+    if raw_df is None or raw_df.empty:
+        raise RuntimeError("Equity universe source returned no rows.")
+
+    frame = raw_df.copy()
+    frame.columns = [str(c).strip().upper() for c in frame.columns]
+    sym_col = next((c for c in ("SYMBOL", "SYMBOL_NAME", "CH_SYMBOL", "TRADING_SYMBOL") if c in frame.columns), None)
+    if sym_col is None:
+        raise ValueError(f"EQUITY_L source has no symbol column: {list(frame.columns)}")
+
+    frame["ORIGINAL_SYMBOL"] = frame[sym_col].astype(str).str.strip().str.upper()
+    frame = frame.loc[
+        frame["ORIGINAL_SYMBOL"].ne("")
+        & ~frame["ORIGINAL_SYMBOL"].isin({"NAN", "NONE", "SYMBOL", "SCRIPCODE"})
+    ].copy()
+
+    allowed_series = {"EQ"} if series_filter is None else {str(s).strip().upper() for s in series_filter}
+    if "SERIES" in frame.columns and allowed_series:
+        frame["SERIES"] = frame["SERIES"].astype(str).str.strip().str.upper()
+        frame = frame.loc[frame["SERIES"].isin(allowed_series) | frame["SERIES"].eq("")].copy()
+
+    mapping = SYMBOL_RENAME_MAP if symbol_map is None else symbol_map
+    frame["SYMBOL"] = frame["ORIGINAL_SYMBOL"].map(lambda s: mapping.get(s, s))
+    frame["RENAMED"] = frame["SYMBOL"].ne(frame["ORIGINAL_SYMBOL"])
+    frame = frame.sort_values(["SYMBOL", "RENAMED"], kind="stable").drop_duplicates("SYMBOL", keep="first")
+    return frame.reset_index(drop=True)
 
 
 def _indstocks_equity_universe_fallback() -> pd.DataFrame:

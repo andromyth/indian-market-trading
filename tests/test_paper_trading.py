@@ -1444,3 +1444,61 @@ def test_render_paper_trading_displays_intraday_slot_prediction_table(tmp_path, 
         intraday_slot_prediction_loader=_boom_loader,
     )
     assert any("Per-slot predictions unavailable (ERROR)" in w and "drive timeout" in w for w in fake_st_err.warnings)
+
+
+def test_friction_entry_filter_computes_break_even_and_blocks_insufficient_edge(tmp_path, monkeypatch):
+    friction = paper.estimate_round_trip_friction_bps(
+        "INTRADAY", turnover=20_000.0, brokerage_bps=10.0, slippage_bps=5.0
+    )
+    assert 35.0 <= friction["total_friction_bps"] <= 38.0
+    assert 0.0035 <= friction["break_even_return"] <= 0.0038
+
+    blocked_eval = paper.evaluate_friction_entry_filter(
+        0.0010, side="BUY", segment="INTRADAY", turnover=20_000.0, brokerage_bps=10.0, slippage_bps=5.0
+    )
+    assert blocked_eval["passed"] is False
+
+    passed_eval = paper.evaluate_friction_entry_filter(
+        -0.0050, side="SELL", segment="INTRADAY", turnover=20_000.0, brokerage_bps=10.0, slippage_bps=5.0
+    )
+    assert passed_eval["passed"] is True
+    assert passed_eval["net_expected_return"] > 0.0
+
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper_friction.sqlite3"))
+    paper.init_db()
+    paper.create_account(100_000.0, fee_bps=10.0, slippage_bps=5.0)
+    account = paper.get_account()
+
+    with pytest.raises(ValueError, match="friction filter"):
+        paper.place_order(
+            "BPCL",
+            "BUY",
+            10,
+            300.0,
+            account,
+            segment="INTRADAY",
+            prediction={"signal": "BUY", "expected_return": 0.0010},
+            enforce_friction_filter=True,
+        )
+
+    fill = paper.place_order(
+        "BPCL",
+        "BUY",
+        10,
+        300.0,
+        account,
+        segment="INTRADAY",
+        prediction={"signal": "BUY", "expected_return": 0.0050},
+        enforce_friction_filter=True,
+        quote_timestamp="2026-12-08T14:35:00+05:30",
+        bar_completed=True,
+    )
+    assert fill["symbol"] == "BPCL"
+    assert fill["quote_timestamp"] == "2026-12-08T14:35:00+05:30"
+    assert fill["bar_completed"] is True
+
+    strict_3x = paper.evaluate_friction_entry_filter(
+        0.0050, side="BUY", segment="INTRADAY", turnover=20_000.0, cost_multiplier=3.0
+    )
+    assert strict_3x["passed"] is False
+    assert strict_3x["required_return"] > 0.010

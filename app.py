@@ -199,6 +199,14 @@ def _cached_latest_all_nse_5m_snapshot(
     try:
         drive = persistent_drive_status()
         if not drive.get("configured") or drive.get("reachable") is False:
+            try:
+                from local_capture import load_latest_local_capture
+
+                local_payload = load_latest_local_capture()
+                if local_payload is not None:
+                    return local_payload
+            except Exception:
+                pass
             return {
                 "status": "DRIVE_UNAVAILABLE",
                 "reason": drive.get("reason") or "Google Drive is not configured or reachable.",
@@ -726,6 +734,14 @@ def _cached_all_nse_session_close_predictions(
     """
     drive = persistent_drive_status()
     if not drive.get("configured") or drive.get("reachable") is False:
+        try:
+            from local_capture import load_local_session_slots
+
+            local_slots = load_local_session_slots(selected_symbol)
+            if local_slots is not None:
+                return local_slots
+        except Exception:
+            pass
         return {
             "status": "DRIVE_UNAVAILABLE",
             "reason": drive.get("reason") or "Google Drive is not configured or reachable.",

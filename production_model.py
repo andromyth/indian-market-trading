@@ -17,9 +17,19 @@ import numpy as np
 import pandas as pd
 import joblib
 
+from live_signal_guards import (
+    DEFAULT_MAX_MODEL_AGE_DAYS,
+    MIN_LIVE_FEATURE_COVERAGE,
+    check_degenerate_probabilities,
+    check_model_freshness,
+    feature_coverage_fraction,
+)
+
 MODEL_DIR = Path(__file__).resolve().parent / "production_model"
 MANIFEST_PATH = MODEL_DIR / "DEPLOYMENT_MODEL_MANIFEST_2026.json"
 MODEL_PATH = MODEL_DIR / "deployment_classifier_logistic_regression_2026.joblib"
+MARKET_ONLY_MANIFEST_PATH = MODEL_DIR / "MARKET_ONLY_MODEL_MANIFEST_2026.json"
+CAPITAL_PLAN_PATH = Path(__file__).resolve().parent / "capital_plan.json"
 
 
 def _load_manifest() -> dict[str, Any]:
@@ -27,8 +37,29 @@ def _load_manifest() -> dict[str, Any]:
         return json.load(f)
 
 
+def _load_market_only_manifest() -> dict[str, Any]:
+    if not MARKET_ONLY_MANIFEST_PATH.exists():
+        return {}
+    with MARKET_ONLY_MANIFEST_PATH.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _configured_max_model_age_days() -> int:
+    try:
+        if CAPITAL_PLAN_PATH.exists():
+            plan = json.loads(CAPITAL_PLAN_PATH.read_text(encoding="utf-8"))
+            val = plan.get("manifest_max_age_days")
+            if val is not None:
+                return max(1, int(val))
+    except Exception:
+        pass
+    return DEFAULT_MAX_MODEL_AGE_DAYS
+
+
 _MANIFEST = _load_manifest()
 FEATURES = list(_MANIFEST["features"])
+_MARKET_ONLY_MANIFEST = _load_market_only_manifest()
+MARKET_ONLY_FEATURES = list(_MARKET_ONLY_MANIFEST.get("features") or [])
 
 
 def model_status() -> dict[str, Any]:
@@ -58,6 +89,18 @@ def model_status() -> dict[str, Any]:
 _MODEL = None
 
 
+def _assert_scaler_named_columns(pipeline: Any, expected_features: list[str], label: str) -> None:
+    """Verify the pipeline's StandardScaler preserves exact named feature alignment."""
+    scaler = getattr(pipeline, "named_steps", {}).get("scale")
+    if scaler is None:
+        raise RuntimeError(f"{label} pipeline is missing the 'scale' StandardScaler step")
+    scaler_names = getattr(scaler, "feature_names_in_", None)
+    if scaler_names is None or list(scaler_names) != list(expected_features):
+        raise RuntimeError(
+            f"{label} scaler feature_names_in_ does not match the manifest feature contract"
+        )
+
+
 def _model():
     global _MODEL
     if _MODEL is None:
@@ -76,7 +119,61 @@ def _model():
                 imp._fill_dtype = imp._fit_dtype
         except Exception:
             pass
+        _assert_scaler_named_columns(_MODEL, FEATURES, "Production")
     return _MODEL
+
+
+_MARKET_ONLY_MODELS: dict[str, Any] = {}
+
+
+def market_only_model_status() -> dict[str, Any]:
+    manifest = _load_market_only_manifest()
+    if not manifest:
+        return {"available": False, "manifest_sha256_match": False}
+    clf_path = MODEL_DIR / str(manifest.get("classifier_path") or "market_only_classifier_2026.joblib")
+    reg_path = MODEL_DIR / str(manifest.get("regressor_path") or "market_only_regressor_2026.joblib")
+    clf_sha = hashlib.sha256(clf_path.read_bytes()).hexdigest() if clf_path.exists() else None
+    reg_sha = hashlib.sha256(reg_path.read_bytes()).hexdigest() if reg_path.exists() else None
+    freshness = check_model_freshness(
+        manifest.get("training_end_exclusive"),
+        max_age_days=_configured_max_model_age_days(),
+    )
+    return {
+        "available": clf_path.exists() and reg_path.exists(),
+        "model_family": manifest.get("model_family"),
+        "model_role": manifest.get("model_role", "market_only_fallback"),
+        "target": manifest.get("target"),
+        "horizon_minutes": int(manifest.get("horizon_minutes") or 15),
+        "feature_count": len(manifest.get("features") or []),
+        "manifest_sha256_match": (
+            clf_path.exists()
+            and reg_path.exists()
+            and clf_sha == manifest.get("classifier_sha256")
+            and reg_sha == manifest.get("regressor_sha256")
+        ),
+        "training_end_exclusive": manifest.get("training_end_exclusive"),
+        "model_age_days": freshness.get("age_days"),
+        "freshness_ok": bool(freshness.get("ok")),
+    }
+
+
+def _market_only_models():
+    if not _MARKET_ONLY_MODELS:
+        manifest = _load_market_only_manifest()
+        if not manifest:
+            raise FileNotFoundError(f"Market-only fallback manifest missing: {MARKET_ONLY_MANIFEST_PATH}")
+        status = market_only_model_status()
+        if not status["manifest_sha256_match"]:
+            raise RuntimeError("Market-only fallback model SHA-256 does not match its manifest")
+        clf_path = MODEL_DIR / str(manifest["classifier_path"])
+        reg_path = MODEL_DIR / str(manifest["regressor_path"])
+        clf = joblib.load(clf_path)
+        reg = joblib.load(reg_path)
+        expected = list(manifest["features"])
+        _assert_scaler_named_columns(clf, expected, "Market-only fallback classifier")
+        _assert_scaler_named_columns(reg, expected, "Market-only fallback regressor")
+        _MARKET_ONLY_MODELS.update({"manifest": manifest, "features": expected, "clf": clf, "reg": reg})
+    return _MARKET_ONLY_MODELS
 
 
 
@@ -116,27 +213,63 @@ def _normalize_price_frame(df: pd.DataFrame | None) -> pd.DataFrame:
         return pd.DataFrame()
     x = df.copy()
     if isinstance(x.columns, pd.MultiIndex):
-        fields = {"open", "high", "low", "close", "adj close", "volume", "ltp", "vol"}
+        fields = {"open", "high", "low", "close", "adj close", "adj_close", "volume", "ltp", "vol"}
         chosen = None
         for level in range(x.columns.nlevels):
             vals = {str(v).strip().lower() for v in x.columns.get_level_values(level)}
             if vals & fields:
-                chosen = level; break
+                chosen = level
+                break
         if chosen is not None:
             x.columns = [str(v).strip() for v in x.columns.get_level_values(chosen)]
+        else:
+            x.columns = ["_".join(str(v).strip() for v in tup if str(v).strip()) for tup in x.columns]
     else:
         x.columns = [str(c).strip() for c in x.columns]
-    aliases={"open":"Open","high":"High","low":"Low","close":"Close","adj close":"Close","adj_close":"Close","ltp":"Close","volume":"Volume","vol":"Volume"}
-    x=x.rename(columns={c:aliases.get(str(c).strip().lower(),c) for c in x.columns})
-    for c in ["Open","High","Low","Close","Volume"]:
-        if c in x.columns:
-            v=x[c]
-            if isinstance(v,pd.DataFrame): v=v.iloc[:,0]
-            x[c]=pd.to_numeric(v,errors="coerce")
-    if "Volume" not in x.columns: x["Volume"]=np.nan
-    if any(c not in x.columns for c in ["Open","High","Low","Close"]):
+
+    # Prefer raw Close over Adj Close when both exist (e.g. raw yfinance frames)
+    # and resolve duplicate canonical labels before numeric coercion so pandas
+    # never produces a 2-column DataFrame under x["Close"].
+    aliases = {
+        "open": "Open",
+        "high": "High",
+        "low": "Low",
+        "close": "Close",
+        "adj close": "Close",
+        "adj_close": "Close",
+        "ltp": "Close",
+        "volume": "Volume",
+        "vol": "Volume",
+    }
+    raw_names = [str(c).strip() for c in x.columns]
+    resolved_cols: dict[str, pd.Series] = {}
+    for canonical in ["Open", "High", "Low", "Close", "Volume"]:
+        # Put exact canonical / "close" matches ahead of "adj close" so bfill prefers Close.
+        positions = [
+            i for i, name in enumerate(raw_names)
+            if aliases.get(name.lower(), name) == canonical
+        ]
+        positions.sort(key=lambda idx: 1 if raw_names[idx].lower() in {"adj close", "adj_close"} else 0)
+        if positions:
+            candidates = pd.concat(
+                [pd.to_numeric(x.iloc[:, i], errors="coerce") for i in positions],
+                axis=1,
+            ).replace([float("inf"), float("-inf")], float("nan"))
+            resolved_cols[canonical] = candidates.bfill(axis=1).iloc[:, 0]
+
+    keep_indices = [
+        i for i, name in enumerate(raw_names)
+        if aliases.get(name.lower(), name) not in {"Open", "High", "Low", "Close", "Volume"}
+    ]
+    out = x.iloc[:, keep_indices].copy()
+    out = out.loc[:, ~out.columns.duplicated(keep="first")]
+    for canonical, series in resolved_cols.items():
+        out[canonical] = series
+    if "Volume" not in out.columns:
+        out["Volume"] = np.nan
+    if any(c not in out.columns for c in ["Open", "High", "Low", "Close"]):
         return pd.DataFrame()
-    return x.sort_index()
+    return out.sort_index()
 
 
 def _safe_float(v):
@@ -221,6 +354,9 @@ def _price_features(df: pd.DataFrame) -> dict[str, float]:
         .iloc[-1]
     )
 
+    atr_raw = _atr(df)
+    atr_pct = _safe_float(atr_raw / close) if np.isfinite(atr_raw) and np.isfinite(close) and close else np.nan
+
     return {
         "open": open_,
         "high": high,
@@ -234,7 +370,7 @@ def _price_features(df: pd.DataFrame) -> dict[str, float]:
         "ret_12": _returns(c, 12),
         "ret_24": _returns(c, 24),
         "rsi14": _rsi(c),
-        "atr14": _atr(df),
+        "atr14": atr_pct,
         "ma20_ratio": (
             close / ma20 - 1
             if np.isfinite(close)
@@ -519,18 +655,141 @@ def audit_input_frame(feature_df: pd.DataFrame) -> dict[str, Any]:
     }
 
 
-def predict(feature_df: pd.DataFrame) -> list[dict[str, Any]]:
-    contract = model_target_contract()
-    model = _model()
-    missing = [c for c in FEATURES if c not in feature_df.columns]
+def _optional_blocks_absent(feature_df: pd.DataFrame) -> bool:
+    if feature_df.empty:
+        return False
+    readiness = pd.to_numeric(feature_df.get("data_readiness_score", np.nan), errors="coerce")
+    if readiness.isna().any() or float(readiness.min()) < 0.70:
+        return True
+    for flag in ("ready_news", "ready_fno", "ready_fundamentals"):
+        if flag in feature_df.columns:
+            vals = pd.to_numeric(feature_df[flag], errors="coerce").fillna(0.0)
+            if float(vals.min()) < 1.0:
+                return True
+    return False
+
+
+def predict(
+    feature_df: pd.DataFrame,
+    *,
+    use_market_fallback: bool = True,
+    max_age_days: int | None = None,
+    allow_stale_model: bool = False,
+    min_feature_coverage: float = MIN_LIVE_FEATURE_COVERAGE,
+    check_degenerate: bool = True,
+    buy_threshold: float = 0.55,
+    sell_threshold: float = 0.45,
+    now: Any = None,
+) -> list[dict[str, Any]]:
+    if feature_df is None or feature_df.empty:
+        return []
+
+    optional_absent = _optional_blocks_absent(feature_df)
+    use_fallback = bool(use_market_fallback and optional_absent and MARKET_ONLY_MANIFEST_PATH.exists())
+    if optional_absent and not use_fallback:
+        out = []
+        for i in range(len(feature_df)):
+            row = feature_df.iloc[i]
+            decision_ts = pd.Timestamp(row["_decision_ts"])
+            if decision_ts.tzinfo is None:
+                decision_ts = decision_ts.tz_localize("Asia/Kolkata")
+            else:
+                decision_ts = decision_ts.tz_convert("Asia/Kolkata")
+            out.append({
+                "symbol": row["_symbol"],
+                "decision_timestamp": str(decision_ts),
+                "probability_up": np.nan,
+                "probability_down": np.nan,
+                "probability_up_15m": np.nan,
+                "probability_up_30m": np.nan,
+                "probability_down_30m": np.nan,
+                "expected_return": np.nan,
+                "signal": "HOLD",
+                "reason": "OPTIONAL_BLOCKS_ABSENT_NO_FALLBACK",
+                "horizon_minutes": 15,
+                "prediction_horizon": "15m",
+                "signal_horizon_end": str(decision_ts + pd.Timedelta(minutes=15)),
+                "signal_price_reference": _safe_float(row.get("close", np.nan)),
+                "confidence": "LOW",
+                "feature_count": len(FEATURES),
+                "feature_coverage": float(feature_coverage_fraction(feature_df.iloc[[i]], FEATURES)),
+                "data_readiness_score": float(row.get("data_readiness_score", np.nan)),
+                "input_audit": audit_input_frame(feature_df.iloc[[i]]),
+                "model_role": "none_optional_blocks_absent",
+                "model_age_days": None,
+                "model_family": _MANIFEST.get("model_family"),
+                "target": _MANIFEST.get("target"),
+                "positive_class": 1,
+                "positive_class_meaning": "UP",
+            })
+        return out
+
+    if use_fallback:
+        bundle = _market_only_models()
+        active_manifest = bundle["manifest"]
+        active_features = bundle["features"]
+        clf = bundle["clf"]
+        reg = bundle["reg"]
+        model_role = str(active_manifest.get("model_role", "market_only_fallback"))
+        horizon_minutes = int(active_manifest.get("horizon_minutes") or 15)
+        positive_meaning = f"UP: future {horizon_minutes}-minute return > 0"
+        positive_class = 1
+    else:
+        contract = model_target_contract()
+        active_manifest = _MANIFEST
+        active_features = FEATURES
+        clf = _model()
+        reg = None
+        model_role = "full_multifactor"
+        horizon_minutes = 30
+        positive_meaning = contract["positive_class_meaning"]
+        positive_class = contract["positive_class"]
+
+    missing = [c for c in active_features if c not in feature_df.columns]
     if missing:
         raise ValueError(f"Production feature contract missing columns: {missing}")
-    X = feature_df[FEATURES].copy()
-    probs = model.predict_proba(X)[:, 1]
+
+    age_limit = _configured_max_model_age_days() if max_age_days is None else int(max_age_days)
+    freshness = check_model_freshness(
+        active_manifest.get("training_end_exclusive"),
+        now=now,
+        max_age_days=age_limit,
+    )
+    if not freshness["ok"] and not allow_stale_model:
+        raise RuntimeError(str(freshness["reason"]))
+
+    coverages = [
+        feature_coverage_fraction(feature_df.iloc[[i]], active_features)
+        for i in range(len(feature_df))
+    ]
+    low_cov = [
+        (str(feature_df.iloc[i].get("_symbol") or i), cov)
+        for i, cov in enumerate(coverages)
+        if cov < float(min_feature_coverage)
+    ]
+    if low_cov:
+        sample = ", ".join(f"{sym}={cov:.1%}" for sym, cov in low_cov[:5])
+        raise ValueError(
+            f"Live feature coverage below required {min_feature_coverage:.0%} for {model_role}: {sample}"
+        )
+
+    X = feature_df[active_features].copy()
+    probs = np.clip(clf.predict_proba(X)[:, 1], 0.0, 1.0)
+    if check_degenerate:
+        deg = check_degenerate_probabilities(
+            probs,
+            buy_threshold=buy_threshold,
+            sell_threshold=sell_threshold,
+        )
+        if not deg["ok"]:
+            raise RuntimeError(str(deg["reason"]))
+
+    exp_returns = reg.predict(X) if reg is not None else np.full(len(X), np.nan, dtype=float)
+
     out = []
-    for i, p in enumerate(probs):
-        p = float(np.clip(p, 0, 1))
-        signal = "BUY" if p >= 0.55 else ("SELL" if p <= 0.45 else "HOLD")
+    for i, p_raw in enumerate(probs):
+        p = float(np.clip(p_raw, 0.0, 1.0))
+        signal = "BUY" if p >= buy_threshold else ("SELL" if p <= sell_threshold else "HOLD")
         row = feature_df.iloc[i]
         audit = audit_input_frame(feature_df.iloc[[i]])
         decision_ts = pd.Timestamp(row["_decision_ts"])
@@ -538,18 +797,31 @@ def predict(feature_df: pd.DataFrame) -> list[dict[str, Any]]:
             decision_ts = decision_ts.tz_localize("Asia/Kolkata")
         else:
             decision_ts = decision_ts.tz_convert("Asia/Kolkata")
+        exp_ret = _safe_float(exp_returns[i])
         out.append({
-            "symbol": row["_symbol"], "decision_timestamp": str(decision_ts),
+            "symbol": row["_symbol"],
+            "decision_timestamp": str(decision_ts),
+            "probability_up": p,
+            "probability_down": float(1.0 - p),
+            "probability_up_15m": p if horizon_minutes == 15 else np.nan,
             "probability_up_30m": p,
             "probability_down_30m": float(1.0 - p),
+            "expected_return": exp_ret,
             "signal": signal,
-            "signal_horizon_end": str(decision_ts + pd.Timedelta(minutes=30)),
+            "horizon_minutes": horizon_minutes,
+            "prediction_horizon": f"{horizon_minutes}m",
+            "signal_horizon_end": str(decision_ts + pd.Timedelta(minutes=horizon_minutes)),
             "signal_price_reference": _safe_float(row.get("close", np.nan)),
-            "confidence": "HIGH" if abs(p-.5)>=.25 else ("MEDIUM" if abs(p-.5)>=.12 else "LOW"),
-            "feature_count": len(FEATURES),
+            "confidence": "HIGH" if abs(p - 0.5) >= 0.25 else ("MEDIUM" if abs(p - 0.5) >= 0.12 else "LOW"),
+            "feature_count": len(active_features),
+            "feature_coverage": float(coverages[i]),
             "data_readiness_score": float(row.get("data_readiness_score", np.nan)),
             "input_audit": audit,
-            "model_family": _MANIFEST.get("model_family"), "target": _MANIFEST.get("target"),
-            "positive_class": contract["positive_class"], "positive_class_meaning": contract["positive_class_meaning"],
+            "model_role": model_role,
+            "model_age_days": freshness.get("age_days"),
+            "model_family": active_manifest.get("model_family"),
+            "target": active_manifest.get("target"),
+            "positive_class": positive_class,
+            "positive_class_meaning": positive_meaning,
         })
     return out

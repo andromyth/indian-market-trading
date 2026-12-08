@@ -224,6 +224,89 @@ def calculate_trade_charges(
     }
 
 
+def estimate_round_trip_friction_bps(
+    segment: str,
+    turnover: float,
+    brokerage_bps: float = DEFAULT_FEE_BPS,
+    slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+) -> dict[str, float]:
+    """Estimate round-trip charges + two-sided slippage in bps and return units."""
+    notional = float(turnover)
+    if not math.isfinite(notional) or notional <= 0:
+        raise ValueError("Turnover must be a positive finite amount.")
+    slip = float(slippage_bps)
+    if not math.isfinite(slip) or not 0 <= slip <= 500:
+        raise ValueError("Slippage rate must be between 0 and 500 bps.")
+    entry_charges = float(calculate_trade_charges(segment, "BUY", notional, brokerage_bps)["total_charges"])
+    exit_charges = float(calculate_trade_charges(segment, "SELL", notional, brokerage_bps)["total_charges"])
+    total_charges = _money(entry_charges + exit_charges)
+    charges_bps = (total_charges / notional) * 10_000.0
+    round_trip_slippage_bps = 2.0 * slip
+    total_friction_bps = charges_bps + round_trip_slippage_bps
+    return {
+        "entry_charges": entry_charges,
+        "exit_charges": exit_charges,
+        "total_charges": total_charges,
+        "charges_bps": round(charges_bps, 2),
+        "round_trip_slippage_bps": round(round_trip_slippage_bps, 2),
+        "total_friction_bps": round(total_friction_bps, 2),
+        "break_even_return": total_friction_bps / 10_000.0,
+    }
+
+
+def evaluate_friction_entry_filter(
+    expected_return: float | None,
+    *,
+    side: str = "BUY",
+    segment: str = "INTRADAY",
+    turnover: float = 20_000.0,
+    brokerage_bps: float = DEFAULT_FEE_BPS,
+    slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    min_edge_buffer_bps: float = 0.0,
+    cost_multiplier: float = 1.0,
+) -> dict:
+    """Verify whether a model's directional expected return clears round-trip friction."""
+    direction = str(side or "BUY").strip().upper()
+    if direction not in {"BUY", "SELL"}:
+        raise ValueError("Side must be BUY or SELL.")
+    mult = max(1.0, float(cost_multiplier))
+    friction = estimate_round_trip_friction_bps(
+        segment, turnover, brokerage_bps=brokerage_bps, slippage_bps=slippage_bps
+    )
+    required_bps = friction["total_friction_bps"] * mult + max(0.0, float(min_edge_buffer_bps))
+    required_return = required_bps / 10_000.0
+
+    exp_val = _finite_or_none(expected_return)
+    if exp_val is None:
+        return {
+            **friction,
+            "passed": False,
+            "directional_edge": None,
+            "required_return": required_return,
+            "net_expected_return": None,
+            "reason": (
+                f"Missing expected return; round-trip break-even is "
+                f"{friction['total_friction_bps']:.1f} bps ({required_return:.2%})."
+            ),
+        }
+
+    directional_edge = exp_val if direction == "BUY" else -exp_val
+    net_expected = directional_edge - friction["break_even_return"]
+    passed = directional_edge >= required_return
+    reason = None if passed else (
+        f"Expected {direction} edge {directional_edge:.2%} is below round-trip "
+        f"break-even {required_return:.2%} ({required_bps:.1f} bps)."
+    )
+    return {
+        **friction,
+        "passed": bool(passed),
+        "directional_edge": float(directional_edge),
+        "required_return": float(required_return),
+        "net_expected_return": float(net_expected),
+        "reason": reason,
+    }
+
+
 def normalize_symbol(value: str) -> str:
     """Return a bare NSE symbol; the simulator intentionally excludes indices."""
     symbol = str(value or "").strip().upper()
@@ -277,6 +360,7 @@ def init_db() -> None:
                 charge_model_version TEXT,
                 source TEXT NOT NULL DEFAULT '',
                 quote_timestamp TEXT NOT NULL DEFAULT '',
+                bar_completed INTEGER NOT NULL DEFAULT 1,
                 prediction_signal TEXT NOT NULL DEFAULT '',
                 prediction_probability_up REAL,
                 prediction_expected_return REAL,
@@ -295,6 +379,10 @@ def init_db() -> None:
         if "segment" not in columns:
             connection.execute(
                 "ALTER TABLE paper_fills ADD COLUMN segment TEXT NOT NULL DEFAULT 'LEGACY'"
+            )
+        if "bar_completed" not in columns:
+            connection.execute(
+                "ALTER TABLE paper_fills ADD COLUMN bar_completed INTEGER NOT NULL DEFAULT 1"
             )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_paper_fills_symbol_id ON paper_fills(symbol, id)"
@@ -1762,6 +1850,8 @@ def place_order(
     market_prices: dict[str, float] | None = None,
     segment: str = "DELIVERY",
     margin_multiplier: float | None = None,
+    enforce_friction_filter: bool = False,
+    bar_completed: bool | None = None,
 ) -> dict:
     """Create a simulated fill in the selected strategy book."""
     root = normalize_symbol(symbol)
@@ -1867,6 +1957,17 @@ def place_order(
                 "would fall below its maintenance-margin requirement by "
                 f"₹{abs(after_book['margin_excess']):,.2f}."
             )
+        if enforce_friction_filter and (increased_long or increased_short):
+            friction_check = evaluate_friction_entry_filter(
+                model.get("expected_return"),
+                side=direction,
+                segment=selected_segment,
+                turnover=gross,
+                brokerage_bps=fee_bps,
+                slippage_bps=slippage_bps,
+            )
+            if not friction_check["passed"]:
+                raise ValueError(f"Entry blocked by friction filter: {friction_check['reason']}")
 
         cursor = connection.execute(
             """
@@ -1874,11 +1975,11 @@ def place_order(
                 timestamp_ist, symbol, segment, side, quantity, reference_price, fill_price,
                 gross, charges, brokerage, stt, stamp_duty, exchange_charges,
                 sebi_charges, ipft_charges, gst, charge_model_version,
-                source, quote_timestamp, prediction_signal,
+                source, quote_timestamp, bar_completed, prediction_signal,
                 prediction_probability_up, prediction_expected_return,
                 prediction_model_version, prediction_decision_timestamp,
                 prediction_horizon_min
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 _now_ist(), root, selected_segment, direction, qty, reference,
@@ -1892,6 +1993,7 @@ def place_order(
                 float(charge_breakdown["gst"]),
                 str(charge_breakdown["charge_model_version"]),
                 str(source or ""), str(quote_timestamp or ""),
+                1 if (True if bar_completed is None else bool(bar_completed)) else 0,
                 str(model.get("signal") or ""),
                 _finite_or_none(model.get("probability_up")),
                 _finite_or_none(model.get("expected_return")),
@@ -1904,6 +2006,7 @@ def place_order(
         _consolidate_daily_history_conn(connection, market_prices=mark_prices)
         connection.commit()
         fill_record = dict(row)
+        fill_record["bar_completed"] = bool(fill_record.get("bar_completed", 1))
     except Exception:
         connection.rollback()
         raise
@@ -2212,6 +2315,7 @@ def execute_position_action(
         market_prices=market_prices,
         segment=segment,
         margin_multiplier=margin_multiplier,
+        bar_completed=bool(target_snapshot.get("price_fresh")),
     )
     return {
         "executed": True,
@@ -3137,6 +3241,23 @@ def render_paper_trading(
                 segment, side, estimated_turnover, float(account["fee_bps"])
             )
             estimated_charges = float(estimated_costs["total_charges"])
+            friction_eval = (
+                evaluate_friction_entry_filter(
+                    selected_prediction.get("expected_return"),
+                    side=side,
+                    segment=segment,
+                    turnover=max(estimated_turnover, 1.0),
+                    brokerage_bps=float(account["fee_bps"]),
+                    slippage_bps=float(account["slippage_bps"]),
+                )
+                if estimated_turnover > 0
+                else None
+            )
+            friction_badge = (
+                f"{friction_eval['total_friction_bps']:.1f} bps ({friction_eval['break_even_return']:.2%} break-even)"
+                if friction_eval is not None
+                else "—"
+            )
             estimated_cash_flow = (
                 -(estimated_turnover + estimated_charges)
                 if side == "BUY"
@@ -3173,6 +3294,7 @@ def render_paper_trading(
                   <div style="display:flex;justify-content:space-between;color:#475569;"><span>STT / Stamp</span><span>₹{estimated_costs['stt']:,.2f} / ₹{estimated_costs['stamp_duty']:,.2f}</span></div>
                   <div style="display:flex;justify-content:space-between;color:#475569;"><span>NSE + SEBI + IPFT / GST</span><span>₹{exchange_sebi_ipft:,.2f} / ₹{estimated_costs['gst']:,.2f}</span></div>
                   <div style="display:flex;justify-content:space-between;margin-top:.25rem;"><strong>Total Est. Charges</strong><strong>₹{estimated_charges:,.2f}</strong></div>
+                  <div style="display:flex;justify-content:space-between;color:#475569;"><span>Est. Round-Trip Friction</span><span>{friction_badge}</span></div>
                   <hr style="margin:.45rem 0;border:none;border-top:1px solid #cbd5e1;" />
                   {summary_footer}
                 </div>
@@ -3180,6 +3302,17 @@ def render_paper_trading(
                 unsafe_allow_html=True,
             )
 
+            if (
+                friction_eval is not None
+                and selected_prediction.get("expected_return") is not None
+                and not friction_eval["passed"]
+            ):
+                st.warning(f"Friction filter warning: {friction_eval['reason']}")
+
+            enforce_friction = st.checkbox(
+                "Enforce friction-aware entry filter (require exp. edge >= round-trip break-even)",
+                key="paper_enforce_friction_filter",
+            )
             allow_stale = st.checkbox(
                 "Allow stale / after-hours LTP if live 5m bar is closed",
                 key="paper_allow_stale",
@@ -3225,6 +3358,8 @@ def render_paper_trading(
                                 market_prices=current_market_prices,
                                 segment=segment,
                                 margin_multiplier=active_leverage,
+                                enforce_friction_filter=bool(enforce_friction),
+                                bar_completed=bool(fresh) if manual_price <= 0 else True,
                             )
                             st.success(
                                 f"Simulated Fill: {fill['side']} {fill['quantity']} {fill['symbol']} @ "

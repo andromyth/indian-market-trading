@@ -219,12 +219,22 @@ def market_regime_score(market_df: pd.DataFrame, fast: int = 20, slow: int = 50)
 
 
 def technical_components(df: pd.DataFrame, fast: int = 20, slow: int = 50, rsi_period: int = 14) -> dict:
-    """Return interpretable technical components, each scaled roughly -1..+1."""
+    """Return interpretable technical components, each scaled roughly -1..+1.
+
+    If indicators have not been precomputed on ``df``, this normalizes the
+    OHLCV frame and computes causal indicators internally instead of returning
+    a silent zero vector.
+    """
     if df is None or df.empty:
-        return {"trend": 0.0, "momentum": 0.0, "volume": 0.0, "breakout": 0.0, "volatility": 0.0}
-    needed = [f"SMA{fast}", f"SMA{slow}", f"RSI{rsi_period}", "VolumeRatio", "MACD_hist", "ATR14", "RollingHigh", "RollingLow"]
+        raise ValueError("Cannot compute technical components on an empty price DataFrame.")
+    needed = [
+        f"SMA{fast}", f"SMA{slow}", f"RSI{rsi_period}",
+        "VolumeRatio", "MACD_hist", "ATR14", "RollingHigh", "RollingLow", "TrendSlope",
+    ]
     if any(c not in df.columns for c in needed):
-        return {"trend": 0.0, "momentum": 0.0, "volume": 0.0, "breakout": 0.0, "volatility": 0.0}
+        df = add_indicators(df, fast=fast, slow=slow, rsi_period=rsi_period)
+    if df.empty:
+        raise ValueError("No valid OHLCV rows remain after normalization.")
     last = df.iloc[-1]
     if pd.isna(last[f"SMA{slow}"]) or pd.isna(last[f"RSI{rsi_period}"]):
         return {"trend": 0.0, "momentum": 0.0, "volume": 0.0, "breakout": 0.0, "volatility": 0.0}

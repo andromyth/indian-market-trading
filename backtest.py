@@ -276,3 +276,288 @@ def holdout_backtest(df: pd.DataFrame, style: str, market_df: pd.DataFrame | Non
     m_hold = market_df.iloc[split:].copy() if market_df is not None and len(market_df) >= len(df) else market_df
     _, summary = backtest(holdout, style=style, market_df=m_hold, **kwargs)
     return {"holdout_bars": len(holdout), "summary": summary}
+
+
+def _to_ist_bars(df: pd.DataFrame | None) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+    x = df.copy()
+    idx = pd.DatetimeIndex(pd.to_datetime(x.index, errors="coerce"))
+    x = x.loc[~idx.isna()].copy()
+    idx = idx[~idx.isna()]
+    idx = idx.tz_localize("Asia/Kolkata") if idx.tz is None else idx.tz_convert("Asia/Kolkata")
+    x.index = idx
+    return x.sort_index()
+
+
+def _parse_clock(hhmm: str) -> tuple[int, int]:
+    parts = str(hhmm).strip().split(":")
+    if len(parts) != 2:
+        raise ValueError(f"Expected HH:MM time string, got {hhmm!r}")
+    return int(parts[0]), int(parts[1])
+
+
+def run_intraday_session_backtest(
+    symbol_frames: dict[str, pd.DataFrame],
+    market_df: pd.DataFrame | None = None,
+    *,
+    capital: float = 100_000.0,
+    decision_time: str = "15:00",
+    entry_time: str = "15:05",
+    exit_time: str = "15:25",
+    cost_bps_round_trip: float = 30.0,
+    min_edge_cost_multiplier: float = 3.0,
+    max_positions: int = 5,
+    allow_short: bool = True,
+    label_gated: bool = True,
+    atr_edge_scale: float = 1.0,
+    expected_edges: dict[tuple[str, object], float] | None = None,
+) -> tuple[pd.DataFrame, dict]:
+    """Formalized intraday session backtest (e.g. 15:00 decision -> 15:05 entry -> 15:25 exit).
+
+    Key rules:
+    - Label-gated sleeves: longs require combined label == BUY, shorts require SELL
+      (when allow_short=True); no forced longs in bearish regimes.
+    - Cost-aware entry filter: requires expected gross edge >=
+      min_edge_cost_multiplier * round-trip cost (default 3x).
+    - Records exact quote_timestamp and bar_completed=True on every fill.
+    """
+    dec_h, dec_m = _parse_clock(decision_time)
+    ent_h, ent_m = _parse_clock(entry_time)
+    ext_h, ext_m = _parse_clock(exit_time)
+
+    norm_frames: dict[str, pd.DataFrame] = {}
+    all_dates = set()
+    for sym, raw in (symbol_frames or {}).items():
+        bars = _to_ist_bars(raw)
+        if bars.empty or len(bars) < 55:
+            continue
+        bars = add_indicators(bars, fast=20, slow=50, rsi_period=14)
+        norm_frames[sym] = bars
+        all_dates.update(bars.index.date)
+
+    mkt_bars = _to_ist_bars(market_df)
+    if not mkt_bars.empty and len(mkt_bars) >= 55:
+        mkt_bars = add_indicators(mkt_bars, fast=20, slow=50, rsi_period=14)
+    else:
+        mkt_bars = pd.DataFrame()
+
+    cost_frac = float(cost_bps_round_trip) / 10_000.0
+    required_edge = cost_frac * max(1.0, float(min_edge_cost_multiplier))
+
+    trades: list[dict] = []
+    skipped_label = 0
+    skipped_cost = 0
+    sessions_evaluated = 0
+
+    for session_day in sorted(all_dates):
+        dec_ts = pd.Timestamp(session_day).tz_localize("Asia/Kolkata") + pd.Timedelta(hours=dec_h, minutes=dec_m)
+        ent_ts = pd.Timestamp(session_day).tz_localize("Asia/Kolkata") + pd.Timedelta(hours=ent_h, minutes=ent_m)
+        ext_ts = pd.Timestamp(session_day).tz_localize("Asia/Kolkata") + pd.Timedelta(hours=ext_h, minutes=ext_m)
+        if not (dec_ts < ent_ts < ext_ts):
+            raise ValueError("Require decision_time < entry_time < exit_time within the same session.")
+
+        mkt_score = 0.0
+        if not mkt_bars.empty:
+            mkt_slice = mkt_bars.loc[mkt_bars.index <= dec_ts]
+            if len(mkt_slice) >= 55:
+                mkt_score = market_regime_score(mkt_slice, fast=20, slow=50)
+
+        candidates: list[dict] = []
+        session_has_bars = False
+        for sym, bars in norm_frames.items():
+            dec_bars = bars.loc[bars.index <= dec_ts]
+            if len(dec_bars) < 55 or dec_bars.index[-1].date() != session_day:
+                continue
+            ent_bars = bars.loc[(bars.index >= ent_ts) & (bars.index.date == session_day)]
+            ext_bars = bars.loc[(bars.index <= ext_ts) & (bars.index >= ent_ts) & (bars.index.date == session_day)]
+            if ent_bars.empty or ext_bars.empty:
+                continue
+            session_has_bars = True
+
+            last_dec = dec_bars.iloc[-1]
+            tech = technical_score(dec_bars, fast=20, slow=50, rsi_period=14)
+            label, score = combined_signal(tech, 0.0, mkt_score, event_risk=0.0)
+
+            if label_gated:
+                if label == "BUY":
+                    side = "BUY"
+                elif label == "SELL" and allow_short:
+                    side = "SELL"
+                else:
+                    skipped_label += 1
+                    continue
+            else:
+                side = "BUY" if score >= 0 else ("SELL" if allow_short else "HOLD")
+                if side == "HOLD":
+                    skipped_label += 1
+                    continue
+
+            dec_close = float(last_dec["Close"])
+            atr_val = float(last_dec["ATR14"]) if pd.notna(last_dec.get("ATR14")) else 0.0
+            atr_pct = (atr_val / dec_close) if dec_close > 0 and atr_val > 0 else 0.0
+            if expected_edges is not None and (sym, session_day) in expected_edges:
+                exp_edge = float(expected_edges[(sym, session_day)])
+            else:
+                exp_edge = abs(float(score)) * atr_pct * float(atr_edge_scale)
+
+            if exp_edge < required_edge:
+                skipped_cost += 1
+                continue
+
+            entry_price = float(ent_bars.iloc[0]["Open"])
+            exit_price = float(ext_bars.iloc[-1]["Close"])
+            if entry_price <= 0 or exit_price <= 0:
+                continue
+            candidates.append({
+                "session_date": session_day.isoformat(),
+                "symbol": sym,
+                "side": side,
+                "label": label,
+                "score": float(score),
+                "market_regime": float(mkt_score),
+                "expected_edge": float(exp_edge),
+                "entry_price": entry_price,
+                "exit_price": exit_price,
+                "quote_timestamp": pd.Timestamp(dec_bars.index[-1]).isoformat(),
+                "entry_timestamp": pd.Timestamp(ent_bars.index[0]).isoformat(),
+                "exit_timestamp": pd.Timestamp(ext_bars.index[-1]).isoformat(),
+                "bar_completed": True,
+            })
+
+        if session_has_bars:
+            sessions_evaluated += 1
+        if not candidates:
+            continue
+
+        candidates.sort(key=lambda c: abs(c["score"]), reverse=True)
+        selected = candidates[: max(1, int(max_positions))]
+        alloc = float(capital) / len(selected)
+        for cand in selected:
+            sign = 1.0 if cand["side"] == "BUY" else -1.0
+            gross_ret = sign * (cand["exit_price"] / cand["entry_price"] - 1.0)
+            gross_pnl = alloc * gross_ret
+            cost_pnl = alloc * cost_frac
+            net_pnl = gross_pnl - cost_pnl
+            trades.append({
+                **cand,
+                "notional": round(alloc, 2),
+                "gross_return": round(gross_ret, 6),
+                "gross_pnl": round(gross_pnl, 2),
+                "costs": round(cost_pnl, 2),
+                "net_pnl": round(net_pnl, 2),
+            })
+
+    trades_df = pd.DataFrame(trades)
+    if trades_df.empty:
+        summary = {
+            "sessions_evaluated": sessions_evaluated,
+            "trades": 0,
+            "win_rate_pct": 0.0,
+            "gross_pnl": 0.0,
+            "total_costs": 0.0,
+            "net_pnl": 0.0,
+            "gross_pct_of_capital": 0.0,
+            "cost_pct_of_capital": 0.0,
+            "net_pct_of_capital": 0.0,
+            "cost_bps_round_trip": float(cost_bps_round_trip),
+            "min_edge_cost_multiplier": float(min_edge_cost_multiplier),
+            "required_edge_bps": round(required_edge * 10_000.0, 2),
+            "skipped_by_label_gate": skipped_label,
+            "skipped_by_cost_filter": skipped_cost,
+            "go_no_go": "NO-GO",
+        }
+        return trades_df, summary
+
+    gross_pnl = float(trades_df["gross_pnl"].sum())
+    total_costs = float(trades_df["costs"].sum())
+    net_pnl = float(trades_df["net_pnl"].sum())
+    win_rate = float((trades_df["net_pnl"] > 0).mean() * 100.0)
+    net_pct = (net_pnl / float(capital)) * 100.0
+    go = bool(net_pct >= -0.5 and win_rate > 45.0 and len(trades_df) > 0)
+    summary = {
+        "sessions_evaluated": sessions_evaluated,
+        "trades": int(len(trades_df)),
+        "win_rate_pct": round(win_rate, 2),
+        "gross_pnl": round(gross_pnl, 2),
+        "total_costs": round(total_costs, 2),
+        "net_pnl": round(net_pnl, 2),
+        "gross_pct_of_capital": round((gross_pnl / float(capital)) * 100.0, 3),
+        "cost_pct_of_capital": round((total_costs / float(capital)) * 100.0, 3),
+        "net_pct_of_capital": round(net_pct, 3),
+        "cost_bps_round_trip": float(cost_bps_round_trip),
+        "min_edge_cost_multiplier": float(min_edge_cost_multiplier),
+        "required_edge_bps": round(required_edge * 10_000.0, 2),
+        "skipped_by_label_gate": skipped_label,
+        "skipped_by_cost_filter": skipped_cost,
+        "go_no_go": "GO" if go else "NO-GO",
+    }
+    return trades_df, summary
+
+
+def format_session_report_markdown(summary: dict, trades_df: pd.DataFrame | None = None) -> str:
+    """Format a session or backtest summary with an explicit friction budget section."""
+    lines = [
+        "# Intraday Session & Friction Budget Report",
+        "",
+        f"- **Sessions evaluated:** {summary.get('sessions_evaluated', 0)}",
+        f"- **Trades executed:** {summary.get('trades', 0)} (win rate: {summary.get('win_rate_pct', 0.0):.2f}%)",
+        f"- **Go / No-Go:** **{summary.get('go_no_go', 'NO-GO')}**",
+        "",
+        "## Friction Budget",
+        "",
+        "| Gross P&L | Total Costs | Net P&L | Cost % of Capital | Net % of Capital |",
+        "|---|---|---|---|---|",
+        (
+            f"| ₹{summary.get('gross_pnl', 0.0):+,.2f} | "
+            f"₹{summary.get('total_costs', 0.0):,.2f} | "
+            f"₹{summary.get('net_pnl', 0.0):+,.2f} | "
+            f"{summary.get('cost_pct_of_capital', 0.0):.3f}% | "
+            f"{summary.get('net_pct_of_capital', 0.0):+.3f}% |"
+        ),
+    ]
+    if trades_df is not None and not trades_df.empty:
+        lines.extend([
+            "",
+            f"Recorded fills with completed-bar flag: {int(trades_df['bar_completed'].sum())}/{len(trades_df)}",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def main() -> None:
+    import argparse
+    import json
+    from pathlib import Path
+    from data_fetcher import download_universe_histories
+
+    ap = argparse.ArgumentParser(description="Formalized intraday rule-set backtest")
+    ap.add_argument("--days", type=int, default=60)
+    ap.add_argument("--decision-time", default="15:00")
+    ap.add_argument("--entry-time", default="15:05")
+    ap.add_argument("--exit-time", default="15:25")
+    ap.add_argument("--cost-bps", type=float, default=30.0)
+    ap.add_argument("--cost-multiplier", type=float, default=3.0)
+    ap.add_argument("--symbols", nargs="+", default=["RELIANCE", "TCS", "HDFCBANK", "INFY", "SBIN", "BPCL", "BANKBARODA", "ADANIENT", "INDUSINDBK"])
+    ap.add_argument("--report-out", default="")
+    args = ap.parse_args()
+
+    period = f"{max(1, int(args.days))}d"
+    frames = download_universe_histories(args.symbols, period=period, interval="5m", fail_on_missing=False)
+    mkt_frames = download_universe_histories(["^NSEI"], period=period, interval="5m", fail_on_missing=False)
+    mkt_df = mkt_frames.get("^NSEI")
+    trades_df, summary = run_intraday_session_backtest(
+        frames,
+        mkt_df,
+        decision_time=args.decision_time,
+        entry_time=args.entry_time,
+        exit_time=args.exit_time,
+        cost_bps_round_trip=args.cost_bps,
+        min_edge_cost_multiplier=args.cost_multiplier,
+    )
+    print(json.dumps(summary, indent=2))
+    if args.report_out:
+        Path(args.report_out).write_text(format_session_report_markdown(summary, trades_df), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

@@ -154,7 +154,7 @@ def run_batch_intraday_audit(
                 continue
             try:
                 feature_frame = build_feature_rows(active_items)
-                preds = production_predict(feature_frame)
+                preds = production_predict(feature_frame, allow_stale_model=True)
             except Exception:
                 continue
 
@@ -162,10 +162,11 @@ def run_batch_intraday_audit(
                 symbol = item["symbol"]
                 full_df = data[symbol]
                 ml = preds[idx]
-                entry = _entry_exit_metrics(item["price_df"], ts, "Intraday", 30)
-                outcome = actual_outcome(full_df, ts, ml["signal"], "Intraday", 30, entry)
+                horizon_min = int(ml.get("horizon_minutes") or 30)
+                entry = _entry_exit_metrics(item["price_df"], ts, "Intraday", horizon_min)
+                outcome = actual_outcome(full_df, ts, ml["signal"], "Intraday", horizon_min, entry)
                 actual_binary = _actual_binary(outcome)
-                probability = float(ml["probability_up_30m"])
+                probability = float(ml.get("probability_up", ml.get("probability_up_30m")))
                 brier = (probability - actual_binary) ** 2 if np.isfinite(actual_binary) else np.nan
                 direction_match = outcome.get("correct_direction")
                 signed_move = np.nan

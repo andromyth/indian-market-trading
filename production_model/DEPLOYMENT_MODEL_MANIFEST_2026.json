@@ -1,6 +1,6 @@
 {
   "model_path": "/content/drive/MyDrive/Indian_Market_Research/processed/universe_expansion_2026_v4/production_models_v2/deployment_classifier_logistic_regression_2026.joblib",
-  "model_sha256": "c2d7067f5ea3daa006eaa0ecb0c5aca75f3084591712ea27b6486ef4873d4271",
+  "model_sha256": "cfd908d1ddbef407b09113f73a00bbb442afeeaca529c276b7bd267ed87781a6",
   "model_family": "logistic_regression",
   "feature_count": 137,
   "features": [
@@ -146,5 +146,7 @@
   "training_rows": 30324,
   "training_end_exclusive": "2026-08-04 11:50:00+00:00",
   "holdout_excluded": true,
-  "created_utc": "2026-09-27T12:35:39.936138+00:00"
+  "created_utc": "2026-09-27T12:35:39.936138+00:00",
+  "scaler_named_columns": true,
+  "keep_empty_features": true
 }
