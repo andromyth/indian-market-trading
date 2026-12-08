@@ -67,7 +67,8 @@ concurrency:
 
 jobs:
   deploy-and-verify:
-    # Deploy only by explicit dispatch or a clearly tagged, CI-gated main commit.
+    # Deploy only by explicit dispatch or a clearly tagged, CI-gated main commit
+    # touching the worker service, worker loop, overlay, or this workflow.
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[deploy-intraday]'))
     runs-on: ubuntu-latest
     timeout-minutes: 25
