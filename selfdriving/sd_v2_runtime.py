@@ -516,9 +516,9 @@ def beta_intraday_predict(
     price_df: pd.DataFrame,
     market_df: pd.DataFrame | None = None,
     *,
-    decision_interval_minutes: int = 1,
+    decision_interval_minutes: int = 5,
 ) -> list[dict[str, Any]]:
-    """Run trained intraday horizons on fresh bars, defaulting to 1-minute inference anchors.
+    """Run trained intraday horizons on fresh bars, defaulting to 5-minute inference anchors.
 
     Historical training remains 5-minute anchored unless explicitly changed.
     """

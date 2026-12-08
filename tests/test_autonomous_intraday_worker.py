@@ -1061,3 +1061,161 @@ def test_resource_usage_reports_peak_rss_and_cpu():
     assert set(usage) == {"peak_rss_mb", "cpu_seconds"}
     assert usage["peak_rss_mb"] is None or usage["peak_rss_mb"] > 0
     assert usage["cpu_seconds"] >= 0
+
+
+def test_resample_1m_to_5m_close_produces_close_stamped_bars_and_preserves_nan_volume():
+    from autonomous_intraday_worker import resample_1m_to_5m_close
+
+    bars = _bars("2026-10-13 09:15", 20)
+    bars["Volume"] = np.nan
+    cutoff = pd.Timestamp("2026-10-13 09:30:00", tz=IST)
+
+    out = resample_1m_to_5m_close(bars, cutoff=cutoff)
+
+    assert list(out.index) == [
+        pd.Timestamp("2026-10-13 09:20:00", tz=IST),
+        pd.Timestamp("2026-10-13 09:25:00", tz=IST),
+        pd.Timestamp("2026-10-13 09:30:00", tz=IST),
+    ]
+    assert out["Volume"].isna().all()
+    assert out.loc[pd.Timestamp("2026-10-13 09:20:00", tz=IST), "Open"] == bars.iloc[0]["Open"]
+    assert out.loc[pd.Timestamp("2026-10-13 09:20:00", tz=IST), "Close"] == bars.iloc[4]["Close"]
+
+
+def test_worker_cycle_predicts_session_close_only_on_five_minute_anchors(tmp_path, monkeypatch):
+    import json
+    import autonomous_intraday_worker as worker_module
+    from audit_autonomous_intraday_outcomes import evaluate_record
+
+    worker = worker_module.AutonomousIntradayWorker(
+        segment="service",
+        root=tmp_path,
+        flush_every=99,
+    )
+    worker.symbols = ["SBIN"]
+    worker.last_watchlist_refresh = 1e12
+    worker.last_news_context_refresh = 1e12
+
+    monkeypatch.setattr(worker, "_hydrate_daily_ledger", lambda: None)
+    monkeypatch.setattr(worker, "_refresh_news_context_if_due", lambda force=False: None)
+    monkeypatch.setattr(worker, "_refresh_watchlist_if_due", lambda force=False: None)
+    monkeypatch.setattr(worker, "_persist_minute_snapshot", lambda now, res: {"status": "OK"})
+    monkeypatch.setattr(worker, "_flush", lambda final=False: {"status": "OK", "errors": []})
+
+    full_day_1m = _bars("2026-10-13 09:15", 375)
+    nifty_day_1m = _bars("2026-10-13 09:15", 375)
+    monkeypatch.setattr(
+        worker_module,
+        "_fetch_stock_bars",
+        lambda sym: (full_day_1m.copy(), "INDSTOCKS_API", {}),
+    )
+    monkeypatch.setattr(
+        worker_module,
+        "_fetch_market_bars",
+        lambda bench: (nifty_day_1m.copy(), "HIST"),
+    )
+
+    predict_calls = []
+
+    def fake_predict(sym, stock_hist, mkt_hist, slot):
+        predict_calls.append(slot)
+        target = pd.Timestamp("2026-10-13 15:30:00", tz=IST)
+        return [{
+            "symbol": sym,
+            "horizon_min": int((target - slot).total_seconds() // 60),
+            "calibration_horizon_min": 390,
+            "prediction_horizon": "session_close",
+            "decision_timestamp": slot.isoformat(),
+            "target_timestamp": target.isoformat(),
+            "signal_horizon_end": target.isoformat(),
+            "target_timestamp_utc": target.tz_convert("UTC").isoformat(),
+            "reference_close": 100.0,
+            "expected_return": 0.01,
+            "predicted_price": 101.0,
+            "price_forecast_status": "OK",
+            "probability_up": 0.65,
+            "signal": "BUY",
+            "model_version": "champ-v2",
+            "signal_reason": "CHAMPION_LIVE",
+        }]
+
+    monkeypatch.setattr(worker_module, "_predict_session_close_5m", fake_predict)
+
+    # Opening 5m bar still forming (09:15:10 IST): warms up cleanly with zero errors.
+    open_slot = worker.tick_once(datetime(2026, 10, 13, 9, 15, 10, tzinfo=IST))
+    assert open_slot["status"] == "PASS"
+    assert open_slot["summary"]["errors"] == []
+    assert open_slot["summary"]["predictions_written"] == 0
+    assert predict_calls == []
+
+    # Off-5m tick (10:19 is 4 min past 10:15 anchor, beyond 3m grace): no prediction emitted.
+    off_slot = worker.tick_once(datetime(2026, 10, 13, 10, 19, 10, tzinfo=IST))
+    assert off_slot["status"] == "PASS"
+    assert off_slot["summary"]["predictions_written"] == 0
+    assert predict_calls == []
+
+    # 15:25 5m tick (last decision anchor before 15:30 close): emits 1 session_close row.
+    on_slot = worker.tick_once(datetime(2026, 10, 13, 15, 25, 10, tzinfo=IST))
+    assert on_slot["status"] == "PASS"
+    assert on_slot["summary"]["predictions_written"] == 1
+    assert predict_calls == [pd.Timestamp("2026-10-13 15:25:00", tz=IST)]
+
+    # Post-close finalize at 15:32 IST persists the 15:30:00 closing bar into local parquet.
+    closed = worker.tick_once(datetime(2026, 10, 13, 15, 32, 0, tzinfo=IST))
+    assert closed["status"] == "MARKET_CLOSED"
+    assert closed["close_bar_finalize"]["status"] == "OK"
+    assert closed["close_bar_finalize"]["symbols_updated"] >= 1
+
+    ledger_rows = [json.loads(line) for line in worker.daily_ledger.read_text().splitlines() if line.strip()]
+    assert len(ledger_rows) == 1
+    row = ledger_rows[0]
+    assert row["prediction_horizon"] == "session_close"
+    assert row["horizon_min"] == 5
+    assert row["calibration_horizon_min"] == 390
+    assert pd.Timestamp(row["target_timestamp_utc"]) == pd.Timestamp("2026-10-13 15:30:00", tz=IST).tz_convert("UTC")
+
+    saved_bars = pd.read_parquet(tmp_path / "2026" / "10" / "13" / "bars" / "SBIN.parquet")
+    saved_bars.columns = [c.lower() for c in saved_bars.columns]
+    evaluated = evaluate_record(row, saved_bars)
+    assert evaluated["validation_status"] == "VALIDATED"
+    assert evaluated["actual_price"] == float(full_day_1m.iloc[-1]["Close"])
+
+
+def test_native_5m_worker_defaults_slot_normalization_and_backfill(tmp_path, monkeypatch):
+    from datetime import date
+    import autonomous_intraday_worker as worker_module
+    import backfill_missing_worker_actuals as backfill_mod
+    from selfdriving import sd_v2_runtime
+    import inspect
+
+    worker = worker_module.AutonomousIntradayWorker(segment="service", root=tmp_path)
+    assert worker.interval_seconds == 300
+    assert inspect.signature(sd_v2_runtime.beta_intraday_predict).parameters["decision_interval_minutes"].default == 5
+
+    # Open-stamped 5m session (09:15..15:25) shifts to close-stamped (09:20..15:30).
+    idx_5m_open = pd.date_range("2026-10-13 09:15", periods=75, freq="5min", tz=IST)
+    bars_5m_open = pd.DataFrame({
+        "Open": 100.0,
+        "High": 101.0,
+        "Low": 99.0,
+        "Close": 100.5 + np.arange(75) * 0.1,
+        "Volume": 1000.0,
+    }, index=idx_5m_open)
+
+    normalized = worker_module.normalize_5m_close_bars(bars_5m_open)
+    assert normalized.index[0] == pd.Timestamp("2026-10-13 09:20:00", tz=IST)
+    assert normalized.index[-1] == pd.Timestamp("2026-10-13 15:30:00", tz=IST)
+
+    # Idempotent if already close-stamped.
+    assert list(worker_module.normalize_5m_close_bars(normalized).index) == list(normalized.index)
+
+    completed_1525 = worker_module.current_session_completed_5m(
+        bars_5m_open, pd.Timestamp("2026-10-13 15:25:10", tz=IST)
+    )
+    assert completed_1525.index[-1] == pd.Timestamp("2026-10-13 15:25:00", tz=IST)
+
+    # Backfill fetches 5m bars including the 15:30 IST close bar.
+    monkeypatch.setattr(backfill_mod.yf, "download", lambda *args, **kwargs: bars_5m_open.copy())
+    backfilled = backfill_mod._fetch_yahoo_bars("SBIN", date(2026, 10, 13))
+    assert backfilled.index[0] == pd.Timestamp("2026-10-13 09:20:00", tz=IST)
+    assert backfilled.index[-1] == pd.Timestamp("2026-10-13 15:30:00", tz=IST)

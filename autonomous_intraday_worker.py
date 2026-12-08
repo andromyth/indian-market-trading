@@ -229,6 +229,287 @@ def current_session_completed(frame: pd.DataFrame, now: pd.Timestamp) -> pd.Data
     return x
 
 
+def _completed_history_until(frame: pd.DataFrame, now: pd.Timestamp) -> pd.DataFrame:
+    """Keep multi-session bars strictly before the forming minute for 5m resampling."""
+    x = normalize_bars(frame)
+    if x.empty:
+        return x
+    cutoff = pd.Timestamp(now)
+    cutoff = cutoff.tz_localize(IST) if cutoff.tzinfo is None else cutoff.tz_convert(IST)
+    return x.loc[x.index < cutoff.floor("min")].copy()
+
+
+def _is_sub_5m_cadence(index: pd.DatetimeIndex) -> bool:
+    if len(index) < 2:
+        return False
+    diffs = index.to_series().diff().dropna()
+    positive = diffs[diffs > pd.Timedelta(0)]
+    if positive.empty:
+        return False
+    return bool(positive.median() <= pd.Timedelta(minutes=2))
+
+
+def normalize_5m_close_bars(
+    frame: pd.DataFrame,
+    *,
+    cutoff: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Return close-stamped 5-minute regular-session bars (09:20..15:30 IST)."""
+    x = normalize_bars(frame)
+    if x.empty:
+        return x
+    if _is_sub_5m_cadence(x.index):
+        return resample_1m_to_5m_close(x, cutoff=cutoff)
+
+    sess = x.index.tz_convert(IST).normalize()
+    first_min = (x.index.hour * 60 + x.index.minute).to_series(index=x.index).groupby(sess).transform("min")
+    open_stamped = first_min == (OPEN.hour * 60 + OPEN.minute)
+    if open_stamped.any():
+        shifted = x.index + pd.Timedelta(minutes=ALL_NSE_CAPTURE_INTERVAL_MINUTES)
+        x = x.copy()
+        x.index = x.index.where(~open_stamped, shifted)
+        x = x.sort_index()
+        x = x[~x.index.duplicated(keep="last")]
+
+    bar_clock = x.index.time
+    x = x.loc[(bar_clock >= time(9, 20)) & (bar_clock <= CLOSE)].copy()
+    if cutoff is not None and not x.empty:
+        cutoff_ist = pd.Timestamp(cutoff)
+        cutoff_ist = cutoff_ist.tz_localize(IST) if cutoff_ist.tzinfo is None else cutoff_ist.tz_convert(IST)
+        x = x.loc[x.index <= cutoff_ist].copy()
+    x.index.name = "Datetime"
+    return x
+
+
+def current_session_completed_5m(frame: pd.DataFrame, now: pd.Timestamp) -> pd.DataFrame:
+    """Keep only today's completed close-stamped 5-minute bars (<= floor('5min'))."""
+    now_ist = pd.Timestamp(now)
+    now_ist = now_ist.tz_localize(IST) if now_ist.tzinfo is None else now_ist.tz_convert(IST)
+    slot_cutoff = now_ist.floor("5min")
+    bars_5m = normalize_5m_close_bars(frame, cutoff=slot_cutoff)
+    if bars_5m.empty:
+        return bars_5m
+    today = now_ist.date()
+    return bars_5m.loc[bars_5m.index.date == today].copy()
+
+
+def _completed_5m_until(frame: pd.DataFrame, cutoff: pd.Timestamp) -> pd.DataFrame:
+    cutoff_ist = pd.Timestamp(cutoff)
+    cutoff_ist = cutoff_ist.tz_localize(IST) if cutoff_ist.tzinfo is None else cutoff_ist.tz_convert(IST)
+    return normalize_5m_close_bars(frame, cutoff=cutoff_ist.floor("5min"))
+
+
+def resample_1m_to_5m_close(
+    frame: pd.DataFrame,
+    *,
+    cutoff: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Aggregate regular-session 1-minute bars into close-stamped 5-minute OHLCV."""
+    x = normalize_bars(frame)
+    if x.empty:
+        return x
+    clock = x.index.time
+    x = x.loc[(clock >= OPEN) & (clock < CLOSE)].copy()
+    if x.empty:
+        return x
+    if cutoff is not None:
+        cutoff_ist = pd.Timestamp(cutoff)
+        cutoff_ist = cutoff_ist.tz_localize(IST) if cutoff_ist.tzinfo is None else cutoff_ist.tz_convert(IST)
+        x = x.loc[x.index < cutoff_ist].copy()
+    if x.empty:
+        return x
+    bars_5m = (
+        x.resample("5min", label="right", closed="left")
+        .agg({
+            "Open": "first",
+            "High": "max",
+            "Low": "min",
+            "Close": "last",
+            "Volume": lambda s: s.sum(min_count=1),
+        })
+        .dropna(subset=["Open", "High", "Low", "Close"])
+    )
+    bar_clock = bars_5m.index.time
+    bars_5m = bars_5m.loc[(bar_clock >= time(9, 20)) & (bar_clock <= CLOSE)].copy()
+    bars_5m.index.name = "Datetime"
+    return bars_5m
+
+
+def _apply_session_close_edge_rule(
+    signal: str, expected_return: float | None, min_edge: float | None
+) -> str:
+    if signal not in {"BUY", "SELL"} or min_edge is None:
+        return signal
+    try:
+        edge = float(min_edge)
+    except (TypeError, ValueError):
+        return signal
+    if not np.isfinite(edge) or edge <= 0:
+        return signal
+    if expected_return is None or not np.isfinite(expected_return):
+        return "HOLD"
+    if signal == "BUY" and expected_return < edge:
+        return "HOLD"
+    if signal == "SELL" and expected_return > -edge:
+        return "HOLD"
+    return signal
+
+
+def _predict_session_close_5m(
+    symbol: str,
+    stock_bars_completed: pd.DataFrame,
+    market_bars_completed: pd.DataFrame,
+    decision_slot: pd.Timestamp,
+) -> list[dict[str, Any]]:
+    """Predict same-session 15:30 IST close on a completed 5-minute anchor bar."""
+    from all_nse_intraday_model import (
+        CALIBRATION_HORIZON_MINUTES,
+        HORIZON_NAME,
+        minutes_to_close,
+        session_close_timestamp,
+    )
+
+    root = str(symbol).upper().replace(".NS", "").replace(".BO", "")
+    slot = pd.Timestamp(decision_slot)
+    slot = slot.tz_localize(IST) if slot.tzinfo is None else slot.tz_convert(IST)
+    slot = slot.floor("5min")
+    horizon_min = minutes_to_close(slot)
+    if horizon_min <= 0:
+        return []
+
+    bars_5m = normalize_5m_close_bars(stock_bars_completed, cutoff=slot)
+    if bars_5m.empty or slot not in bars_5m.index:
+        return []
+    market_5m = normalize_5m_close_bars(market_bars_completed, cutoff=slot)
+    ref_close = float(bars_5m.loc[slot, "Close"])
+    target_ts = session_close_timestamp(slot)
+
+    def _build_row(
+        *,
+        probability: float,
+        expected_return: float | None,
+        signal: str,
+        model_version: str,
+        model_family: str,
+        feature_count: int,
+        non_missing: int,
+        signal_reason: str,
+    ) -> dict[str, Any]:
+        predicted_price = (
+            float(ref_close * (1.0 + expected_return))
+            if expected_return is not None and np.isfinite(expected_return) and np.isfinite(ref_close) and ref_close > 0
+            else np.nan
+        )
+        coverage = (float(non_missing) / float(feature_count)) if feature_count > 0 else np.nan
+        return {
+            "symbol": root,
+            "horizon_min": int(horizon_min),
+            "horizon_minutes": int(horizon_min),
+            "calibration_horizon_min": int(CALIBRATION_HORIZON_MINUTES),
+            "prediction_horizon": HORIZON_NAME,
+            "decision_timestamp": slot.isoformat(),
+            "target_timestamp": target_ts.isoformat(),
+            "signal_horizon_end": target_ts.isoformat(),
+            "target_timestamp_utc": target_ts.tz_convert("UTC").isoformat(),
+            "reference_close": ref_close,
+            "expected_return": expected_return if expected_return is not None and np.isfinite(expected_return) else np.nan,
+            "predicted_price": predicted_price,
+            "price_forecast_status": "OK" if np.isfinite(predicted_price) else "RETRAIN_REQUIRED",
+            "probability_up": float(probability),
+            "signal": str(signal or "HOLD").upper(),
+            "model_version": str(model_version),
+            "model_family": str(model_family),
+            "feature_coverage": coverage,
+            "active_model_feature_count": int(feature_count),
+            "signal_reason": signal_reason,
+        }
+
+    # Prefer the actively retrained nightly to-close champion when Drive is configured.
+    champion_error: str | None = None
+    try:
+        from persistent_store import gdrive_config
+        import champion_model_api as champion
+
+        if champion._CFG.get("store") is None and gdrive_config().get("configured"):
+            import daily_cycle
+
+            champion.configure(daily_cycle.make_drive_store())
+        if champion._CFG.get("store") is not None:
+            status = champion.model_status()
+            if status.get("manifest_sha256_match") is True:
+                features = list(status.get("features") or champion.active_feature_names())
+                prepared_mkt = champion.prepare_market_features(market_5m)
+                feats = champion._latest_features(
+                    bars_5m,
+                    market_df=market_5m,
+                    fno=None,
+                    decision_timestamp=slot,
+                    feature_names=features,
+                    prepared_market_features=prepared_mkt,
+                )
+                X = pd.DataFrame([[feats.get(col, np.nan) for col in features]], columns=features).astype("float32")
+                p_raw_arr, er_arr = champion.predict_raw_batch(X)
+                p_raw = float(np.clip(p_raw_arr[0], 0.0, 1.0))
+                p = float(np.clip(champion.calibrate_probability(p_raw), 0.0, 1.0))
+                expected_ret = float(er_arr[0]) if len(er_arr) and np.isfinite(er_arr[0]) else np.nan
+                buy_t, sell_t = champion.signal_thresholds()
+                raw_signal = "BUY" if p >= buy_t else ("SELL" if p <= sell_t else "HOLD")
+                signal = _apply_session_close_edge_rule(
+                    raw_signal,
+                    expected_ret if np.isfinite(expected_ret) else None,
+                    champion.signal_min_edge(),
+                )
+                non_missing = int(X.notna().sum(axis=1).iloc[0])
+                serving_mode = str(status.get("serving_mode") or "UNKNOWN").upper()
+                return [_build_row(
+                    probability=p,
+                    expected_return=expected_ret,
+                    signal=signal,
+                    model_version=str(status.get("model_version") or "all_nse_champion"),
+                    model_family=str(status.get("model_family") or "hgb_logistic_ensemble"),
+                    feature_count=len(features),
+                    non_missing=non_missing,
+                    signal_reason=f"CHAMPION_{serving_mode}",
+                )]
+    except Exception as exc:
+        champion_error = f"{type(exc).__name__}: {exc}"
+
+    # Fallback to the session-close 5m multifactor bundle (handles warm-up / single-day bars).
+    try:
+        import all_nse_intraday_model as legacy
+
+        legacy_status = legacy.model_status()
+        res = legacy.predict_symbol(
+            f"{root}.NS",
+            bars_5m,
+            market_df=market_5m,
+            decision_timestamp=slot,
+        )
+        return [_build_row(
+            probability=float(res["probability_up_session_close"]),
+            expected_return=res.get("expected_return_session_close"),
+            signal=str(res.get("signal") or "HOLD"),
+            model_version=str(legacy_status.get("model_version") or "all_nse_intraday_session_close"),
+            model_family=str(res.get("model_family") or "logistic_regression+ridge"),
+            feature_count=int(res.get("feature_count") or 0),
+            non_missing=int(res.get("non_missing_feature_count") or 0),
+            signal_reason="SESSION_CLOSE_5M_FALLBACK",
+        )]
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        if champion_error:
+            err_msg = f"champion=({champion_error}); fallback=({err_msg})"
+        return [{
+            "symbol": root,
+            "horizon_min": int(horizon_min),
+            "calibration_horizon_min": int(CALIBRATION_HORIZON_MINUTES),
+            "prediction_horizon": HORIZON_NAME,
+            "decision_timestamp": slot.isoformat(),
+            "signal": "HOLD",
+            "reason": err_msg,
+        }]
+
+
 def is_fresh_current_session(frame: pd.DataFrame, now: pd.Timestamp, max_age_seconds: int = MAX_DATA_AGE_SECONDS) -> tuple[bool, dict]:
     x = normalize_bars(frame)
     if x.empty:
@@ -298,78 +579,74 @@ def _watchlist(max_stocks: int) -> tuple[list[str], dict]:
         "message": built.get("message"),
     }
 
-def _fetch_yfinance_1m(ticker: str) -> pd.DataFrame:
-    """Fetch Yahoo's latest one-minute bars without the shared dashboard adapter.
-
-    The dashboard adapter can legitimately return an empty frame for symbols
-    whose other providers fail. For this worker, make one explicit Yahoo
-    attempt and normalize the raw yfinance shape at this boundary.
-    """
+def _fetch_yfinance_5m(ticker: str) -> pd.DataFrame:
+    """Fetch Yahoo's latest five-minute bars without the shared dashboard adapter."""
     import yfinance as yf
 
     raw = yf.download(
         str(ticker).strip(),
-        period="1d",
-        interval="1m",
+        period="5d",
+        interval="5m",
         auto_adjust=False,
         progress=False,
         threads=False,
         timeout=10,
         group_by="column",
     )
-    return normalize_bars(raw)
+    return normalize_5m_close_bars(raw)
 
 
 def _fetch_stock_bars(symbol: str) -> tuple[pd.DataFrame, str, dict]:
     root = symbol.replace(".NS", "").replace(".BO", "").upper()
     errors = []
 
-    # Prefer the configured read-only broker feed when present.
+    # Prefer native close-stamped 5-minute bars from the configured broker feed.
     try:
-        from indstocks_client import configured, historical_1m
+        from indstocks_client import configured, historical_5m
         if configured():
-            frame = normalize_bars(historical_1m(root, days=1))
+            frame = normalize_5m_close_bars(historical_5m(root, days=5))
             if not frame.empty:
-                return frame, "INDSTOCKS_API", {"attempts": ["indstocks_historical_1m"]}
-            errors.append("INDstocks returned no rows")
+                return frame, "INDSTOCKS_API_5M", {"attempts": ["indstocks_historical_5m"]}
+            errors.append("INDstocks 5m returned no rows")
     except Exception as exc:
-        errors.append(f"INDSTOCKS_API:{type(exc).__name__}:{exc}")
+        errors.append(f"INDSTOCKS_API_5M:{type(exc).__name__}:{exc}")
 
-    # NSE official chart is the first public fallback.
+    # Historical adapter 5m fallback (covers multi-session warm-up context cleanly).
+    try:
+        from data_fetcher import get_historical
+        frame = normalize_5m_close_bars(
+            get_historical(f"{root}.NS", period="5d", interval="5m", force_refresh=True)
+        )
+        if not frame.empty:
+            return frame, "HISTORICAL_ADAPTER_5M", {"attempts": ["indstocks_5m", "get_historical_5m"], "prior_errors": errors}
+        errors.append("historical 5m adapter returned no rows")
+    except Exception as exc:
+        errors.append(f"HISTORICAL_ADAPTER_5M:{type(exc).__name__}:{exc}")
+
+    # Direct Yahoo 5m fallback.
+    try:
+        frame = _fetch_yfinance_5m(f"{root}.NS")
+        if not frame.empty:
+            return frame, "YFINANCE_DIRECT_5M", {
+                "attempts": ["indstocks_5m", "get_historical_5m", "yfinance_5m"],
+                "prior_errors": errors,
+            }
+        errors.append("yfinance 5m returned no rows")
+    except Exception as exc:
+        errors.append(f"YFINANCE_DIRECT_5M:{type(exc).__name__}:{exc}")
+
+    # Public NSE chart fallback (1m prints aggregated directly to close-stamped 5m).
     try:
         from nse_data_layer import fetch_intraday_1m_current
-        frame = normalize_bars(fetch_intraday_1m_current(root, sync_drive=False, retries=1))
+        frame = resample_1m_to_5m_close(fetch_intraday_1m_current(root, sync_drive=False, retries=1))
         if not frame.empty:
-            return frame, "NSE_OFFICIAL_CHART", {"attempts": ["nse_official_chart"]}
+            return frame, "NSE_OFFICIAL_CHART_5M", {
+                "attempts": ["indstocks_5m", "get_historical_5m", "yfinance_5m", "nse_official_chart"],
+                "prior_errors": errors,
+            }
         errors.append("NSE official chart returned no rows")
     except Exception as exc:
         errors.append(f"NSE_OFFICIAL_CHART:{type(exc).__name__}:{exc}")
-
-    # The existing project's historical adapter supplies its configured
-    # provider fallback (including Yahoo reference history when available).
-    try:
-        from data_fetcher import get_historical
-        frame = normalize_bars(
-            get_historical(f"{root}.NS", period="1d", interval="1m", force_refresh=True)
-        )
-        if not frame.empty:
-            return frame, "HISTORICAL_ADAPTER_FALLBACK", {"attempts": ["indstocks", "nse_chart", "get_historical"], "prior_errors": errors}
-        errors.append("historical adapter returned no rows")
-    except Exception as exc:
-        errors.append(f"HISTORICAL_ADAPTER:{type(exc).__name__}:{exc}")
-
-    # Direct Yahoo fallback is separate from get_historical so a blocked NSE
-    # chart or empty historical adapter does not prevent the final provider try.
-    try:
-        frame = _fetch_yfinance_1m(f"{root}.NS")
-        if not frame.empty:
-            return frame, "YFINANCE_DIRECT", {
-                "attempts": ["indstocks", "nse_chart", "get_historical", "yfinance_download"],
-                "prior_errors": errors,
-            }
-        errors.append("yfinance returned no rows")
-    except Exception as exc:
-        errors.append(f"YFINANCE_DIRECT:{type(exc).__name__}:{exc}")
 
     raise RuntimeError("All stock-data sources failed: " + " | ".join(errors[-6:]))
 
@@ -378,30 +655,22 @@ def _fetch_market_bars(benchmark: str) -> tuple[pd.DataFrame, str]:
     errors = []
     try:
         from data_fetcher import get_historical
-        frame = normalize_bars(
-            get_historical(benchmark, period="1d", interval="1m", force_refresh=True)
+        frame = normalize_5m_close_bars(
+            get_historical(benchmark, period="5d", interval="5m", force_refresh=True)
         )
         if not frame.empty:
-            return frame, "HISTORICAL_ADAPTER"
-        errors.append("historical adapter returned no rows")
+            return frame, "HISTORICAL_ADAPTER_5M"
+        errors.append("historical 5m adapter returned no rows")
     except Exception as exc:
-        errors.append(f"historical adapter:{type(exc).__name__}:{exc}")
+        errors.append(f"historical 5m adapter:{type(exc).__name__}:{exc}")
 
     try:
-        import yfinance as yf
-        raw = yf.download(
-            benchmark, period="1d", interval="1m",
-            auto_adjust=False, progress=False, threads=False, timeout=10,
-            group_by="column",
-        )
-        # Normalize raw provider columns directly; the generic dashboard
-        # adapter is unnecessary here and can fail on duplicate flattened fields.
-        frame = normalize_bars(raw)
+        frame = _fetch_yfinance_5m(benchmark)
         if not frame.empty:
-            return frame, "YFINANCE_DIRECT"
-        errors.append("yfinance returned no rows")
+            return frame, "YFINANCE_DIRECT_5M"
+        errors.append("yfinance 5m returned no rows")
     except Exception as exc:
-        errors.append(f"yfinance:{type(exc).__name__}:{exc}")
+        errors.append(f"yfinance 5m:{type(exc).__name__}:{exc}")
 
     raise RuntimeError("All benchmark sources failed: " + " | ".join(errors[-4:]))
 
@@ -447,7 +716,7 @@ class AutonomousIntradayWorker:
         self,
         *,
         segment: str,
-        interval_seconds: int = 60,
+        interval_seconds: int = 300,
         refresh_watchlist_seconds: int = WATCHLIST_REFRESH_SECONDS_DEFAULT,
         flush_every: int = FLUSH_EVERY_DEFAULT,
         max_stocks: int = 5,
@@ -475,6 +744,7 @@ class AutonomousIntradayWorker:
         self.last_tick_key: str | None = None
         self.last_minute_snapshot_rows: list[dict[str, Any]] = []
         self._hydrated_ledger_day: str | None = None
+        self._tick_now_override: pd.Timestamp | None = None
         self.last_news_context_refresh = 0.0
         self.news_context_by_symbol: dict[str, dict[str, Any]] = {}
         self.market_news_context: dict[str, Any] = {}
@@ -919,8 +1189,8 @@ class AutonomousIntradayWorker:
         normalized = normalize_bars(frame)
         if normalized.empty:
             raise RuntimeError(f"No normalized bars to persist for {symbol}")
-        now = pd.Timestamp.now(tz=IST)
-        day_dir = self.root / f"{now:%Y}" / f"{now:%m}" / f"{now:%d}" / "bars"
+        bar_day = pd.Timestamp(normalized.index.max()).tz_convert(IST)
+        day_dir = self.root / f"{bar_day:%Y}" / f"{bar_day:%m}" / f"{bar_day:%d}" / "bars"
         day_dir.mkdir(parents=True, exist_ok=True)
         safe_symbol = "".join(
             char if char.isalnum() or char in {"_", "-", "^"} else "_"
@@ -1005,15 +1275,19 @@ class AutonomousIntradayWorker:
                 fh.write(json.dumps(_clean_json(row), sort_keys=True, separators=(",", ":")) + "\n")
 
     def _cycle(self) -> dict:
-        now = pd.Timestamp.now(tz=IST)
+        from all_nse_intraday_model import HORIZON_NAME, session_close_timestamp
+
+        now = self._tick_now_override if self._tick_now_override is not None else pd.Timestamp.now(tz=IST)
         self.last_minute_snapshot_rows = []
         # Refresh the shared Drive PIT archive before building the watchlist.
         self._refresh_news_context_if_due()
         self._refresh_watchlist_if_due()
+        prediction_slot = all_nse_capture_slot(now, ALL_NSE_CAPTURE_GRACE_MINUTES)
         summary = {
             "cycle": self.cycle_count,
             "observed_at_utc": now.tz_convert("UTC").isoformat(),
             "observed_at_ist": now.isoformat(),
+            "prediction_slot_ist": prediction_slot.isoformat() if prediction_slot is not None else None,
             "watchlist_symbols": list(self.symbols),
             "watchlist_status": self.watchlist_meta.get("status"),
             "news_context_status": self.news_context_status,
@@ -1046,16 +1320,21 @@ class AutonomousIntradayWorker:
             return summary
 
         # Fetch each index context once per cycle, then share it among symbols.
+        opening_5m_forming = OPEN <= now.time() < time(9, 20)
         benchmarks = sorted({benchmark_for_symbol(f"{s}.NS") for s in self.symbols})
-        market_frames: dict[str, tuple[pd.DataFrame, str, dict]] = {}
+        market_frames: dict[str, tuple[pd.DataFrame, str, dict, pd.DataFrame]] = {}
         for benchmark in benchmarks:
             try:
                 frame, source = _fetch_market_bars(benchmark)
-                completed = current_session_completed(frame, now)
+                completed = current_session_completed_5m(frame, now)
+                if completed.empty and opening_5m_forming:
+                    _log("benchmark_opening_5m_bar_forming", benchmark=benchmark)
+                    continue
+                history = _completed_5m_until(frame, prediction_slot or now.floor("5min"))
                 fresh, freshness = is_fresh_current_session(completed, now)
                 if not fresh:
                     raise RuntimeError("benchmark is stale: " + str(freshness))
-                market_frames[benchmark] = (completed, source, freshness)
+                market_frames[benchmark] = (completed, source, freshness, history)
                 summary["fresh_benchmark_count"] += 1
                 self._persist_bars_locally(benchmark, completed, source)
             except Exception as exc:
@@ -1073,9 +1352,27 @@ class AutonomousIntradayWorker:
             snapshot: dict[str, Any] | None = None
             try:
                 raw, source, source_meta = _fetch_stock_bars(root)
-                completed = current_session_completed(raw, now)
+                completed = current_session_completed_5m(raw, now)
+                history = _completed_5m_until(raw, prediction_slot or now.floor("5min"))
                 if completed.empty:
-                    raise RuntimeError("no completed one-minute bars for current session")
+                    if opening_5m_forming:
+                        summary["warmup_symbols"].append({
+                            "symbol": root,
+                            "rows": 0,
+                            "reason": "opening 5-minute bar [09:15..09:20) still forming",
+                        })
+                        snapshot_rows.append({
+                            "record_type": "intraday_minute_observation",
+                            "observation_id": f"{now:%Y%m%d_%H%M}|{root}",
+                            "observation_timestamp_utc": now.tz_convert("UTC").isoformat(),
+                            "observation_timestamp_ist": now.isoformat(),
+                            "symbol": root,
+                            "data_quality_status": "BLOCKED",
+                            "status_reason": "WAITING_FOR_FIRST_5M_BAR_0920",
+                            "predictions": [],
+                        })
+                        continue
+                    raise RuntimeError("no completed five-minute bars for current session")
                 fresh, stock_freshness = is_fresh_current_session(completed, now)
                 # Persist locally every cycle. Google Drive sync is batched every
                 # five cycles so it does not turn each ticker's minute fetch into
@@ -1156,32 +1453,44 @@ class AutonomousIntradayWorker:
                     })
                     continue
 
-                # Inference may start after the trained 15-minute opening
-                # window. The feature builder and model bundle still enforce
-                # per-feature coverage and emit ABSTAIN when inputs are not ready.
-                # Training keeps its separate 80-row/session minimum.
-                if len(completed) < 16:
+                if prediction_slot is None:
+                    snapshot["prediction_schedule_status"] = "NOT_FIVE_MINUTE_SLOT"
+                    continue
+
+                # Session-close predictions run only on 5-minute anchors after the
+                # 15-minute opening range completes (09:35..15:25 IST -> 15:30 close).
+                if len(completed) < 3:
                     snapshot["data_quality_status"] = "BLOCKED"
                     snapshot["status_reason"] = "MODEL_WARMUP_INSUFFICIENT_OPENING_HISTORY"
                     summary["warmup_symbols"].append({
                         "symbol": root,
                         "rows": int(len(completed)),
-                        "required": 16,
+                        "required": 3,
                     })
                     continue
 
-                from selfdriving.sd_v2_runtime import beta_intraday_predict
-                predictions = beta_intraday_predict(
-                    f"{root}.NS",
-                    completed,
-                    market_frames[benchmark][0],
-                    decision_interval_minutes=1,
+                if prediction_slot not in completed.index:
+                    snapshot["data_quality_status"] = "BLOCKED"
+                    snapshot["status_reason"] = "MODEL_WARMUP_INSUFFICIENT_5M_SLOT"
+                    summary["warmup_symbols"].append({
+                        "symbol": root,
+                        "rows": int(len(completed)),
+                        "slot_ist": prediction_slot.isoformat(),
+                        "reason": "no completed 5-minute candle at decision anchor",
+                    })
+                    continue
+
+                predictions = _predict_session_close_5m(
+                    root,
+                    history,
+                    market_frames[benchmark][3],
+                    prediction_slot,
                 )
                 predictions = self._apply_calibration(predictions)
                 if not predictions:
                     empty_error = {
                         "symbol": root,
-                        "error": "Intraday runtime produced no prediction rows after warmup",
+                        "error": "Session-close 5m predictor produced no prediction rows after warmup",
                     }
                     summary["prediction_errors"] += 1
                     summary["errors"].append(empty_error)
@@ -1216,14 +1525,25 @@ class AutonomousIntradayWorker:
                         horizon_min = int(result.get("horizon_min"))
                     except (TypeError, ValueError):
                         horizon_min = 0
-                    target_ts = (
-                        decision_ts + pd.Timedelta(minutes=horizon_min)
-                        if not pd.isna(decision_ts) and horizon_min > 0
-                        else pd.NaT
+                    stored_target = pd.to_datetime(
+                        result.get("target_timestamp_utc") or result.get("signal_horizon_end"),
+                        errors="coerce",
+                        utc=True,
                     )
+                    if not pd.isna(stored_target):
+                        target_ts = pd.Timestamp(stored_target)
+                    elif not pd.isna(decision_ts) and horizon_min > 0:
+                        target_ts = (
+                            session_close_timestamp(decision_ts).tz_convert("UTC")
+                            if str(result.get("prediction_horizon") or "").lower() == HORIZON_NAME
+                            else decision_ts + pd.Timedelta(minutes=horizon_min)
+                        )
+                    else:
+                        target_ts = pd.NaT
+                    horizon_key = result.get("prediction_horizon") or horizon_min
                     forecast_key = (
                         f"{root}|{decision_ts.isoformat() if not pd.isna(decision_ts) else now.tz_convert('UTC').isoformat()}"
-                        f"|{horizon_min}|{result.get('model_version', '')}"
+                        f"|{horizon_key}|{result.get('model_version', '')}"
                     )
                     record = {
                         **result,
@@ -1323,6 +1643,65 @@ class AutonomousIntradayWorker:
         _log("cycle_completed", **summary)
         return summary
 
+    def _ledger_symbols_for_session(self) -> list[str]:
+        if self.daily_ledger is None or not self.daily_ledger.is_file():
+            return []
+        symbols: list[str] = []
+        seen: set[str] = set()
+        for line in self.daily_ledger.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            sym = str(row.get("symbol") or "").strip().upper().replace(".NS", "").replace(".BO", "")
+            if sym and sym not in seen:
+                seen.add(sym)
+                symbols.append(sym)
+        return symbols
+
+    def _finalize_session_close_bars(self, now: pd.Timestamp) -> dict[str, Any]:
+        """Persist regular-session closing bars (including the 15:30 IST close stamp) after close."""
+        now_ist = pd.Timestamp(now)
+        now_ist = now_ist.tz_localize(IST) if now_ist.tzinfo is None else now_ist.tz_convert(IST)
+        today = now_ist.date()
+        session_close_ts = pd.Timestamp.combine(today, CLOSE).tz_localize(IST)
+        if now_ist < session_close_ts:
+            return {"status": "BEFORE_CLOSE", "symbols_updated": 0}
+
+        try:
+            self._hydrate_daily_ledger()
+        except Exception as exc:
+            _log("session_close_ledger_hydration_failed", error=f"{type(exc).__name__}: {exc}")
+
+        candidates = list(dict.fromkeys([
+            *self._ledger_symbols_for_session(),
+            *(str(s).upper().replace(".NS", "").replace(".BO", "") for s in self.symbols),
+            *list(self.session_frames.keys()),
+        ]))
+        if not candidates:
+            return {"status": "NO_SESSION_SYMBOLS", "symbols_updated": 0}
+
+        updated = 0
+        errors: list[dict[str, str]] = []
+        for sym in candidates:
+            is_benchmark = str(sym).startswith("^")
+            try:
+                if is_benchmark:
+                    raw, source = _fetch_market_bars(sym)
+                else:
+                    raw, source, _ = _fetch_stock_bars(sym)
+                bars = normalize_5m_close_bars(raw, cutoff=session_close_ts)
+                today_bars = bars.loc[bars.index.date == today].copy()
+                if today_bars.empty:
+                    continue
+                self._persist_bars_locally(sym, today_bars, source)
+                updated += 1
+            except Exception as exc:
+                errors.append({"symbol": sym, "error": f"{type(exc).__name__}: {exc}"})
+        return {"status": "OK" if not errors else "PARTIAL", "symbols_updated": updated, "errors": errors}
+
     def tick_once(self, now_value: datetime | None = None) -> dict[str, Any]:
         """Execute one prediction cycle for the persistent Cloud Run service.
 
@@ -1384,48 +1763,60 @@ class AutonomousIntradayWorker:
                     and (local_ledger_has_rows or has_local_bar_frames)
                 )
             )
+            close_bar_finalize = None
             if should_final_flush:
+                if is_nse_trading_day(now_dt.date()) and now_dt.time() >= CLOSE:
+                    close_bar_finalize = self._finalize_session_close_bars(now)
                 final_flush = self._flush(final=True)
                 self.run_status = "STOPPED" if final_flush.get("status") == "OK" else "PERSISTENCE_ERROR"
-                _log("market_session_worker_stopped", at_ist=now_dt.isoformat(), final_flush=final_flush)
+                _log(
+                    "market_session_worker_stopped",
+                    at_ist=now_dt.isoformat(),
+                    close_bar_finalize=close_bar_finalize,
+                    final_flush=final_flush,
+                )
             return {
                 "status": "MARKET_CLOSED",
                 "at_ist": now_dt.isoformat(),
                 "nse_trading_day": is_nse_trading_day(now_dt.date()),
+                "close_bar_finalize": close_bar_finalize,
                 "run_status": self.run_status,
             }
 
-        minute_key = now.floor("min").isoformat()
-        if self.last_tick_key == minute_key:
-            return {"status": "DUPLICATE_MINUTE_SKIPPED", "minute": minute_key}
+        slot_key = now.floor("5min").isoformat()
+        if self.last_tick_key == slot_key:
+            return {"status": "DUPLICATE_MINUTE_SKIPPED", "minute": slot_key}
 
         try:
             self._hydrate_daily_ledger()
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
             self.run_status = "PERSISTENCE_ERROR"
-            _log("daily_prediction_ledger_hydration_failed", minute=minute_key, error=error)
-            return {"status": "PERSISTENCE_ERROR", "minute": minute_key, "error": error}
+            _log("daily_prediction_ledger_hydration_failed", minute=slot_key, error=error)
+            return {"status": "PERSISTENCE_ERROR", "minute": slot_key, "error": error}
 
-        self.last_tick_key = minute_key
+        self.last_tick_key = slot_key
         self.run_status = "RUNNING"
         self.cycle_count += 1
-        _log("minute_tick_started", minute=minute_key, cycle=self.cycle_count,
+        _log("minute_tick_started", minute=slot_key, cycle=self.cycle_count,
              interval_seconds=self.interval_seconds)
         try:
+            self._tick_now_override = now if now_value is not None else None
             summary = self._cycle()
             self.last_cycle_summary = summary
             result: dict[str, Any] = {
                 "status": "PASS" if not summary.get("errors") else "PARTIAL",
-                "minute": minute_key,
+                "minute": slot_key,
                 "cycle": self.cycle_count,
                 "summary": summary,
             }
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
             self.last_cycle_summary = {"status": "ERROR", "error": error}
-            result = {"status": "ERROR", "minute": minute_key, "error": error}
-            _log("minute_tick_failed", minute=minute_key, error=error)
+            result = {"status": "ERROR", "minute": slot_key, "error": error}
+            _log("minute_tick_failed", minute=slot_key, error=error)
+        finally:
+            self._tick_now_override = None
 
         # Save the compact prediction + contemporaneous actual-price snapshot on
         # every scheduled worker tick. The larger bars and append-only daily
@@ -1442,7 +1833,7 @@ class AutonomousIntradayWorker:
                 result["minute_snapshot"] = {"status": "ERROR", "error": error}
                 result["status"] = "PERSISTENCE_ERROR"
                 self.run_status = "PERSISTENCE_ERROR"
-                _log("minute_snapshot_persist_failed", minute=minute_key, error=error)
+                _log("minute_snapshot_persist_failed", minute=slot_key, error=error)
 
         # Capture current market quotes and pooled-model predictions for the
         # official NSE equity universe only on five-minute session anchors.
@@ -1484,7 +1875,7 @@ class AutonomousIntradayWorker:
                 ):
                     _log(
                         "all_universe_minute_capture_degraded",
-                        minute=minute_key,
+                        minute=slot_key,
                         capture_slot=pd.Timestamp(capture_slot).isoformat(),
                         capture_status=all_universe_capture.get("status"),
                         shard_count_completed=all_universe_capture.get("shard_count_completed"),
@@ -1500,17 +1891,17 @@ class AutonomousIntradayWorker:
                 result["all_universe_capture"] = {
                     "status": "ERROR",
                     "error": capture_error,
-                    "cycle_minute_ist": minute_key,
+                    "cycle_minute_ist": slot_key,
                 }
                 _log(
                     "all_universe_minute_capture_failed",
-                    minute=minute_key,
+                    minute=slot_key,
                     error=capture_error,
                 )
         else:
             result["all_universe_capture"] = {
                 "status": "NOT_SCHEDULED",
-                "cycle_minute_ist": minute_key,
+                "cycle_minute_ist": slot_key,
                 "capture_interval_minutes": ALL_NSE_CAPTURE_INTERVAL_MINUTES,
                 "reason": (
                     "Full-NSE capture runs only on five-minute session anchors "
@@ -1689,11 +2080,15 @@ class AutonomousIntradayWorker:
                 if segment_should_stop(datetime.now(IST), self.segment):
                     break
 
-                # Align polls to the next minute wall-clock boundary. If a cycle
-                # overruns, continue immediately rather than adding another 60 s.
+                # Align polls to the configured 5-minute wall-clock boundary.
                 elapsed = time_module.monotonic() - cycle_started
                 now_time = datetime.now(IST)
-                delay_to_boundary = 60.0 - (now_time.second + now_time.microsecond / 1_000_000.0)
+                mod_base = max(60, int(self.interval_seconds))
+                seconds_into_slot = (
+                    (now_time.minute * 60 + now_time.second + now_time.microsecond / 1_000_000.0)
+                    % mod_base
+                )
+                delay_to_boundary = mod_base - seconds_into_slot
                 delay = max(1.0, delay_to_boundary)
                 if elapsed >= self.interval_seconds:
                     delay = min(delay, 1.0)
@@ -1702,6 +2097,9 @@ class AutonomousIntradayWorker:
             self.run_status = "INTERRUPTED"
             _log("worker_interrupted", cycles=self.cycle_count)
         finally:
+            stop_now = datetime.now(IST)
+            if is_nse_trading_day(stop_now.date()) and stop_now.time() >= CLOSE:
+                self._finalize_session_close_bars(pd.Timestamp(stop_now))
             final_flush = self._flush(final=True)
             self.run_status = "STOPPED"
             _log(
@@ -1709,7 +2107,7 @@ class AutonomousIntradayWorker:
                 segment=self.segment,
                 cycles=self.cycle_count,
                 final_flush=final_flush,
-                stopped_at_ist=datetime.now(IST).isoformat(),
+                stopped_at_ist=stop_now.isoformat(),
             )
 
         return 1 if final_flush.get("status") != "OK" else 0
@@ -1718,7 +2116,7 @@ class AutonomousIntradayWorker:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run unattended NSE intraday data/prediction worker.")
     parser.add_argument("--segment", choices=["morning", "afternoon", "once"], required=True)
-    parser.add_argument("--interval-seconds", type=int, default=60)
+    parser.add_argument("--interval-seconds", type=int, default=300)
     parser.add_argument("--refresh-watchlist-seconds", type=int, default=WATCHLIST_REFRESH_SECONDS_DEFAULT)
     parser.add_argument("--flush-every", type=int, default=FLUSH_EVERY_DEFAULT)
     parser.add_argument("--max-stocks", type=int, default=int(os.getenv("AUTONOMOUS_INTRADAY_MAX_STOCKS", "5")))

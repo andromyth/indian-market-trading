@@ -23,7 +23,7 @@ import yfinance as yf
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseDownload
 
-from autonomous_intraday_worker import normalize_bars
+from autonomous_intraday_worker import normalize_5m_close_bars, normalize_bars
 from persistent_store import GoogleDriveStore, drive_status
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -104,7 +104,7 @@ def _fetch_yahoo_bars(symbol: str, session_day: date) -> pd.DataFrame:
         ticker,
         start=start,
         end=end,
-        interval="1m",
+        interval="5m",
         prepost=False,
         auto_adjust=False,
         actions=False,
@@ -113,13 +113,13 @@ def _fetch_yahoo_bars(symbol: str, session_day: date) -> pd.DataFrame:
         timeout=20,
         group_by="column",
     )
-    bars = normalize_bars(raw)
+    bars = normalize_5m_close_bars(raw)
     if bars.empty:
         return bars
     idx = bars.index.tz_convert(IST)
     is_day = idx.date == session_day
-    is_session = (idx.time >= datetime.strptime("09:15", "%H:%M").time()) & (
-        idx.time < datetime.strptime("15:30", "%H:%M").time()
+    is_session = (idx.time >= datetime.strptime("09:20", "%H:%M").time()) & (
+        idx.time <= datetime.strptime("15:30", "%H:%M").time()
     )
     bars = bars.loc[is_day & is_session].copy()
     bars = bars.loc[~bars.index.duplicated(keep="last")].sort_index()

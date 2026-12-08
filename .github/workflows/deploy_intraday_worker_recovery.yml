@@ -5,7 +5,9 @@ on:
     branches:
       - main
     paths:
+      - "autonomous_intraday_worker.py"
       - "autonomous_intraday_worker_service.py"
+      - "calibration_overlay.py"
       - ".github/workflows/deploy_intraday_worker_recovery.yml"
   workflow_dispatch:
     inputs:

@@ -65,7 +65,7 @@ class CalibrationOverlay:
             doc = self._document
             if not doc:
                 return row
-            horizon = row.get("horizon_min")
+            horizon = row.get("calibration_horizon_min", row.get("horizon_min"))
             version = row.get("model_version")
             key = ca.profile_key(horizon, version)
             profile = next((p for p in doc["profiles"] if isinstance(p, dict) and p.get("key") == key), None)

@@ -155,3 +155,83 @@ def test_runtime_diagnostic_snapshot_records_exact_inputs_and_nulls():
     assert result["price_return_1"] == pytest.approx(0.012345)
     assert result["volume_ratio"] is None
     assert result["missing_column"] is None
+
+
+def test_session_close_outcomes_pool_under_canonical_calibration_horizon(tmp_path, monkeypatch):
+    import io
+    import json
+    import persistent_store
+    import prediction_learning_engine as engine
+
+    bars = pd.DataFrame(
+        {"close": [100.0, 100.5, 101.0, 102.0]},
+        index=pd.DatetimeIndex(
+            pd.to_datetime([
+                "2026-10-13T09:35:00+05:30",
+                "2026-10-13T10:00:00+05:30",
+                "2026-10-13T15:25:00+05:30",
+                "2026-10-13T15:30:00+05:30",
+            ])
+        ),
+    )
+    bar_buf = io.BytesIO()
+    bars.to_parquet(bar_buf)
+
+    ledger_lines = "\n".join(json.dumps({
+        "symbol": "SBIN",
+        "decision_timestamp": dt,
+        "target_timestamp_utc": "2026-10-13T10:00:00Z",
+        "prediction_horizon": "session_close",
+        "horizon_min": h,
+        "calibration_horizon_min": 390,
+        "reference_close": 100.0,
+        "probability_up": 0.7,
+        "expected_return": 0.01,
+        "predicted_price": 101.0,
+        "signal": "BUY",
+        "model_version": "champ-v2",
+    }) for dt, h in [
+        ("2026-10-13T09:35:00+05:30", 355),
+        ("2026-10-13T15:25:00+05:30", 5),
+    ])
+
+    class FakeStore:
+        files = {}
+
+        def upload_or_update(self, path, remote, mime_type=None):
+            self.files[remote] = open(path, "rb").read()
+            return {"status": "OK", "remote_path": remote}
+
+    seen_calibration_frames = []
+
+    def fake_download(store, remote):
+        if remote.endswith("predictions_service.jsonl"):
+            return ledger_lines.encode("utf-8")
+        if remote.endswith("SBIN.parquet"):
+            return bar_buf.getvalue()
+        return None
+
+    real_autopilot = engine._run_calibration_autopilot
+
+    def spy_autopilot(store, frame, out_dir):
+        seen_calibration_frames.append(frame.copy())
+        return real_autopilot(store, frame, out_dir)
+
+    monkeypatch.setattr(persistent_store, "GoogleDriveStore", FakeStore)
+    monkeypatch.setattr(engine, "_download_drive_bytes", fake_download)
+    monkeypatch.setattr(engine, "_run_calibration_autopilot", spy_autopilot)
+
+    report = engine.run_learning(
+        pd.Timestamp("2026-10-13").date(),
+        pd.Timestamp("2026-10-13").date(),
+        segment="service",
+        output_dir=tmp_path,
+        sync_drive=False,
+    )
+
+    assert report["status"] == "COMPLETED"
+    assert len(seen_calibration_frames) == 1
+    assert set(seen_calibration_frames[0]["horizon_min"]) == {390}
+    assert report["calibration_autopilot"]["keys_evaluated"] == 1
+    registry_doc = json.loads((tmp_path / "calibration" / "calibration_registry.json").read_text(encoding="utf-8"))
+    assert "h390__champ-v2" in registry_doc["entries"]

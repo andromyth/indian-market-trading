@@ -663,6 +663,7 @@ def _build_outcomes(store: Any, records: list[tuple[str, dict[str, Any]]]) -> tu
             "decision_time_ist": decision_ts.tz_convert(IST).isoformat() if not pd.isna(decision_ts) else None,
             "target_time_ist": target_ts.tz_convert(IST).isoformat() if not pd.isna(target_ts) else None,
             "decision_time_bucket_session_close": _time_bucket(evaluated.get("decision_timestamp_utc")),
+            "prediction_horizon": str(record.get("prediction_horizon") or "").strip().lower(),
             "model_version": str(record.get("model_version") or "UNKNOWN"),
             "model_family": str(record.get("model_family") or "UNKNOWN"),
             "source": str(record.get("source") or "UNKNOWN"),
@@ -1032,7 +1033,14 @@ def run_learning(
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    calibration_result = _run_calibration_autopilot(store, frame, out_dir)
+    calibration_frame = frame.copy()
+    if not calibration_frame.empty and "prediction_horizon" in calibration_frame.columns:
+        from all_nse_intraday_model import CALIBRATION_HORIZON_MINUTES
+
+        close_mask = calibration_frame["prediction_horizon"].astype(str).str.lower().isin({"session_close", "close"})
+        if close_mask.any():
+            calibration_frame.loc[close_mask, "horizon_min"] = int(CALIBRATION_HORIZON_MINUTES)
+    calibration_result = _run_calibration_autopilot(store, calibration_frame, out_dir)
     report["calibration_autopilot"] = calibration_result
     if calibration_result.get("status") in AUTOPILOT_FAILURE_STATUSES | {"AUTOPILOT_RUN_FAILED"}:
         report["status"] = "CALIBRATION_AUTOPILOT_FAILED"
