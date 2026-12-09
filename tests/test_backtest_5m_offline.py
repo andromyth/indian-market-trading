@@ -151,6 +151,36 @@ def test_upload_report_skips_empty_and_writes_latest(tmp_path, monkeypatch):
     assert (out / "latest.json").is_file()
 
 
+def test_cli_entrypoint_runs_and_reports_failures(frozen, tmp_path):
+    work = tmp_path / "cli_work"
+    rc = B.main([
+        "--work-root", str(work),
+        "--drive-root", str(frozen["drive"]),
+        "--bundle-file", str(frozen["bundle"]),
+        "--sessions", "90",
+        "--holdout-sessions", "20",
+        "--max-symbols", "3",
+        "--no-upload",
+    ])
+    assert rc == 0
+    run = json.loads((work / "run.json").read_text(encoding="utf-8"))
+    assert run["holdout_clean"] is True
+    assert run["mode"] == "local"
+
+    blocked = tmp_path / "cli_blocked"
+    rc = B.main([
+        "--work-root", str(blocked),
+        "--drive-root", str(frozen["drive"]),
+        "--bundle-file", str(frozen["bundle"]),
+        "--sessions", "90",
+        "--holdout-sessions", "30",
+        "--max-symbols", "3",
+        "--no-upload",
+    ])
+    assert rc == 1
+    assert not (blocked / "run.json").exists()
+
+
 def test_to_close_bundle_is_rejected_unless_forced(frozen):
     import joblib
 
