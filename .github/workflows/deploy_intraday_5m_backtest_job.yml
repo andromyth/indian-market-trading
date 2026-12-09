@@ -1,0 +1,151 @@
+name: Deploy and run the Drive-only 5m backtest
+
+# Nightly (21:30 IST, after the 20:15 IST retrain has finished) the frozen horizon bundle
+# is replayed over the stored 5m archive. This job never fetches a bar and never retrains:
+# it only reads Drive and writes a report back to Drive.
+#
+# The schedule stays OFF until the first manual run passes. Turn it on by setting the
+# repository variable INTRADAY_5M_BACKTEST_SCHEDULE=on.
+
+on:
+  workflow_dispatch:
+    inputs:
+      start:
+        description: Start an execution after deploying
+        type: boolean
+        default: true
+      sessions:
+        description: Sessions to replay (frozen bundle window)
+        default: "500"
+      holdout_sessions:
+        description: Out-of-sample sessions at the end of the window
+        default: "150"
+      bundle_run:
+        description: Optional retrain run id (reads <bundle_prefix>/runs/<id>/candidate_bundle.joblib; use bundle_prefix=models/horizon for a retrain candidate)
+        default: ""
+      bundle_prefix:
+        description: Drive prefix holding the bundle
+        default: production_data/all_nse_horizon_champion
+      max_symbols:
+        description: Maximum symbols
+        default: "500"
+      universe:
+        description: Universe selector
+        default: pinned
+      cost_bps:
+        description: Round-trip cost in basis points
+        default: "30"
+  schedule:
+    # 16:00 UTC = 21:30 IST, Monday-Friday.
+    - cron: "0 16 * * 1-5"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: intraday-5m-backtest
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event_name != 'schedule' || vars.INTRADAY_5M_BACKTEST_SCHEDULE == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PROJECT_ID: indian-market-trading
+      REGION: asia-south1
+      JOB: intraday-5m-backtest
+      IMAGE_REPO: asia-south1-docker.pkg.dev/indian-market-trading/cloud-run-source-deploy
+      BUNDLE_PREFIX: ${{ github.event.inputs.bundle_prefix || 'production_data/all_nse_horizon_champion' }}
+      BUNDLE_RUN: ${{ github.event.inputs.bundle_run || '' }}
+      SESSIONS: ${{ github.event.inputs.sessions || '500' }}
+      HOLDOUT: ${{ github.event.inputs.holdout_sessions || '150' }}
+      MAX_SYMBOLS: ${{ github.event.inputs.max_symbols || '500' }}
+      UNIVERSE: ${{ github.event.inputs.universe || 'pinned' }}
+      COST_BPS: ${{ github.event.inputs.cost_bps || '30' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          project_id: indian-market-trading
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: indian-market-trading
+
+      - name: Cancel any running execution
+        shell: bash
+        run: |
+          set -uo pipefail
+          for ex in $(gcloud run jobs executions list --job="$JOB" \
+            --project="$PROJECT_ID" --region="$REGION" --format='value(name)'); do
+            gcloud run jobs executions cancel "$ex" \
+              --project="$PROJECT_ID" --region="$REGION" --quiet || true
+          done
+
+      - name: Build and deploy the backtest job
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="$IMAGE_REPO/intraday-5m-backtest:$GITHUB_SHA"
+          echo "BACKTEST_JOB_IMAGE=$IMAGE"
+          if ! gcloud builds submit \
+            --project="$PROJECT_ID" \
+            --config=cloudbuild-backfill-job.yaml \
+            --substitutions="_IMAGE=$IMAGE" \
+            . ; then
+            echo "CLOUD_BUILD_FAILED"
+            BUILD_ID="$(gcloud builds list --project="$PROJECT_ID" --limit=1 --format='value(id)')"
+            echo "CLOUD_BUILD_FAILED_ID=$BUILD_ID"
+            gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" 2>&1 | tail -n 80 || true
+            exit 1
+          fi
+
+          # No INDstocks secrets and no INDstocks env: this path is Drive read-only.
+          EXTRA=""
+          if [ -n "$BUNDLE_RUN" ]; then
+            EXTRA=",--bundle-run=$BUNDLE_RUN"
+          fi
+          gcloud run jobs deploy "$JOB" \
+            --project="$PROJECT_ID" \
+            --region="$REGION" \
+            --image="$IMAGE" \
+            --service-account "indian-market-intraday-runtime@$PROJECT_ID.iam.gserviceaccount.com" \
+            --cpu 8 --memory 32Gi --task-timeout 61200 --max-retries 1 \
+            --command python \
+            --args="-u,backtest_5m_offline.py,--work-root,/tmp/backtest_5m,--bundle-prefix=$BUNDLE_PREFIX,--sessions=$SESSIONS,--holdout-sessions=$HOLDOUT,--max-symbols=$MAX_SYMBOLS,--universe=$UNIVERSE,--cost-bps=$COST_BPS,--upload-prefix,production_data/backtests/intraday_5m$EXTRA" \
+            --set-secrets "GOOGLE_DRIVE_ROOT_ID=google-drive-root-id:latest,GDRIVE_ROOT_FOLDER_ID=google-drive-root-id:latest,GOOGLE_OAUTH_TOKEN_JSON=google-oauth-token-json:latest"
+          gcloud run jobs describe "$JOB" --project="$PROJECT_ID" --region="$REGION" \
+            --format='yaml(spec.template.spec.template.spec.containers[0].image,spec.template.spec.template.spec.timeoutSeconds,spec.template.spec.template.spec.maxRetries,spec.template.spec.template.spec.serviceAccountName)'
+
+      - name: Start the backtest execution
+        if: github.event_name == 'schedule' || inputs.start
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXECUTION="$(gcloud run jobs execute "$JOB" \
+            --project="$PROJECT_ID" \
+            --region="$REGION" \
+            --format='value(name)')"
+          echo "BACKTEST_EXECUTION=$EXECUTION"
+          gcloud run jobs executions describe "$EXECUTION" \
+            --project="$PROJECT_ID" --region="$REGION" \
+            --format='yaml(name,status.startTime,status.completionTime,status.conditions)'
+
+      - name: Show the run summary from the logs
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          sleep 20
+          gcloud logging read \
+            "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$JOB\"" \
+            --project="$PROJECT_ID" --limit=80 --order=asc \
+            --format='value(textPayload)' 2>/dev/null \
+            | grep -aE "BACKTEST_|Traceback|ERROR|FAILED" || true

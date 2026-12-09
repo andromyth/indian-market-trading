@@ -1,0 +1,676 @@
+#!/usr/bin/env python3
+"""Stage 3 of the Drive-only 5-minute backtest: stability, accuracy and net P&L.
+
+Reads the Stage 2 ledger (``ledger/symbol=<SYM>.parquet``) one symbol at a time and
+streams the aggregates, so 500 symbols x 500 sessions x 4 horizons never has to fit in
+memory at once.
+
+Labels are joined here, never stored in the ledger: the realised price is the archive
+``Close`` at ``target_ts`` (the bar is close-stamped, so that *is* the price at the
+horizon), and the realised return is ``realised / reference_close - 1``.
+
+Outputs (under ``--out-dir``, default ``<work>/analysis``):
+
+* ``summary.json``   - per-horizon accuracy, calibration, churn and net P&L
+* ``verdict.json``   - explicit PASS/FAIL checks
+* ``calibration.parquet``, ``flip_matrix.parquet``, ``lead_time.parquet``, ``equity.parquet``
+
+P&L convention: every fired signal is an independent decision->horizon trade entered at
+the decision bar's close and exited at ``target_ts``. Gross return is
+``direction * realised_return``; a flat round-trip cost (default 30 bps, sensitivity
+20/40) is charged per trade. This measures signal quality, not a capital-constrained
+portfolio, so overlapping symbols are intentionally not netted.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+import numpy as np
+import pandas as pd
+
+import retrain_to_close_job as R
+from assemble_native_5m_bars import _frame
+
+IST = "Asia/Kolkata"
+ANALYSIS_DIR = "analysis"
+AUC_BINS = 100
+CALIB_BINS = 10
+COST_BPS = (20.0, 30.0, 40.0)
+FLIP_LIMIT = 0.35
+COVERAGE_FLOOR = 0.85
+AUC_FLOOR = 0.52
+MIN_HOLDOUT_ROWS = 5_000
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+# --------------------------------------------------------------------------------------
+# small, testable math
+# --------------------------------------------------------------------------------------
+def horizon_label(k_steps: pd.Series, is_close: pd.Series) -> pd.Series:
+    """``close`` for the 15:30 horizon, ``k1``/``k3``/``k6`` for the fixed-step ones."""
+    k = k_steps.astype("int64").astype(str)
+    return pd.Series(np.where(is_close.astype(bool), "close", "k" + k), index=k_steps.index)
+
+
+def position_of(signal: pd.Series) -> np.ndarray:
+    s = signal.astype(str).str.upper().to_numpy()
+    return np.where(s == "BUY", 1.0, np.where(s == "SELL", -1.0, 0.0))
+
+
+def binned_auc(n_pos: np.ndarray, n_neg: np.ndarray) -> float:
+    """AUC of a score from per-bin positive/negative counts (bins in increasing score order)."""
+    n_pos = np.asarray(n_pos, float)
+    n_neg = np.asarray(n_neg, float)
+    total_pos, total_neg = n_pos.sum(), n_neg.sum()
+    if total_pos <= 0 or total_neg <= 0:
+        return float("nan")
+    below = np.concatenate([[0.0], np.cumsum(n_neg)])[:-1]
+    return float(np.sum(n_pos * (below + 0.5 * n_neg)) / (total_pos * total_neg))
+
+
+def stable_lead_minutes(close_signals: pd.Series, minutes_to_close: pd.Series) -> float:
+    """Minutes before 15:30 at which the close-horizon signal stopped changing for good."""
+    s = close_signals.astype(str).to_numpy()
+    if len(s) == 0:
+        return float("nan")
+    changes = np.flatnonzero(s[1:] != s[:-1])
+    first = int(changes[-1] + 1) if len(changes) else 0
+    return float(minutes_to_close.to_numpy(float)[first])
+
+
+def _lead_bucket(minutes: float) -> str:
+    if not np.isfinite(minutes):
+        return "unknown"
+    if minutes >= 180:
+        return "3h+"
+    if minutes >= 120:
+        return "2-3h"
+    if minutes >= 60:
+        return "1-2h"
+    if minutes >= 30:
+        return "30-60m"
+    return "<30m"
+
+
+# --------------------------------------------------------------------------------------
+# per-symbol streaming
+# --------------------------------------------------------------------------------------
+def _empty_stats(horizon: str, split: str) -> dict[str, Any]:
+    return {
+        "horizon": horizon,
+        "split": split,
+        "n": 0,
+        "n_up": 0,
+        "sum_p": 0.0,
+        "sum_er": 0.0,
+        "sum_fr": 0.0,
+        "sum_er_fr": 0.0,
+        "sum_er2": 0.0,
+        "sum_fr2": 0.0,
+        "sum_abs_er_minus_fr": 0.0,
+        "sum_brier": 0.0,
+        "sum_abs_fr": 0.0,
+    }
+
+
+def _add_stats(acc: dict[str, Any], p: np.ndarray, er: np.ndarray, fr: np.ndarray, y: np.ndarray) -> None:
+    acc["n"] += int(len(p))
+    acc["n_up"] += int(y.sum())
+    acc["sum_p"] += float(p.sum())
+    acc["sum_er"] += float(er.sum())
+    acc["sum_fr"] += float(fr.sum())
+    acc["sum_er_fr"] += float((er * fr).sum())
+    acc["sum_er2"] += float((er * er).sum())
+    acc["sum_fr2"] += float((fr * fr).sum())
+    acc["sum_abs_er_minus_fr"] += float(np.abs(er - fr).sum())
+    acc["sum_brier"] += float(((p - y) ** 2).sum())
+    acc["sum_abs_fr"] += float(np.abs(fr).sum())
+
+
+def _score_hist(p: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    idx = np.clip((p * AUC_BINS).astype(int), 0, AUC_BINS - 1)
+    return (
+        np.bincount(idx[y == 1], minlength=AUC_BINS),
+        np.bincount(idx[y == 0], minlength=AUC_BINS),
+    )
+
+
+def _calibration_rows(horizon: str, p: np.ndarray, er: np.ndarray, fr: np.ndarray, y: np.ndarray) -> pd.DataFrame:
+    idx = np.clip((p * CALIB_BINS).astype(int), 0, CALIB_BINS - 1)
+    frame = pd.DataFrame({"bin": idx, "p": p, "er": er, "fr": fr, "y": y})
+    grouped = frame.groupby("bin", sort=True).agg(
+        n=("p", "size"), sum_p=("p", "sum"), sum_y=("y", "sum"),
+        sum_er=("er", "sum"), sum_fr=("fr", "sum"),
+    )
+    grouped["horizon"] = horizon
+    return grouped.reset_index()
+
+
+def _flip_rows(frame: pd.DataFrame) -> pd.DataFrame:
+    """Adjacent-slot transitions inside one symbol, per horizon and signal variant."""
+    rows: list[pd.DataFrame] = []
+    ordered = frame.sort_values(["horizon", "decision_ts"])
+    for horizon, group in ordered.groupby("horizon", sort=True):
+        gap = group["decision_ts"].diff().eq(pd.Timedelta(minutes=5))
+        p = pd.to_numeric(group["p_up"], errors="coerce")
+        delta_p = p.diff().abs()
+        dir_from = np.sign(p.shift(1) - 0.5)
+        dir_to = np.sign(p - 0.5)
+        for variant, column in (("gated", "signal"), ("raw", "signal_raw")):
+            pair = pd.DataFrame(
+                {
+                    "from": group[column].shift(1),
+                    "to": group[column],
+                    "gap": gap,
+                    "delta_p": delta_p,
+                    "dir_from": dir_from,
+                    "dir_to": dir_to,
+                }
+            )
+            pair = pair[pair["gap"] & pair["from"].notna() & pair["to"].notna()]
+            if pair.empty:
+                continue
+            counts = pair.groupby(["from", "to"], sort=True).size().rename("count").reset_index()
+            counts["horizon"], counts["variant"] = horizon, variant
+            counts["direction_flip"] = float((pair["dir_from"] != pair["dir_to"]).mean())
+            counts["mean_abs_delta_p"] = float(pair["delta_p"].mean())
+            counts["transitions"] = int(len(pair))
+            rows.append(counts)
+    return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(
+        columns=["from", "to", "count", "horizon", "variant", "direction_flip", "mean_abs_delta_p", "transitions"]
+    )
+
+
+def _equity_rows(frame: pd.DataFrame) -> pd.DataFrame:
+    """Per-session gross/net sums for each horizon and signal variant."""
+    session = frame["decision_ts"].dt.strftime("%Y-%m-%d")
+    out: list[pd.DataFrame] = []
+    for variant, column in (("gated", "signal"), ("raw", "signal_raw")):
+        direction = position_of(frame[column])
+        gross = direction * frame["fr"].to_numpy(float)
+        traded = direction != 0
+        piece = pd.DataFrame(
+            {"session": session, "horizon": frame["horizon"], "variant": variant,
+             "gross": gross, "traded": traded, "win": traded & (gross > 0)}
+        )
+        piece = piece[piece["traded"]]
+        if piece.empty:
+            continue
+        out.append(
+            piece.groupby(["session", "horizon", "variant"], sort=True).agg(
+                trades=("gross", "size"), gross=("gross", "sum"), wins=("win", "sum")
+            ).reset_index()
+        )
+    return pd.concat(out, ignore_index=True) if out else pd.DataFrame(
+        columns=["session", "horizon", "variant", "trades", "gross", "wins"]
+    )
+
+
+def symbol_partials(
+    ledger: pd.DataFrame,
+    closes: pd.Series,
+    *,
+    holdout_sessions: Iterable[str],
+) -> dict[str, Any]:
+    """Every partial aggregate for one symbol ledger frame.
+
+    ``closes`` is the archive Close series (tz-aware IST) for this symbol; ``target_ts``
+    is reindexed against it to obtain the realised label.
+    """
+    frame = ledger.copy()
+    frame["horizon"] = horizon_label(frame["k_steps"], frame["is_close"])
+    frame["session"] = frame["decision_ts"].dt.strftime("%Y-%m-%d")
+    frame["realised"] = closes.reindex(pd.DatetimeIndex(frame["target_ts"])).to_numpy(float)
+    ref = frame["reference_close"].to_numpy(float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        frame["fr"] = frame["realised"] / ref - 1.0
+    frame = frame.replace([np.inf, -np.inf], np.nan)
+
+    frame["p_up"] = pd.to_numeric(frame["p_up"], errors="coerce")
+    frame["exp_return"] = pd.to_numeric(frame["exp_return"], errors="coerce")
+    frame["fr"] = pd.to_numeric(frame["fr"], errors="coerce")
+
+    holdout = set(holdout_sessions)
+    holdout_mask = frame["session"].isin(holdout)
+
+    quality = {
+        "rows": int(len(frame)),
+        "labelled": int(frame["fr"].notna().sum()),
+        "holdout": int((frame["fr"].notna() & holdout_mask).sum()),
+        "close_rows": int((frame["horizon"] == "close").sum()),
+        "coverage_sum": float(pd.to_numeric(frame["feature_coverage"], errors="coerce").sum()),
+        "coverage_n": int(pd.to_numeric(frame["feature_coverage"], errors="coerce").notna().sum()),
+        "below_70_sum": int((pd.to_numeric(frame["feature_coverage"], errors="coerce") < 0.70).sum()),
+    }
+
+    stats: dict[tuple[str, str], dict[str, Any]] = {}
+    hists: list[dict[str, Any]] = []
+    calib: list[pd.DataFrame] = []
+    base_ok = frame["fr"].notna() & frame["p_up"].notna() & frame["exp_return"].notna()
+    for horizon, group in frame.groupby("horizon", sort=True):
+        ok = base_ok.loc[group.index]
+        for split, mask in (("all", pd.Series(True, index=group.index)), ("holdout", holdout_mask.loc[group.index])):
+            sel = ok & mask
+            if not sel.any():
+                continue
+            sub = group.loc[sel]
+            p = sub["p_up"].to_numpy(float)
+            er = sub["exp_return"].to_numpy(float)
+            fr = sub["fr"].to_numpy(float)
+            y = (fr > 0).astype(float)
+            acc = stats.setdefault((horizon, split), _empty_stats(horizon, split))
+            _add_stats(acc, p, er, fr, y)
+            n_pos, n_neg = _score_hist(p, y)
+            hists.append({"horizon": horizon, "split": split, "n_pos": n_pos, "n_neg": n_neg})
+        if ok.any():
+            sub = group.loc[ok & holdout_mask.loc[group.index]]
+            if len(sub):
+                calib.append(
+                    _calibration_rows(
+                        horizon,
+                        sub["p_up"].to_numpy(float),
+                        sub["exp_return"].to_numpy(float),
+                        sub["fr"].to_numpy(float),
+                        (sub["fr"].to_numpy(float) > 0).astype(float),
+                    )
+                )
+
+    lead = (
+        frame.loc[frame["horizon"] == "close"]
+        .groupby("session", sort=True)
+        .apply(lambda g: pd.Series({
+            "final_signal": str(g["signal"].iloc[-1]),
+            "lead_minutes": stable_lead_minutes(g["signal"], g["minutes_to_close"]),
+        }), include_groups=False)
+        .reset_index()
+    )
+    lead["bucket"] = lead["lead_minutes"].map(_lead_bucket)
+    lead["symbol"] = str(frame["symbol"].iloc[0]) if len(frame) else ""
+
+    return {
+        "stats": list(stats.values()),
+        "hists": hists,
+        "calibration": pd.concat(calib, ignore_index=True) if calib else pd.DataFrame(),
+        "flips": _flip_rows(frame),
+        "equity": _equity_rows(frame),
+        "lead": lead,
+        "quality": quality,
+    }
+
+
+# --------------------------------------------------------------------------------------
+# aggregation / report
+# --------------------------------------------------------------------------------------
+def combine(partials: list[dict[str, Any]]) -> dict[str, Any]:
+    stats: dict[tuple[str, str], dict[str, Any]] = {}
+    for part in partials:
+        for row in part["stats"]:
+            key = (row["horizon"], row["split"])
+            acc = stats.setdefault(key, _empty_stats(*key))
+            for field, value in row.items():
+                if field in ("horizon", "split"):
+                    continue
+                acc[field] += value
+    hists: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = {}
+    for part in partials:
+        for row in part["hists"]:
+            key = (row["horizon"], row["split"])
+            n_pos, n_neg = hists.get(key, (np.zeros(AUC_BINS), np.zeros(AUC_BINS)))
+            hists[key] = (n_pos + row["n_pos"], n_neg + row["n_neg"])
+    frames = {name: [p[name] for p in partials if len(p[name])] for name in
+              ("calibration", "flips", "equity", "lead")}
+    merged = {name: (pd.concat(parts, ignore_index=True) if parts else pd.DataFrame())
+              for name, parts in frames.items()}
+    quality = {
+        "rows": sum(p["quality"]["rows"] for p in partials),
+        "labelled": sum(p["quality"]["labelled"] for p in partials),
+        "holdout": sum(p["quality"]["holdout"] for p in partials),
+        "close_rows": sum(p["quality"]["close_rows"] for p in partials),
+        "symbols": len(partials),
+    }
+    coverage_sum = sum(p["quality"]["coverage_sum"] for p in partials)
+    coverage_n = sum(p["quality"]["coverage_n"] for p in partials)
+    below = sum(p["quality"]["below_70_sum"] for p in partials)
+    rows = max(quality["rows"], 1)
+    quality["mean_coverage"] = float(coverage_sum / coverage_n) if coverage_n else float("nan")
+    quality["share_coverage_below_70"] = float(below / rows)
+    return {"stats": stats, "hists": hists, **merged, "quality": quality}
+
+
+def summarise(combined: dict[str, Any], *, holdout: int, cost_bps: float) -> dict[str, Any]:
+    by_horizon: dict[str, Any] = {}
+    for (horizon, split), acc in sorted(combined["stats"].items()):
+        if split != "all":
+            continue
+        hold = combined["stats"].get((horizon, "holdout"))
+        n_pos, n_neg = combined["hists"].get((horizon, "all"), (None, None))
+        n_pos_h, n_neg_h = combined["hists"].get((horizon, "holdout"), (None, None))
+        n = max(acc["n"], 1)
+        mean_p = acc["sum_p"] / n
+        er, fr = acc["sum_er"] / n, acc["sum_fr"] / n
+        cov_er = max(acc["sum_er2"] / n - er * er, 0.0)
+        cov_fr = max(acc["sum_fr2"] / n - fr * fr, 0.0)
+        denom = math_sqrt(cov_er * cov_fr)
+        ic = (acc["sum_er_fr"] / n - er * fr) / denom if denom > 0 else float("nan")
+        entry = {
+            "rows": int(acc["n"]),
+            "up_rate": acc["n_up"] / n,
+            "mean_p": mean_p,
+            "auc_all": binned_auc(*combined["hists"].get((horizon, "all"), (np.zeros(AUC_BINS),) * 2)),
+            "brier_all": acc["sum_brier"] / n,
+            "brier_baseline_all": (acc["n_up"] / n) * (1 - acc["n_up"] / n),
+            "mean_er_bps": er * 1e4,
+            "mean_fr_bps": fr * 1e4,
+            "mean_abs_fr_bps": acc["sum_abs_fr"] / n * 1e4,
+            "mae_er_bps": acc["sum_abs_er_minus_fr"] / n * 1e4,
+            "return_ic": ic,
+        }
+        if hold and hold["n"]:
+            nh = hold["n"]
+            entry.update(
+                {
+                    "holdout_rows": int(nh),
+                    "holdout_auc": binned_auc(*combined["hists"].get((horizon, "holdout"), (np.zeros(AUC_BINS),) * 2)),
+                    "holdout_brier": hold["sum_brier"] / nh,
+                    "holdout_brier_baseline": (hold["n_up"] / nh) * (1 - hold["n_up"] / nh),
+                    "holdout_up_rate": hold["n_up"] / nh,
+                    "holdout_mean_er_bps": hold["sum_er"] / nh * 1e4,
+                    "holdout_mean_fr_bps": hold["sum_fr"] / nh * 1e4,
+                    "holdout_mae_er_bps": hold["sum_abs_er_minus_fr"] / nh * 1e4,
+                }
+            )
+        by_horizon[horizon] = entry
+
+    flips = combined["flips"]
+    flip_summary: dict[str, Any] = {}
+    if len(flips):
+        for (horizon, variant), group in flips.groupby(["horizon", "variant"], sort=True):
+            transitions = int(group["transitions"].iloc[0])
+            same = float(group.loc[group["from"] == group["to"], "count"].sum())
+            flip_summary.setdefault(horizon, {})[variant] = {
+                "transitions": transitions,
+                "flip_rate": 1.0 - same / transitions if transitions else float("nan"),
+                "direction_flip_rate": float(group["direction_flip"].iloc[0]),
+                "mean_abs_delta_p": float(group["mean_abs_delta_p"].iloc[0]),
+            }
+
+    equity = combined["equity"]
+    pnl: dict[str, Any] = {}
+    if len(equity):
+        daily = equity.groupby(["session", "horizon", "variant"], sort=True).agg(
+            trades=("trades", "sum"), gross=("gross", "sum"), wins=("wins", "sum")
+        ).reset_index()
+        for variant in sorted(daily["variant"].unique()):
+            pnl[variant] = {}
+            for horizon, group in daily[daily["variant"] == variant].groupby("horizon", sort=True):
+                trades = int(group["trades"].sum())
+                if trades == 0:
+                    continue
+                gross = float(group["gross"].sum())
+                pnl[variant][horizon] = {
+                    "trades": trades,
+                    "hit_rate": float(group["wins"].sum()) / trades,
+                    "gross_bps": gross / trades * 1e4,
+                    **{f"net_bps_{int(c)}": (gross - c / 1e4 * trades) / trades * 1e4 for c in COST_BPS},
+                    "sessions_traded": int(group["session"].nunique()),
+                }
+                # daily net series for the equity curve (default cost)
+                group = group.assign(net=group["gross"] - cost_bps / 1e4 * group["trades"])
+                pnl[variant][horizon]["daily_net_bps"] = [float(v) * 1e4 for v in group["net"].to_numpy()]
+
+    lead = combined["lead"]
+    lead_summary: dict[str, Any] = {}
+    if len(lead):
+        buckets = lead["bucket"].value_counts(normalize=True, sort=False)
+        lead_summary = {
+            "mean_lead_minutes": float(lead["lead_minutes"].mean()),
+            "median_lead_minutes": float(lead["lead_minutes"].median()),
+            "share": {str(k): float(v) for k, v in buckets.items()},
+            "by_final_signal": {
+                str(sig): {
+                    "n": int(len(group)),
+                    "median_lead_minutes": float(group["lead_minutes"].median()),
+                }
+                for sig, group in lead.groupby("final_signal", sort=True)
+            },
+        }
+
+    return {
+        "generated_at": _now(),
+        "settings": {"holdout_sessions": int(holdout), "cost_bps": float(cost_bps), "cost_bps_grid": list(COST_BPS)},
+        "quality": combined["quality"],
+        "by_horizon": by_horizon,
+        "flip": flip_summary,
+        "pnl": pnl,
+        "lead_time": lead_summary,
+    }
+
+
+def math_sqrt(value: float) -> float:
+    return float(np.sqrt(value)) if value > 0 else 0.0
+
+
+def verdict_report(summary: dict[str, Any], *, policy_active: bool) -> dict[str, Any]:
+    """Explicit PASS/FAIL checks. The gated series is judged when the gate is active."""
+    variant = "gated" if policy_active else "raw"
+    close = summary["by_horizon"].get("close", {})
+    pnl = (summary.get("pnl", {}).get(variant) or {}).get("close", {})
+    flip = (summary.get("flip", {}).get("close") or {}).get(variant, {})
+    quality = summary.get("quality", {})
+    checks = {
+        "holdout_rows_sufficient": bool(close.get("holdout_rows", 0) >= MIN_HOLDOUT_ROWS),
+        "auc_close_above_chance": bool(close.get("holdout_auc", float("nan")) >= AUC_FLOOR),
+        "net_positive_after_40bps": bool(pnl.get("net_bps_40", float("-inf")) > 0),
+        "flip_rate_close_within_budget": bool(flip.get("flip_rate", float("nan")) <= FLIP_LIMIT),
+        "coverage_ok": bool(quality.get("mean_coverage", 0.0) >= COVERAGE_FLOOR),
+    }
+    failed = [name for name, ok in checks.items() if not ok]
+    return {
+        "generated_at": _now(),
+        "verdict": "PASS" if not failed else "FAIL",
+        "variant_judged": variant,
+        "checks": checks,
+        "failed": failed,
+        "thresholds": {
+            "min_holdout_rows": MIN_HOLDOUT_ROWS,
+            "auc_floor": AUC_FLOOR,
+            "flip_limit": FLIP_LIMIT,
+            "coverage_floor": COVERAGE_FLOOR,
+            "net_cost_bps": 40.0,
+        },
+    }
+
+
+# --------------------------------------------------------------------------------------
+# driver
+# --------------------------------------------------------------------------------------
+def analyse(
+    work_root: str | Path,
+    *,
+    out_dir: str | Path | None = None,
+    holdout_sessions: int = 150,
+    cost_bps: float = 30.0,
+    symbols: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Stream the ledger, join realised labels from the archive, and write the report."""
+    work = Path(work_root).resolve()
+    ledger_doc = json.loads((work / "ledger.json").read_text(encoding="utf-8"))
+    hydration = json.loads((work / "hydration.json").read_text(encoding="utf-8"))
+    archive_root = Path(hydration["archive_root"])
+    ledger_dir = Path(ledger_doc.get("ledger_dir") or work / "ledger")
+    target = Path(out_dir).resolve() if out_dir else work / ANALYSIS_DIR
+    target.mkdir(parents=True, exist_ok=True)
+
+    sessions = sorted({str(d) for d in (hydration.get("session_dates") or [])})
+    holdout = max(1, min(int(holdout_sessions), len(sessions))) if sessions else int(holdout_sessions)
+    holdout_set = set(sessions[-holdout:]) if sessions else set()
+
+    allow = {str(s).strip().upper() for s in (symbols or {}) if str(s).strip()}
+    paths = sorted(ledger_dir.glob("symbol=*.parquet"))
+    if allow:
+        paths = [p for p in paths if R._norm_symbol(p.stem.split("=", 1)[1]) in allow]
+    if not paths:
+        raise RuntimeError(f"no ledger parquet under {ledger_dir}")
+
+    partials: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    for index, path in enumerate(paths, 1):
+        symbol = R._norm_symbol(path.stem.split("=", 1)[1])
+        archive = archive_root / f"symbol={symbol}" / f"{symbol}.parquet"
+        if not archive.is_file():
+            candidates = sorted((archive_root / f"symbol={symbol}").glob("*.parquet"))
+            if not candidates:
+                skipped.append({"symbol": symbol, "reason": "archive_missing"})
+                continue
+            archive = candidates[0]
+        try:
+            ledger = pd.read_parquet(path)
+            if ledger.empty:
+                skipped.append({"symbol": symbol, "reason": "empty_ledger"})
+                continue
+            closes = _frame(archive)["Close"].astype(float).sort_index()
+            closes = closes[~closes.index.duplicated(keep="last")]
+            partials.append(symbol_partials(ledger, closes, holdout_sessions=holdout_set))
+        except Exception as exc:  # noqa: BLE001 - isolate one symbol
+            skipped.append({"symbol": symbol, "reason": f"{type(exc).__name__}: {exc}"})
+        if index % 25 == 0:
+            print(f"BACKTEST_ANALYSIS_PROGRESS symbols={index}/{len(paths)}", flush=True)
+
+    if not partials:
+        raise RuntimeError("no symbol ledger produced analysable rows")
+
+    combined = combine(partials)
+    summary = summarise(combined, holdout=holdout, cost_bps=cost_bps)
+    summary.update(
+        {
+            "ledger": {
+                "bundle_sha256": ledger_doc.get("bundle_sha256"),
+                "bundle_version": ledger_doc.get("bundle_version"),
+                "bundle_gate": ledger_doc.get("bundle_gate"),
+                "policy_active": ledger_doc.get("policy_active"),
+                "policy_note": ledger_doc.get("policy_note"),
+                "horizons": ledger_doc.get("horizons"),
+                "feature_count": ledger_doc.get("feature_count"),
+                "feature_warmup": ledger_doc.get("feature_warmup"),
+            },
+            "sessions": {
+                "first": sessions[0] if sessions else None,
+                "last": sessions[-1] if sessions else None,
+                "count": len(sessions),
+                "holdout_first": sessions[-holdout] if sessions else None,
+                "holdout_count": holdout,
+            },
+            "symbols": {
+                "analysed": len(partials),
+                "skipped": skipped,
+            },
+        }
+    )
+    verdict = verdict_report(summary, policy_active=bool(ledger_doc.get("policy_active")))
+
+    (target / "summary.json").write_text(json.dumps(summary, indent=2, default=_json_default), encoding="utf-8")
+    (target / "verdict.json").write_text(json.dumps(verdict, indent=2, sort_keys=True), encoding="utf-8")
+    _write_tables(combined, target)
+
+    print(
+        "BACKTEST_ANALYSIS="
+        + json.dumps(
+            {
+                "symbols": len(partials),
+                "rows": summary["quality"]["rows"],
+                "holdout": holdout,
+                "verdict": verdict["verdict"],
+                "failed": verdict["failed"],
+                "close_auc": summary["by_horizon"].get("close", {}).get("holdout_auc"),
+                "close_net_bps_30": (summary.get("pnl", {}).get("gated") or {}).get("close", {}).get("net_bps_30"),
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    return {"summary": summary, "verdict": verdict, "out_dir": str(target)}
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, (np.integer, np.floating)):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    return str(value)
+
+
+def _write_tables(combined: dict[str, Any], target: Path) -> None:
+    calib = combined["calibration"]
+    if len(calib):
+        grouped = calib.groupby(["horizon", "bin"], sort=True).agg(
+            n=("n", "sum"), sum_p=("sum_p", "sum"), sum_y=("sum_y", "sum"),
+            sum_er=("sum_er", "sum"), sum_fr=("sum_fr", "sum"),
+        ).reset_index()
+        grouped["mean_p"] = grouped["sum_p"] / grouped["n"]
+        grouped["frac_up"] = grouped["sum_y"] / grouped["n"]
+        grouped["mean_er_bps"] = grouped["sum_er"] / grouped["n"] * 1e4
+        grouped["mean_fr_bps"] = grouped["sum_fr"] / grouped["n"] * 1e4
+        grouped[["horizon", "bin", "n", "mean_p", "frac_up", "mean_er_bps", "mean_fr_bps"]].to_parquet(
+            target / "calibration.parquet", index=False
+        )
+    flips = combined["flips"]
+    if len(flips):
+        grouped = flips.groupby(["horizon", "variant", "from", "to"], sort=True).agg(
+            count=("count", "sum"),
+            direction_flip=("direction_flip", "first"),
+            mean_abs_delta_p=("mean_abs_delta_p", "first"),
+            transitions=("transitions", "sum"),
+        ).reset_index()
+        grouped["share"] = grouped["count"] / grouped["transitions"].replace(0, np.nan)
+        grouped.to_parquet(target / "flip_matrix.parquet", index=False)
+    equity = combined["equity"]
+    if len(equity):
+        daily = equity.groupby(["session", "horizon", "variant"], sort=True).agg(
+            trades=("trades", "sum"), gross=("gross", "sum"), wins=("wins", "sum")
+        ).reset_index().sort_values(["variant", "horizon", "session"])
+        daily["net_bps_30"] = (daily["gross"] - 0.0030 * daily["trades"]) / daily["trades"].replace(0, np.nan) * 1e4
+        daily["cum_gross_bps"] = daily.groupby(["variant", "horizon"], sort=True)["gross"].cumsum() * 1e4
+        net = daily["gross"] - 0.0030 * daily["trades"]
+        daily["cum_net_bps_30"] = net.groupby([daily["variant"], daily["horizon"]], sort=True).cumsum() * 1e4
+        daily.to_parquet(target / "equity.parquet", index=False)
+    lead = combined["lead"]
+    if len(lead):
+        buckets = lead.groupby("bucket", sort=True).agg(n=("lead_minutes", "size"))
+        buckets["share"] = buckets["n"] / buckets["n"].sum()
+        buckets["median_lead_minutes"] = lead.groupby("bucket", sort=True)["lead_minutes"].median()
+        buckets.reset_index().to_parquet(target / "lead_time.parquet", index=False)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--work-root", type=Path, default=Path("/tmp/backtest_5m"))
+    parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument("--holdout-sessions", type=int, default=150)
+    parser.add_argument("--cost-bps", type=float, default=30.0)
+    parser.add_argument("--symbols", default="")
+    args = parser.parse_args(argv)
+    symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()] or None
+    try:
+        analyse(
+            args.work_root,
+            out_dir=args.out_dir,
+            holdout_sessions=args.holdout_sessions,
+            cost_bps=args.cost_bps,
+            symbols=symbols,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"BACKTEST_ANALYSIS_FAILED {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
