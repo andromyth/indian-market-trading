@@ -1,0 +1,118 @@
+name: Inspect horizon bundle and retrain runs (read only)
+
+# Read-only. Answers three questions before the first 5m backtest run:
+#   1. does models/horizon have a promoted/verified latest.json?
+#   2. what is the newest candidate's trained_through and verdict?
+#   3. what does production_data/all_nse_horizon_champion/champion.json point at?
+# Never writes to Drive and never starts Cloud Run.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --disable-pip-version-check google-api-python-client google-auth google-auth-oauthlib
+      - name: Print horizon bundle metadata
+        shell: bash
+        run: |
+          python - <<'PY'
+          import io, json, os
+          from google.oauth2.credentials import Credentials
+          from google.auth.transport.requests import Request
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaIoBaseDownload
+
+          creds = Credentials.from_authorized_user_info(
+              json.loads(os.environ["GOOGLE_OAUTH_TOKEN_JSON"]),
+              scopes=["https://www.googleapis.com/auth/drive"])
+          if not creds.valid:
+              creds.refresh(Request())
+          svc = build("drive", "v3", credentials=creds, cache_discovery=False)
+          FOLDER = "application/vnd.google-apps.folder"
+
+          def children(fid):
+              out, page = [], None
+              while True:
+                  r = svc.files().list(
+                      q=f"'{fid}' in parents and trashed = false",
+                      pageSize=1000, pageToken=page,
+                      fields="nextPageToken,files(id,name,mimeType,size,modifiedTime)",
+                      supportsAllDrives=True, includeItemsFromAllDrives=True,
+                  ).execute()
+                  out.extend(r.get("files", []))
+                  page = r.get("nextPageToken")
+                  if not page:
+                      return out
+
+          def descend(parts):
+              cur = os.environ["GOOGLE_DRIVE_ROOT_ID"]
+              for part in parts:
+                  m = [x for x in children(cur) if x["name"] == part and x["mimeType"] == FOLDER]
+                  if not m:
+                      return None
+                  cur = m[0]["id"]
+              return cur
+
+          def read_text(item, limit=None):
+              buf = io.BytesIO()
+              dl = MediaIoBaseDownload(buf, svc.files().get_media(fileId=item["id"], supportsAllDrives=True))
+              done = False
+              while not done:
+                  _, done = dl.next_chunk()
+              text = buf.getvalue().decode("utf-8", "replace").replace("\n", " ")
+              return text[:limit] if limit else text
+
+          def show(folder, names):
+              if not folder:
+                  return
+              files = children(folder)
+              for name in names:
+                  hit = [x for x in files if x["name"] == name]
+                  if hit:
+                      print(f"{name}=" + read_text(hit[0]))
+
+          horizon = descend(["models", "horizon"])
+          print("HORIZON_FOLDER=" + ("FOUND" if horizon else "MISSING"))
+          if horizon:
+              files = children(horizon)
+              print("HORIZON_TOP_LEVEL=" + json.dumps(sorted(x["name"] for x in files)))
+              show(horizon, ["latest.json"])
+              runs = [x for x in files if x["name"] == "runs" and x["mimeType"] == FOLDER]
+              if runs:
+                  run_folders = sorted(
+                      [x for x in children(runs[0]["id"]) if x["mimeType"] == FOLDER],
+                      key=lambda x: x.get("modifiedTime", ""), reverse=True)
+                  print("HORIZON_RUN_FOLDER_COUNT=" + str(len(run_folders)))
+                  for rf in run_folders[:5]:
+                      rf_files = children(rf["id"])
+                      print("HORIZON_RUN " + rf["name"] + "=" + json.dumps({
+                          "files": sorted(x["name"] for x in rf_files),
+                          "modified": rf.get("modifiedTime"),
+                      }))
+                      for name in ("retrain_horizon_status.json", "retrain_status.json", "input_audit.json"):
+                          hit = [x for x in rf_files if x["name"] == name]
+                          if hit:
+                              print("HORIZON_STATUS " + rf["name"] + "=" + read_text(hit[0], 4000))
+
+          champion = descend(["production_data", "all_nse_horizon_champion"])
+          print("CHAMPION_FOLDER=" + ("FOUND" if champion else "MISSING"))
+          if champion:
+              files = children(champion)
+              print("CHAMPION_TOP_LEVEL=" + json.dumps(sorted(x["name"] for x in files)))
+              show(champion, ["champion.json", "latest.json"])
+              versions = [x for x in files if x["name"] == "versions" and x["mimeType"] == FOLDER]
+              if versions:
+                  print("CHAMPION_VERSIONS=" + json.dumps(sorted(x["name"] for x in children(versions[0]["id"]))))
+          PY
