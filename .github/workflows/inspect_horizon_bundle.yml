@@ -177,10 +177,10 @@ jobs:
                   print(f"CALENDAR_NO_PARQUET={symbol}")
                   continue
               df = pd.read_parquet(io.BytesIO(download(files[0])))
-              ts = pd.to_datetime(df["Timestamp"])
-              if getattr(ts.dt, "tz", None) is not None:
-                  ts = ts.dt.tz_convert("Asia/Kolkata")
-              counts = ts.dt.strftime("%Y-%m-%d").value_counts().sort_index()
+              idx = pd.DatetimeIndex(df["Timestamp"]) if "Timestamp" in df.columns else pd.DatetimeIndex(df.index)
+              if idx.tz is not None:
+                  idx = idx.tz_convert("Asia/Kolkata")
+              counts = pd.Series(idx.strftime("%Y-%m-%d")).value_counts().sort_index()
               dates = list(counts[counts >= 68].index)
               last = dates[-500:]
               print(f"CALENDAR {symbol}=" + json.dumps({
