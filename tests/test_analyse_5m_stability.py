@@ -101,6 +101,61 @@ def test_symbol_partials_joins_labels_and_measures_flips():
     assert lead["final_signal"] == "BUY" and lead["lead_minutes"] == 355  # last change is the 09:35 slot
 
 
+def _close_ledger(symbol: str, day: pd.Timestamp, p_values: list[float]) -> tuple[pd.DataFrame, pd.Series]:
+    """Minimal close-horizon ledger for one symbol on one session, plus its target closes."""
+    n = len(p_values)
+    slots = pd.date_range(day + pd.Timedelta(minutes=560), periods=n, freq="5min")
+    target = day + pd.Timedelta(minutes=930)
+    ledger = pd.DataFrame(
+        {
+            "decision_ts": slots,
+            "symbol": symbol,
+            "anchor_index": np.arange(1, n + 1, dtype="int16"),
+            "target_ts": [target] * n,
+            "horizon_minutes": np.full(n, 370, dtype="int16"),
+            "k_steps": np.full(n, 74, dtype="int16"),
+            "is_close": [True] * n,
+            "is_open": [False] * n,
+            "p_up": p_values,
+            "exp_return": np.full(n, 0.001),
+            "z_hat": np.zeros(n),
+            "signal": ["HOLD"] * n,
+            "signal_raw": ["HOLD"] * n,
+            "policy_active": True,
+            "reference_close": [100.0] * n,
+            "target_price": [100.1] * n,
+            "feature_coverage": [1.0] * n,
+            "minutes_to_close": np.arange(370, 370 - n, -1),
+            "bundle_sha256": "x",
+            "bundle_version": "v",
+            "feature_warmup": 0,
+            "bar_completed": True,
+            "row_hash": np.arange(n, dtype="uint64"),
+        }
+    )
+    closes = pd.Series([101.0], index=pd.DatetimeIndex([target]))
+    return ledger, closes
+
+
+def test_flip_summary_weights_symbols_instead_of_taking_the_first():
+    """A 3-slot symbol must not outweigh a 2-slot one just because it sorted first."""
+    day = pd.Timestamp("2026-01-05", tz="Asia/Kolkata")
+    session = {day.strftime("%Y-%m-%d")}
+    a_ledger, a_closes = _close_ledger("AAA", day, [0.55, 0.60, 0.62])   # |delta_p| = .05, .02 ; no sign flip
+    b_ledger, b_closes = _close_ledger("BBB", day, [0.45, 0.55])         # |delta_p| = .10       ; one sign flip
+
+    combined = A.combine([
+        A.symbol_partials(a_ledger, a_closes, holdout_sessions=session),
+        A.symbol_partials(b_ledger, b_closes, holdout_sessions=session),
+    ])
+    summary = A.summarise(combined, holdout=1, cost_bps=30)
+
+    close = summary["flip"]["close"]["gated"]
+    assert close["transitions"] == 3                     # 2 pairs from AAA + 1 from BBB
+    assert close["direction_flip_rate"] == pytest.approx(1 / 3)
+    assert close["mean_abs_delta_p"] == pytest.approx((0.05 + 0.02 + 0.10) / 3)
+
+
 def test_full_report_on_synthetic_ledger(tmp_path):
     bars, market = make_synth(n_sessions=60, n_symbols=3, seed=17)
     drive = tmp_path / "drive"

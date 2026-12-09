@@ -180,12 +180,16 @@ def _flip_rows(frame: pd.DataFrame) -> pd.DataFrame:
                 continue
             counts = pair.groupby(["from", "to"], sort=True).size().rename("count").reset_index()
             counts["horizon"], counts["variant"] = horizon, variant
-            counts["direction_flip"] = float((pair["dir_from"] != pair["dir_to"]).mean())
-            counts["mean_abs_delta_p"] = float(pair["delta_p"].mean())
+            # Keep weighted counters, not per-symbol means: the report sums these across
+            # symbols, and averaging a per-symbol rate would weight a 3-slot symbol the
+            # same as a 75-slot one.
+            counts["dir_flips"] = int((pair["dir_from"] != pair["dir_to"]).sum())
+            counts["delta_p_sum"] = float(pair["delta_p"].sum())
+            counts["delta_p_n"] = int(pair["delta_p"].notna().sum())
             counts["transitions"] = int(len(pair))
             rows.append(counts)
     return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(
-        columns=["from", "to", "count", "horizon", "variant", "direction_flip", "mean_abs_delta_p", "transitions"]
+        columns=["from", "to", "count", "horizon", "variant", "dir_flips", "delta_p_sum", "delta_p_n", "transitions"]
     )
 
 
@@ -393,13 +397,16 @@ def summarise(combined: dict[str, Any], *, holdout: int, cost_bps: float) -> dic
     flip_summary: dict[str, Any] = {}
     if len(flips):
         for (horizon, variant), group in flips.groupby(["horizon", "variant"], sort=True):
-            transitions = int(group["transitions"].iloc[0])
+            # Every adjacent pair lands in exactly one (from, to) cell, so the cell counts
+            # sum to the transition total even after concatenating symbols.
+            transitions = int(group["count"].sum())
             same = float(group.loc[group["from"] == group["to"], "count"].sum())
+            deltas = int(group["delta_p_n"].sum())
             flip_summary.setdefault(horizon, {})[variant] = {
                 "transitions": transitions,
                 "flip_rate": 1.0 - same / transitions if transitions else float("nan"),
-                "direction_flip_rate": float(group["direction_flip"].iloc[0]),
-                "mean_abs_delta_p": float(group["mean_abs_delta_p"].iloc[0]),
+                "direction_flip_rate": float(group["dir_flips"].sum()) / transitions if transitions else float("nan"),
+                "mean_abs_delta_p": float(group["delta_p_sum"].sum()) / deltas if deltas else float("nan"),
             }
 
     equity = combined["equity"]
@@ -625,12 +632,24 @@ def _write_tables(combined: dict[str, Any], target: Path) -> None:
     if len(flips):
         grouped = flips.groupby(["horizon", "variant", "from", "to"], sort=True).agg(
             count=("count", "sum"),
-            direction_flip=("direction_flip", "first"),
-            mean_abs_delta_p=("mean_abs_delta_p", "first"),
-            transitions=("transitions", "sum"),
+            dir_flips=("dir_flips", "sum"),
+            delta_p_sum=("delta_p_sum", "sum"),
+            delta_p_n=("delta_p_n", "sum"),
         ).reset_index()
+        totals = grouped.groupby(["horizon", "variant"], sort=True).agg(
+            transitions=("count", "sum"),
+            dir_flips_total=("dir_flips", "sum"),
+            delta_p_sum_total=("delta_p_sum", "sum"),
+            delta_p_n_total=("delta_p_n", "sum"),
+        ).reset_index()
+        grouped = grouped.merge(totals, on=["horizon", "variant"], how="left")
         grouped["share"] = grouped["count"] / grouped["transitions"].replace(0, np.nan)
-        grouped.to_parquet(target / "flip_matrix.parquet", index=False)
+        grouped["direction_flip_rate"] = grouped["dir_flips_total"] / grouped["transitions"].replace(0, np.nan)
+        grouped["mean_abs_delta_p"] = grouped["delta_p_sum_total"] / grouped["delta_p_n_total"].replace(0, np.nan)
+        grouped[[
+            "horizon", "variant", "from", "to", "count", "share",
+            "direction_flip_rate", "mean_abs_delta_p", "transitions",
+        ]].to_parquet(target / "flip_matrix.parquet", index=False)
     equity = combined["equity"]
     if len(equity):
         daily = equity.groupby(["session", "horizon", "variant"], sort=True).agg(
