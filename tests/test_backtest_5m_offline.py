@@ -118,6 +118,28 @@ def test_candidate_metadata_prefers_retrain_status_then_report():
     assert broken["horizon_model"] is True
 
 
+def test_download_bundle_records_the_candidate_sha(tmp_path, monkeypatch):
+    import daily_cycle
+
+    class Store:
+        def read(self, rel):
+            if rel.endswith("candidate_bundle.joblib"):
+                return b"not-a-real-bundle"
+            if rel.endswith("retrain_horizon_status.json"):
+                return json.dumps(
+                    {"trained_through": "2026-04-30", "candidate_bundle_sha256": "deadbeef"}
+                )
+            return None
+
+    monkeypatch.setattr(daily_cycle, "make_drive_store", lambda prefix: Store())
+
+    path, meta = B.download_bundle("models/horizon", tmp_path, run_id="r1")
+
+    assert path.read_bytes() == b"not-a-real-bundle"
+    assert meta["bundle_sha256"] == "deadbeef"
+    assert meta["retrain_horizon_status"]["trained_through"] == "2026-04-30"
+
+
 def test_upload_report_skips_empty_and_writes_latest(tmp_path, monkeypatch):
     import persistent_store
 

@@ -1,0 +1,230 @@
+name: Backtest frozen cutoff bundle
+
+# Unattended glue between the cutoff retrain and the Drive-only backtest.
+#
+# The backtest may only replay a bundle whose training window ends *before* the
+# 150-session holdout. This workflow therefore looks for the retrain candidate whose
+# retrain_horizon_status.json has trained_through == vars.BACKTEST_CUTOFF, and
+# dispatches deploy_intraday_5m_backtest_job.yml for that exact run id.
+#
+# Triggers:
+#   * workflow_run  - as soon as a retrain finishes (the happy path)
+#   * schedule      - checkpoints so a missed event still gets picked up
+#   * workflow_dispatch - manual replay / recovery
+#
+# It never retrains and never writes into the archive. Disable it with
+# BACKTEST_AUTODISPATCH=off.
+
+on:
+  workflow_run:
+    workflows: ["Retrain to-close champion (Cloud Run)"]
+    types: [completed]
+  schedule:
+    # 16:30, 18:30, 20:30, 22:30, 00:30 IST on weekdays, plus a 07:30 IST morning
+    # checkpoint that catches an overnight failure before the next session opens.
+    - cron: "30 11,13,15,17,19 * * 1-5"
+    - cron: "0 2 * * 2-6"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Dispatch even when a fresh clean report already exists
+        type: boolean
+        default: false
+      cutoff:
+        description: Override vars.BACKTEST_CUTOFF (YYYY-MM-DD)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: backtest-cutoff-autorun
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ secrets.ACTIONS_DISPATCH_PAT }}
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      EVENT_NAME: ${{ github.event_name }}
+      SCHEDULE_GATE: ${{ vars.BACKTEST_AUTODISPATCH }}
+      BACKTEST_CUTOFF: ${{ github.event.inputs.cutoff || vars.BACKTEST_CUTOFF }}
+      FORCE: ${{ github.event.inputs.force || 'false' }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python -m pip install --disable-pip-version-check google-api-python-client google-auth google-auth-oauthlib
+
+      - name: Resolve the cutoff candidate and dispatch the backtest
+        shell: bash
+        run: |
+          python - <<'PY'
+          import io, json, os, subprocess, sys
+          from datetime import datetime, timedelta, timezone
+
+          from google.oauth2.credentials import Credentials
+          from google.auth.transport.requests import Request
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaIoBaseDownload
+
+          event = os.environ.get("EVENT_NAME", "")
+          gate = (os.environ.get("SCHEDULE_GATE") or "").strip().lower()
+          force = (os.environ.get("FORCE") or "").strip().lower() == "true"
+          cutoff = (os.environ.get("BACKTEST_CUTOFF") or "").strip()[:10]
+
+          print(f"AUTORUN event={event} gate={gate or '<unset>'} cutoff={cutoff or '<unset>'} force={force}")
+          if event in {"schedule", "workflow_run"} and gate != "on":
+              print("AUTORUN_DISABLED set BACKTEST_AUTODISPATCH=on to arm it")
+              sys.exit(0)
+          if not cutoff:
+              print("AUTORUN_NO_CUTOFF set BACKTEST_CUTOFF=YYYY-MM-DD")
+              sys.exit(0)
+
+          creds = Credentials.from_authorized_user_info(
+              json.loads(os.environ["GOOGLE_OAUTH_TOKEN_JSON"]),
+              scopes=["https://www.googleapis.com/auth/drive"])
+          if not creds.valid:
+              creds.refresh(Request())
+          svc = build("drive", "v3", credentials=creds, cache_discovery=False)
+          FOLDER = "application/vnd.google-apps.folder"
+          ROOT = os.environ["GOOGLE_DRIVE_ROOT_ID"]
+          HORIZON = "models/horizon"
+          REPORT_PREFIX = "production_data/backtests/intraday_5m"
+          MAX_AGE = timedelta(hours=18)
+
+          def children(fid):
+              out, page = [], None
+              while True:
+                  r = svc.files().list(
+                      q=f"'{fid}' in parents and trashed = false",
+                      pageSize=1000, pageToken=page,
+                      fields="nextPageToken,files(id,name,mimeType,size,modifiedTime)",
+                      supportsAllDrives=True, includeItemsFromAllDrives=True,
+                  ).execute()
+                  out.extend(r.get("files", []))
+                  page = r.get("nextPageToken")
+                  if not page:
+                      return out
+
+          def descend(parts):
+              cur = ROOT
+              for part in parts:
+                  hit = [x for x in children(cur) if x["name"] == part and x["mimeType"] == FOLDER]
+                  if not hit:
+                      return None
+                  cur = hit[0]["id"]
+              return cur
+
+          def read_bytes(item):
+              buf = io.BytesIO()
+              dl = MediaIoBaseDownload(buf, svc.files().get_media(fileId=item["id"], supportsAllDrives=True))
+              done = False
+              while not done:
+                  _, done = dl.next_chunk()
+              return buf.getvalue()
+
+          def read_json(folder, name):
+              hit = [x for x in children(folder) if x["name"] == name]
+              if not hit:
+                  return None
+              try:
+                  return json.loads(read_bytes(hit[0]).decode("utf-8", "replace"))
+              except ValueError:
+                  return None
+
+          def parse_ts(value):
+              if not value:
+                  return None
+              try:
+                  return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+              except ValueError:
+                  return None
+
+          # ---- newest candidate whose training window ends exactly at the cutoff ----
+          runs = descend([HORIZON, "runs"])
+          candidates = []
+          if runs:
+              for rf in children(runs):
+                  if rf["mimeType"] != FOLDER:
+                      continue
+                  files = children(rf["id"])
+                  names = {x["name"] for x in files}
+                  if "candidate_bundle.joblib" not in names or "retrain_horizon_status.json" not in names:
+                      continue
+                  status = read_json(rf["id"], "retrain_horizon_status.json") or {}
+                  trained = str(status.get("trained_through") or "")[:10]
+                  if trained != cutoff:
+                      continue
+                  if not str(status.get("status") or "").startswith("COMPLETED"):
+                      continue
+                  candidates.append({
+                      "run_id": rf["name"],
+                      "modified": rf.get("modifiedTime") or "",
+                      "status": status.get("status"),
+                      "verdict": status.get("training_verdict"),
+                      "sha256": status.get("candidate_bundle_sha256"),
+                  })
+          if not candidates:
+              print(f"AUTORUN_NO_CUTOFF_BUNDLE trained_through={cutoff}; checkpoints will retry")
+              sys.exit(0)
+          candidates.sort(key=lambda c: (c["modified"], c["run_id"]), reverse=True)
+          chosen = candidates[0]
+          print("AUTORUN_CANDIDATE=" + json.dumps(chosen, sort_keys=True))
+
+          # ---- skip when the same clean replay is already fresh ---------------------
+          reports = descend(REPORT_PREFIX.split("/"))
+          latest = read_json(reports, "latest.json") if reports else None
+          if latest and not force:
+              latest_trained = str((latest.get("bundle") or {}).get("trained_through") or "")[:10]
+              finished = parse_ts(latest.get("finished_at_utc") or latest.get("updated_at_utc"))
+              age = datetime.now(timezone.utc) - finished if finished else None
+              if latest.get("holdout_clean") and latest_trained == cutoff and age is not None and age < MAX_AGE:
+                  print(
+                      "AUTORUN_ALREADY_FRESH run_id=" + str(latest.get("run_id"))
+                      + f" age_hours={age.total_seconds() / 3600:.1f}"
+                      + " (dispatch with force to repeat)"
+                  )
+                  sys.exit(0)
+
+          run_id = chosen["run_id"]
+          cmd = [
+              "gh", "workflow", "run", "deploy_intraday_5m_backtest_job.yml",
+              "--repo", os.environ["GH_REPO"], "--ref", "main",
+              "-f", "start=true",
+              "-f", f"bundle_prefix={HORIZON}",
+              "-f", f"bundle_run={run_id}",
+              "-f", "sessions=500",
+              "-f", "holdout_sessions=150",
+              "-f", "max_symbols=500",
+              "-f", "universe=pinned",
+              "-f", "cost_bps=30",
+              "-f", "auto=true",
+          ]
+          subprocess.run(cmd, check=True)
+          print(f"AUTORUN_DISPATCHED bundle_prefix={HORIZON} bundle_run={run_id}")
+
+          # Point the nightly schedule at the same frozen bundle and arm it. Best effort:
+          # the dispatch above is the deliverable even if the token cannot write variables.
+          for name, value in (
+              ("BACKTEST_BUNDLE_PREFIX", HORIZON),
+              ("BACKTEST_BUNDLE_RUN", run_id),
+              ("INTRADAY_5M_BACKTEST_SCHEDULE", "on"),
+          ):
+              try:
+                  subprocess.run(
+                      ["gh", "variable", "set", name, "--repo", os.environ["GH_REPO"], "--body", value],
+                      check=True,
+                  )
+                  print(f"AUTORUN_VARIABLE {name}={value}")
+              except subprocess.CalledProcessError as exc:
+                  print(f"AUTORUN_VARIABLE_FAILED {name} rc={exc.returncode}")
+          PY

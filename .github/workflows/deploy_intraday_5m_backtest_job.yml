@@ -35,6 +35,9 @@ on:
       cost_bps:
         description: Round-trip cost in basis points
         default: "30"
+      auto:
+        description: Set by the cutoff autorun; skip when an execution is already active
+        default: "false"
   schedule:
     # 16:00 UTC = 21:30 IST, Monday-Friday.
     - cron: "0 16 * * 1-5"
@@ -57,8 +60,8 @@ jobs:
       REGION: asia-south1
       JOB: intraday-5m-backtest
       IMAGE_REPO: asia-south1-docker.pkg.dev/indian-market-trading/cloud-run-source-deploy
-      BUNDLE_PREFIX: ${{ github.event.inputs.bundle_prefix || 'production_data/all_nse_horizon_champion' }}
-      BUNDLE_RUN: ${{ github.event.inputs.bundle_run || '' }}
+      BUNDLE_PREFIX: ${{ github.event.inputs.bundle_prefix || vars.BACKTEST_BUNDLE_PREFIX || 'production_data/all_nse_horizon_champion' }}
+      BUNDLE_RUN: ${{ github.event.inputs.bundle_run || vars.BACKTEST_BUNDLE_RUN || '' }}
       SESSIONS: ${{ github.event.inputs.sessions || '500' }}
       HOLDOUT: ${{ github.event.inputs.holdout_sessions || '150' }}
       MAX_SYMBOLS: ${{ github.event.inputs.max_symbols || '500' }}
@@ -79,7 +82,24 @@ jobs:
         with:
           project_id: indian-market-trading
 
+      - name: Skip when an execution is already active
+        id: guard
+        if: github.event_name == 'schedule' || inputs.auto == 'true'
+        shell: bash
+        run: |
+          set -uo pipefail
+          ACTIVE="$(gcloud run jobs executions list --job="$JOB" \
+            --project="$PROJECT_ID" --region="$REGION" --format=json 2>/dev/null \
+            | python -c 'import json,sys; d=sys.stdin.read().strip(); rows=json.loads(d) if d else []; print(",".join(r.get("metadata",{}).get("name","") for r in rows if not (r.get("status") or {}).get("completionTime")))' 2>/dev/null || true)"
+          if [ -n "${ACTIVE:-}" ]; then
+            echo "BACKTEST_SKIP_ACTIVE_EXECUTION=$ACTIVE"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Cancel any running execution
+        if: steps.guard.outputs.skip != 'true'
         shell: bash
         run: |
           set -uo pipefail
@@ -90,6 +110,7 @@ jobs:
           done
 
       - name: Build and deploy the backtest job
+        if: steps.guard.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -125,7 +146,7 @@ jobs:
             --format='yaml(spec.template.spec.template.spec.containers[0].image,spec.template.spec.template.spec.timeoutSeconds,spec.template.spec.template.spec.maxRetries,spec.template.spec.template.spec.serviceAccountName)'
 
       - name: Start the backtest execution
-        if: github.event_name == 'schedule' || inputs.start
+        if: (github.event_name == 'schedule' || inputs.start) && steps.guard.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail

@@ -73,6 +73,13 @@ def download_bundle(prefix: str, work: Path, *, run_id: str = "") -> tuple[Path,
                     meta[name.split(".")[0]] = json.loads(blob_doc)
                 except ValueError:
                     pass
+        # Record the sha the retrain computed for the uploaded file, so every nightly
+        # replay of the same frozen candidate carries the same bundle_sha256.
+        for key in ("retrain_horizon_status", "retrain_status"):
+            status_doc = meta.get(key)
+            if isinstance(status_doc, dict) and status_doc.get("candidate_bundle_sha256"):
+                meta["bundle_sha256"] = str(status_doc["candidate_bundle_sha256"])
+                break
     else:
         champ, bundle, err = D.load_champion_bundle(store)
         if err or not bundle:
