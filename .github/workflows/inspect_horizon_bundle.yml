@@ -23,7 +23,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install --disable-pip-version-check google-api-python-client google-auth google-auth-oauthlib
+      - run: python -m pip install --disable-pip-version-check google-api-python-client google-auth google-auth-oauthlib "pandas<3" "pyarrow<25"
       - name: Print horizon bundle metadata
         shell: bash
         run: |
@@ -115,4 +115,81 @@ jobs:
               versions = [x for x in files if x["name"] == "versions" and x["mimeType"] == FOLDER]
               if versions:
                   print("CHAMPION_VERSIONS=" + json.dumps(sorted(x["name"] for x in children(versions[0]["id"]))))
+          PY
+      - name: Print the 350/150 frozen-window cutoff
+        shell: bash
+        run: |
+          python - <<'PY'
+          import io, json, os
+          from google.oauth2.credentials import Credentials
+          from google.auth.transport.requests import Request
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaIoBaseDownload
+          import pandas as pd
+
+          creds = Credentials.from_authorized_user_info(
+              json.loads(os.environ["GOOGLE_OAUTH_TOKEN_JSON"]),
+              scopes=["https://www.googleapis.com/auth/drive"])
+          if not creds.valid:
+              creds.refresh(Request())
+          svc = build("drive", "v3", credentials=creds, cache_discovery=False)
+          FOLDER = "application/vnd.google-apps.folder"
+
+          def children(fid):
+              out, page = [], None
+              while True:
+                  r = svc.files().list(
+                      q=f"'{fid}' in parents and trashed = false",
+                      pageSize=1000, pageToken=page,
+                      fields="nextPageToken,files(id,name,mimeType,size,modifiedTime)",
+                      supportsAllDrives=True, includeItemsFromAllDrives=True,
+                  ).execute()
+                  out.extend(r.get("files", []))
+                  page = r.get("nextPageToken")
+                  if not page:
+                      return out
+
+          def descend(parts):
+              cur = os.environ["GOOGLE_DRIVE_ROOT_ID"]
+              for part in parts:
+                  m = [x for x in children(cur) if x["name"] == part and x["mimeType"] == FOLDER]
+                  if not m:
+                      return None
+                  cur = m[0]["id"]
+              return cur
+
+          def download(item):
+              buf = io.BytesIO()
+              dl = MediaIoBaseDownload(buf, svc.files().get_media(fileId=item["id"], supportsAllDrives=True))
+              done = False
+              while not done:
+                  _, done = dl.next_chunk()
+              return buf.getvalue()
+
+          for symbol in ("RELIANCE", "INFY", "SBIN"):
+              folder = descend(["production_data", "nse_official", "intraday_seed",
+                                "olo_5m_archive", "symbols", f"symbol={symbol}"])
+              if not folder:
+                  print(f"CALENDAR_MISSING={symbol}")
+                  continue
+              files = [x for x in children(folder) if x["name"].lower().endswith(".parquet")]
+              if not files:
+                  print(f"CALENDAR_NO_PARQUET={symbol}")
+                  continue
+              df = pd.read_parquet(io.BytesIO(download(files[0])))
+              ts = pd.to_datetime(df["Timestamp"])
+              if getattr(ts.dt, "tz", None) is not None:
+                  ts = ts.dt.tz_convert("Asia/Kolkata")
+              counts = ts.dt.strftime("%Y-%m-%d").value_counts().sort_index()
+              dates = list(counts[counts >= 68].index)
+              last = dates[-500:]
+              print(f"CALENDAR {symbol}=" + json.dumps({
+                  "usable_sessions": len(dates),
+                  "window_len": len(last),
+                  "window_first": last[0],
+                  "window_last": last[-1],
+                  "cutoff_350": last[-151] if len(last) >= 151 else None,
+                  "holdout_start": last[-150] if len(last) >= 150 else None,
+                  "around_cutoff": last[-153:-148] if len(last) >= 153 else last,
+              }))
           PY
