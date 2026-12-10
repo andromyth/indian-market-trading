@@ -137,6 +137,31 @@ def _close_ledger(symbol: str, day: pd.Timestamp, p_values: list[float]) -> tupl
     return ledger, closes
 
 
+def test_decision_level_aggregates_use_the_holdout_only():
+    """P&L, flips and lead time must not include sessions the frozen bundle trained on."""
+    day1 = pd.Timestamp("2026-01-05", tz="Asia/Kolkata")
+    day2 = pd.Timestamp("2026-01-06", tz="Asia/Kolkata")
+    first, first_closes = _close_ledger("AAA", day1, [0.62, 0.62])
+    second, second_closes = _close_ledger("AAA", day2, [0.62, 0.62])
+    for frame in (first, second):
+        frame["signal"] = "BUY"
+        frame["signal_raw"] = "BUY"
+    ledger = pd.concat([first, second], ignore_index=True)
+    closes = pd.concat([first_closes, second_closes])
+
+    part = A.symbol_partials(
+        ledger, closes, holdout_sessions={day2.strftime("%Y-%m-%d")}
+    )
+
+    equity = part["equity"]
+    assert set(equity["session"]) == {day2.strftime("%Y-%m-%d")}
+    gated = equity[equity["variant"] == "gated"]
+    assert int(gated["trades"].sum()) == 2
+    assert part["flips"]["transitions"].iloc[0] == 1  # only the holdout adjacent pair
+    assert set(part["lead"]["session"]) == {day2.strftime("%Y-%m-%d")}
+    assert part["quality"]["rows"] == 4  # quality still covers the whole window
+
+
 def test_flip_summary_weights_symbols_instead_of_taking_the_first():
     """A 3-slot symbol must not outweigh a 2-slot one just because it sorted first."""
     day = pd.Timestamp("2026-01-05", tz="Asia/Kolkata")

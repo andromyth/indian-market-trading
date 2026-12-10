@@ -245,6 +245,11 @@ def symbol_partials(
     holdout = set(holdout_sessions)
     holdout_mask = frame["session"].isin(holdout)
 
+    # Flips, P&L and lead time are decision-level aggregates, so they are evaluated on the
+    # holdout only. The frozen bundle was trained through ``trained_through``; including the
+    # earlier sessions would make the verdict's net-P&L check partly in-sample.
+    holdout_frame = frame.loc[holdout_mask]
+
     quality = {
         "rows": int(len(frame)),
         "labelled": int(frame["fr"].notna().sum()),
@@ -288,7 +293,7 @@ def symbol_partials(
                 )
 
     lead = (
-        frame.loc[frame["horizon"] == "close"]
+        holdout_frame.loc[holdout_frame["horizon"] == "close"]
         .groupby("session", sort=True)
         .apply(lambda g: pd.Series({
             "final_signal": str(g["signal"].iloc[-1]),
@@ -303,8 +308,8 @@ def symbol_partials(
         "stats": list(stats.values()),
         "hists": hists,
         "calibration": pd.concat(calib, ignore_index=True) if calib else pd.DataFrame(),
-        "flips": _flip_rows(frame),
-        "equity": _equity_rows(frame),
+        "flips": _flip_rows(holdout_frame),
+        "equity": _equity_rows(holdout_frame),
         "lead": lead,
         "quality": quality,
     }
@@ -452,7 +457,12 @@ def summarise(combined: dict[str, Any], *, holdout: int, cost_bps: float) -> dic
 
     return {
         "generated_at": _now(),
-        "settings": {"holdout_sessions": int(holdout), "cost_bps": float(cost_bps), "cost_bps_grid": list(COST_BPS)},
+        "settings": {
+            "holdout_sessions": int(holdout),
+            "cost_bps": float(cost_bps),
+            "cost_bps_grid": list(COST_BPS),
+            "evaluated": "holdout",
+        },
         "quality": combined["quality"],
         "by_horizon": by_horizon,
         "flip": flip_summary,
