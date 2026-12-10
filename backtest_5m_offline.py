@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import analyse_5m_stability as A
+import audit_5m_leakage as L
 import backtest_5m_hydrate as H
 import replay_5m_predictions as RP
 import retrain_to_close_job as R
@@ -165,6 +166,8 @@ def upload_report(
         "summary.json",
         "verdict.json",
         "calendar.json",
+        "universe.json",
+        "leakage.json",
         "calibration.parquet",
         "flip_matrix.parquet",
         "lead_time.parquet",
@@ -262,6 +265,17 @@ def run(
             "--target-session-date before the holdout (or pass --allow-in-sample)."
         )
 
+    # ---- no-look-ahead audit (before the expensive replay) -------------------------
+    # Cheap proof on a few symbols that a decision at t cannot see past t. The full
+    # detail goes to leakage.json; summary.json carries a compact digest.
+    try:
+        leakage = L.audit_work_root(work, bundle_path, max_symbols=3, sessions=20)
+    except Exception as exc:  # noqa: BLE001 - the audit must not hide the report
+        leakage = {"ok": None, "error": f"{type(exc).__name__}: {exc}", "checks": []}
+    print("BACKTEST_LEAKAGE=" + json.dumps(
+        {"ok": leakage.get("ok"), "symbols": leakage.get("symbols"),
+         "error": leakage.get("error")}, sort_keys=True, default=str), flush=True)
+
     ledger_doc = RP.replay(
         work,
         bundle_path,
@@ -290,6 +304,17 @@ def run(
         verdict.setdefault("failed", []).append("holdout_not_out_of_sample")
 
     out_dir = Path(result["out_dir"])
+    (out_dir / "leakage.json").write_text(json.dumps(leakage, indent=2, default=A._json_default), encoding="utf-8")
+    summary["leakage"] = L.digest(leakage)
+
+    leak_ok = leakage.get("ok")
+    verdict["checks"]["no_lookahead"] = leak_ok is True
+    if leak_ok is False:
+        verdict.setdefault("failed", []).append("lookahead_detected")
+        verdict["verdict"] = "FAIL"
+    elif leak_ok is None:
+        verdict.setdefault("warnings", []).append("leakage_audit_inconclusive")
+
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=A._json_default), encoding="utf-8")
     (out_dir / "verdict.json").write_text(json.dumps(verdict, indent=2, sort_keys=True), encoding="utf-8")
 
@@ -307,6 +332,13 @@ def run(
         "symbols_skipped": hydration.get("symbols_skipped"),
     }
     (out_dir / "calendar.json").write_text(json.dumps(calendar, indent=2), encoding="utf-8")
+
+    universe = summary.get("universe") or {}
+    if universe:
+        payload = dict(universe)
+        payload["roster"] = (result.get("roster") if isinstance(result, dict) else None) or []
+        (out_dir / "universe.json").write_text(
+            json.dumps(payload, indent=2, default=A._json_default), encoding="utf-8")
 
     run_doc: dict[str, Any] = {
         "run_id": run_id,

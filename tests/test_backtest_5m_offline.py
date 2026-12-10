@@ -208,6 +208,16 @@ def test_cli_entrypoint_runs_and_reports_failures(frozen, tmp_path):
     assert calendar["partial_sessions_excluded"] == []
     assert calendar["session_close_ist"] == "15:25"
 
+    out_dir = Path(run["out_dir"])
+    leakage = json.loads((out_dir / "leakage.json").read_text(encoding="utf-8"))
+    assert leakage["ok"] is True, leakage
+    verdict = json.loads((out_dir / "verdict.json").read_text(encoding="utf-8"))
+    assert verdict["checks"]["no_lookahead"] is True
+    assert "lookahead_detected" not in verdict["failed"]
+    universe = json.loads((out_dir / "universe.json").read_text(encoding="utf-8"))
+    assert universe["symbols"] == 3
+    assert universe["stable_symbols"] >= 1
+
     blocked = tmp_path / "cli_blocked"
     rc = B.main([
         "--work-root", str(blocked),

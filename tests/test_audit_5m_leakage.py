@@ -1,0 +1,104 @@
+"""No-look-ahead audit tests (real-archive check, exercised on synthetic bars).
+
+These tests prove two things: the audit is clean on the production feature code, and
+it actually detects a feature that reads the future (a test with no power is worse
+than no test).
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import audit_5m_leakage as A  # noqa: E402
+import features_5m_v2 as F2  # noqa: E402
+import replay_5m_predictions as RP  # noqa: E402
+from backtest_5m_fixtures import OHLCV, train_tiny_horizon_bundle  # noqa: E402
+from synth_intraday import make_synth  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def synth():
+    return make_synth(n_sessions=70, n_symbols=2, seed=13)
+
+
+@pytest.fixture(scope="module")
+def bundle(synth, tmp_path_factory):
+    bars, market = synth
+    path = tmp_path_factory.mktemp("audit_bundle") / "candidate_bundle.joblib"
+    train_tiny_horizon_bundle(bars, market, path)
+    return path
+
+
+def _bars(bars: pd.DataFrame, symbol: str = "SYN01") -> pd.DataFrame:
+    return bars[bars["symbol"] == symbol].set_index("Timestamp")[OHLCV].sort_index()
+
+
+def test_audit_passes_on_the_production_feature_code(bundle, synth):
+    bars, market = synth
+    deploy, _ = RP.load_bundle(bundle)
+    report = A.audit_symbol(deploy, _bars(bars), market, symbol="SYN01")
+
+    assert report["ok"], report
+    assert report["checks"]["cross_session"]["rows"] > 0
+    assert report["checks"]["intra_session"]["rows"] > 0
+    assert report["checks"]["cross_session"]["mismatched_rows"] == 0
+    assert report["checks"]["intra_session"]["mismatched_rows"] == 0
+    assert report["checks"]["labels"]["ok"], report["checks"]["labels"]
+    assert report["checks"]["labels"]["labelled_rate"] > 0.9
+
+
+def test_audit_detects_a_feature_that_reads_the_future(bundle, synth, monkeypatch):
+    bars, market = synth
+    deploy, _ = RP.load_bundle(bundle)
+    original = F2.make_features_5m_v2
+
+    def leaky(x, *args, **kwargs):
+        out = original(x, *args, **kwargs)
+        if len(out):
+            out = out.copy()
+            # a constant taken from the last bar of the *whole* frame: pure look-ahead
+            out["range_so_far_pct"] = out["range_so_far_pct"].astype(float) + float(x["Close"].iloc[-1]) * 1e-6
+        return out
+
+    monkeypatch.setattr(F2, "make_features_5m_v2", leaky)
+    report = A.audit_symbol(deploy, _bars(bars), market, symbol="SYN01")
+
+    assert not report["ok"]
+    cross = report["checks"]["cross_session"]
+    assert cross["mismatched_rows"] > 0
+    assert "range_so_far_pct" in cross["feature_columns"]
+
+
+def test_label_audit_flags_a_shifted_reference(bundle, synth):
+    bars, market = synth
+    deploy, _ = RP.load_bundle(bundle)
+    symbol_bars = _bars(bars)
+    ledger = RP.replay_symbol(deploy, symbol_bars, market, symbol="SYN01")
+
+    assert A.audit_labels(ledger, symbol_bars)["ok"]
+
+    corrupted = ledger.copy()
+    corrupted["reference_close"] = corrupted["reference_close"].astype(float) * 1.01
+    report = A.audit_labels(corrupted, symbol_bars)
+    assert not report["ok"]
+    assert report["violations"]["reference_mismatch"] == len(ledger)
+
+
+def test_label_audit_flags_a_non_future_target(bundle, synth):
+    bars, market = synth
+    deploy, _ = RP.load_bundle(bundle)
+    symbol_bars = _bars(bars)
+    ledger = RP.replay_symbol(deploy, symbol_bars, market, symbol="SYN01").copy()
+    ledger["target_ts"] = ledger["decision_ts"]
+
+    report = A.audit_labels(ledger, symbol_bars)
+    assert not report["ok"]
+    assert report["violations"]["target_not_strictly_future"] == len(ledger)

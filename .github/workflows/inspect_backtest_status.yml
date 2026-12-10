@@ -137,6 +137,19 @@ jobs:
                     + " holdout_start=" + fmt(doc.get("holdout_start"))
                     + " holdout_clean=" + fmt(doc.get("holdout_clean"))
                     + " evaluated=" + fmt((doc.get("settings") or {}).get("evaluated")))
+              leak = doc.get("leakage") or {}
+              print("BACKTEST_LEAKAGE ok=" + fmt(leak.get("ok")) + " symbols=" + fmt(leak.get("symbols")))
+              for item in leak.get("checks") or []:
+                  print("BACKTEST_LEAKAGE_SYMBOL symbol=" + fmt(item.get("symbol"))
+                        + " ok=" + fmt(item.get("ok"))
+                        + " cross=" + fmt((item.get("cross_session") or {}).get("mismatched"))
+                        + " intra=" + fmt((item.get("intra_session") or {}).get("mismatched"))
+                        + " labels=" + fmt((item.get("labels") or {}).get("ok")))
+              universe = doc.get("universe") or {}
+              print("BACKTEST_UNIVERSE symbols=" + fmt(universe.get("symbols"))
+                    + " stable=" + fmt(universe.get("stable_symbols"))
+                    + " late_share=" + fmt(universe.get("late_listed_share"))
+                    + " stable_close_share=" + fmt(universe.get("holdout_close_rows_stable_share")))
               for horizon, row in sorted((doc.get("by_horizon") or {}).items()):
                   print("BACKTEST_HORIZON h=" + horizon + " " + " ".join(
                       f"{k}={fmt(v)}" for k, v in row.items()
@@ -144,6 +157,10 @@ jobs:
               for variant, rows in sorted((doc.get("pnl") or {}).items()):
                   for horizon, row in sorted(rows.items()):
                       print("BACKTEST_PNL variant=" + variant + " h=" + horizon + " " + " ".join(
+                          f"{k}={fmt(v)}" for k, v in row.items() if k != "daily_net_bps"))
+              for variant, rows in sorted((doc.get("pnl_stable") or {}).items()):
+                  for horizon, row in sorted(rows.items()):
+                      print("BACKTEST_PNL_STABLE variant=" + variant + " h=" + horizon + " " + " ".join(
                           f"{k}={fmt(v)}" for k, v in row.items() if k != "daily_net_bps"))
               for variant, row in sorted(((doc.get("flip") or {}).get("close") or {}).items()):
                   print("BACKTEST_FLIP variant=" + variant + " " + " ".join(
