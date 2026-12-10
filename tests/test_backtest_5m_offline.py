@@ -158,7 +158,13 @@ def test_upload_report_skips_empty_and_writes_latest(tmp_path, monkeypatch):
     (out / "equity.parquet").write_bytes(b"not-empty")
     (out / "lead_time.parquet").write_bytes(b"")  # an empty artifact must not be uploaded
 
-    result = B.upload_report(out, {"run_id": "20260101T000000Z"}, prefix="production_data/backtests/intraday_5m")
+    run_doc = {
+        "run_id": "20260101T000000Z",
+        "finished_at_utc": "2026-01-01T00:00:00+00:00",
+        "holdout_clean": True,
+        "bundle": {"trained_through": "2025-12-31"},
+    }
+    result = B.upload_report(out, run_doc, prefix="production_data/backtests/intraday_5m")
 
     assert [name for name, _, _ in FakeStore.calls] == [
         "summary.json",
@@ -171,6 +177,12 @@ def test_upload_report_skips_empty_and_writes_latest(tmp_path, monkeypatch):
     assert FakeStore.calls[0][1] == f"{base}/summary.json"
     assert FakeStore.calls[-1][1] == "production_data/backtests/intraday_5m/latest.json"
     assert (out / "latest.json").is_file()
+
+    # The cutoff autorun dedupes on these exact fields, so keep the contract explicit.
+    latest = json.loads((out / "latest.json").read_text(encoding="utf-8"))
+    assert latest["bundle"]["trained_through"] == "2025-12-31"
+    assert latest["finished_at_utc"] and latest["holdout_clean"] is True
+    assert latest["updated_at_utc"]
 
 
 def test_cli_entrypoint_runs_and_reports_failures(frozen, tmp_path):
