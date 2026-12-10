@@ -34,6 +34,8 @@ The repository contains several cooperating areas:
 
 The dashboard is a research interface, not an execution terminal. Background processing and persistent storage may be configured separately from a local dashboard installation.
 
+The Drive-only 5-minute replay that produces the frozen-bundle instability and P&L report is documented in [BACKTEST_5M.md](BACKTEST_5M.md).
+
 ## Data and research principles
 
 1. **Source awareness:** exchange-published data, public archives and other providers are not interchangeable. Their provenance and limitations should remain visible.
