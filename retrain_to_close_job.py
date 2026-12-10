@@ -937,6 +937,14 @@ def main(argv: list[str] | None = None) -> int:
                     raise RuntimeError("horizon trainer did not write candidate bundle and report")
                 hz_doc = json.loads(hz_report.read_text(encoding="utf-8"))
                 hz_res = hz_doc.get("result", {})
+                # ``training_sessions`` is the union calendar across symbols, so it is
+                # legitimately larger than the per-symbol ``sessions_requested`` retention.
+                bars_manifest_path = bars_dir / "manifest.json"
+                bars_doc = (
+                    json.loads(bars_manifest_path.read_text(encoding="utf-8"))
+                    if bars_manifest_path.is_file()
+                    else {}
+                )
                 hz_status_path = work / "retrain_horizon_status.json"
                 hz_status: dict[str, Any] = {
                     **{k: status[k] for k in ("run_id", "started_at_utc", "universe", "sessions_requested", "max_symbols", "cost", "trained_through", "daily_context") if k in status},
@@ -945,6 +953,8 @@ def main(argv: list[str] | None = None) -> int:
                     "status": "COMPLETED_PASS" if hz_res.get("verdict") == "PASS" else "COMPLETED_FAIL",
                     "training_verdict": hz_res.get("verdict"),
                     "training_sessions": status.get("training_sessions"),
+                    "training_sessions_union": True,
+                    "sessions_retained_per_symbol": bars_doc.get("sessions_retained_per_symbol"),
                     "training_coverage": hz_doc.get("coverage"),
                     "gate": hz_res.get("gate") or {},
                     "holdout_auc": hz_res.get("holdout_auc"),

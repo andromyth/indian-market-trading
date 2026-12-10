@@ -21,7 +21,7 @@ import argparse
 import json
 import shutil
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -29,7 +29,11 @@ import pandas as pd
 
 import retrain_to_close_job as R
 from assemble_native_5m_bars import _frame
-from dhan_backfill_all_nse_5m_history import retain_latest_sessions, usable_session_summary
+from dhan_backfill_all_nse_5m_history import (
+    retain_latest_sessions,
+    sessions_closed_mask,
+    usable_session_summary,
+)
 
 IST = R.IST
 HYDRATION_FILE = "hydration.json"
@@ -38,6 +42,12 @@ HYDRATION_FILE = "hydration.json"
 # (``min_bars=68``). The backtest must use the same floor: with a lower one, sessions that
 # the model never trained on would suddenly contribute labels and P&L.
 BACKTEST_MIN_SESSION_BARS = 68
+
+# A complete NSE session ends with the 15:25 close-stamped bar. A parquet refreshed while
+# the market is open ends earlier; if such a day stayed in the calendar the frozen window
+# would slide forward by one session (2026-12-09 mid-session shifted the first real run's
+# holdout from 2026-05-04 to 2026-05-05).
+SESSION_CLOSE = time(15, 25)
 
 
 def _now() -> str:
@@ -50,14 +60,30 @@ def symbol_sessions(frame: pd.DataFrame, min_bars: int = BACKTEST_MIN_SESSION_BA
 
 
 def load_symbol_frame(path: Path, sessions: int, min_bars: int) -> pd.DataFrame:
-    """Read one archive parquet and keep its latest ``sessions`` usable sessions."""
+    """Read one archive parquet and keep its latest ``sessions`` finished sessions."""
     frame = _frame(path)
-    return retain_latest_sessions(frame, sessions, min_bars)
+    return retain_latest_sessions(
+        frame, sessions, min_bars, last_bar_at_or_after=SESSION_CLOSE
+    )
+
+
+def partial_sessions(frame: pd.DataFrame, min_bars: int = BACKTEST_MIN_SESSION_BARS) -> list[str]:
+    """Usable sessions that never reached the 15:25 close (mid-session archives)."""
+    usable = usable_session_summary(frame, min_bars)["usable_session_dates"]
+    if not usable:
+        return []
+    closed = sessions_closed_mask(frame, SESSION_CLOSE).to_numpy()
+    days = pd.Index(frame.index).strftime("%Y-%m-%d")
+    complete = set(days[closed])
+    return [day for day in usable if day not in complete]
 
 
 def audit_symbol(path: Path, sessions: int, min_bars: int) -> dict[str, Any]:
     """Return the retained frame plus a small audit record for one symbol parquet."""
-    frame = load_symbol_frame(path, sessions, min_bars)
+    raw = _frame(path)
+    frame = retain_latest_sessions(
+        raw, sessions, min_bars, last_bar_at_or_after=SESSION_CLOSE
+    )
     summary = usable_session_summary(frame, min_bars)
     return {
         "frame": frame,
@@ -66,6 +92,7 @@ def audit_symbol(path: Path, sessions: int, min_bars: int) -> dict[str, Any]:
         "first_timestamp_ist": summary["first_timestamp_ist"],
         "last_timestamp_ist": summary["last_timestamp_ist"],
         "session_dates": summary["usable_session_dates"],
+        "partial_sessions_excluded": partial_sessions(raw, min_bars),
         "rows": int(len(frame)),
     }
 
@@ -219,6 +246,8 @@ def hydrate(
         raise RuntimeError("no symbol archive passed the session audit")
 
     session_dates = sorted(all_dates)
+    excluded = sorted({day for rec in per_symbol.values()
+                       for day in rec.get("partial_sessions_excluded", [])})
     doc = {
         "generated_at": _now(),
         "mode": "local" if local_mode else "drive",
@@ -229,6 +258,7 @@ def hydrate(
         "context_parquet": str(ctx_path) if ctx_path else None,
         "sessions_requested": int(sessions),
         "min_bars_per_session": int(min_bars_per_session),
+        "session_close_ist": SESSION_CLOSE.strftime("%H:%M"),
         "universe": universe,
         "symbols_requested": len(paths),
         "symbols_ready": len(per_symbol),
@@ -238,6 +268,7 @@ def hydrate(
         "last_session": session_dates[-1] if session_dates else None,
         "session_count": len(session_dates),
         "session_dates": session_dates,
+        "partial_sessions_excluded": excluded,
         "per_symbol": per_symbol,
         "indstocks_fetch": False,
         "native_5m_backfill_called": False,
@@ -255,6 +286,7 @@ def hydrate(
                     "session_count",
                     "first_session",
                     "last_session",
+                    "partial_sessions_excluded",
                     "rows",
                 )
             },

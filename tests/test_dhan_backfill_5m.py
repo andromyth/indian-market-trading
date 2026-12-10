@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+from datetime import time
+
 import numpy as np
 import pandas as pd
 
-from dhan_backfill_all_nse_5m_history import choose_backfill_start, normalize_dhan_5m, retain_latest_sessions, usable_session_summary
+from dhan_backfill_all_nse_5m_history import (
+    choose_backfill_start,
+    normalize_dhan_5m,
+    retain_latest_sessions,
+    sessions_closed_mask,
+    usable_session_summary,
+)
 
 IST = "Asia/Kolkata"
 
@@ -61,6 +69,47 @@ def test_empty_dhan_history_is_safe():
     assert empty.empty
     assert usable_session_summary(empty)["usable_sessions"] == 0
     assert retain_latest_sessions(empty, 500).empty
+
+
+def test_retain_latest_sessions_can_require_a_finished_session():
+    days = pd.bdate_range("2026-01-05", periods=3)
+    parts = []
+    for day_no, day in enumerate(days):
+        index = pd.date_range(
+            pd.Timestamp(day).replace(hour=9, minute=20).tz_localize(IST),
+            periods=75,  # close-stamped 09:20 .. 15:30
+            freq="5min",
+        )
+        rows = pd.DataFrame(
+            {
+                "Open": 100.0 + day_no,
+                "High": 100.2 + day_no,
+                "Low": 99.8 + day_no,
+                "Close": 100.0 + day_no,
+                "Volume": 1000.0,
+            },
+            index=index,
+        )
+        if day_no == len(days) - 1:
+            # a parquet refreshed mid-session: 70 bars, still >= the 68-bar floor,
+            # but the day never reached the 15:25 close
+            rows = rows[rows.index.time <= time(15, 5)]
+        parts.append(rows)
+    frame = pd.concat(parts).sort_index()
+
+    assert usable_session_summary(frame, 68)["usable_sessions"] == 3
+    unfinished = retain_latest_sessions(frame, 10, 68)
+    assert usable_session_summary(unfinished, 68)["usable_sessions"] == 3
+    assert unfinished.index.max().date() == days[-1].date()
+
+    mask = sessions_closed_mask(frame, time(15, 25))
+    assert mask.dtype == bool and len(mask) == len(frame)
+    assert not mask[frame.index.date == days[-1].date()].any()
+
+    finished = retain_latest_sessions(frame, 10, 68, last_bar_at_or_after=time(15, 25))
+    assert usable_session_summary(finished, 68)["usable_sessions"] == 2
+    assert finished.index.max().date() == days[-2].date()
+    assert finished.index.date.min() == days[0].date()
 
 
 def test_backfill_uses_full_range_until_500_sessions_are_reached():

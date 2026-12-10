@@ -6,6 +6,7 @@ timestamps, the raw-signal rule and the hydrate -> replay plumbing.
 from __future__ import annotations
 
 import sys
+from datetime import time
 from pathlib import Path
 
 import numpy as np
@@ -157,3 +158,34 @@ def test_hydrate_then_replay_writes_one_file_per_symbol(bundle, synth, tmp_path)
         assert list(frame.columns) == list(RP.LEDGER_COLUMNS)
         assert frame["symbol"].eq(symbol).all()
     assert (work / "ledger.json").is_file()
+
+
+def test_hydrate_excludes_a_mid_session_archive_day(bundle, synth, tmp_path):
+    """A day refreshed at 15:05 still clears the 68-bar floor but is not a session.
+
+    Keeping it would slide the frozen 500-session window by one session (the first real
+    run evaluated holdout_start=2026-05-05 instead of 2026-05-04 for exactly this reason).
+    """
+    bars, market = synth
+    last_day = bars["Timestamp"].max().strftime("%Y-%m-%d")
+    stamps = bars["Timestamp"].dt
+    keep = ~((stamps.strftime("%Y-%m-%d") == last_day) & (stamps.time > time(15, 5)))
+    truncated = bars.loc[keep]
+    per_session = truncated[truncated["Timestamp"].dt.strftime("%Y-%m-%d") == last_day]
+    assert per_session.groupby("symbol").size().min() >= 68
+
+    drive = tmp_path / "drive"
+    info = write_local_drive(drive, truncated, market)
+    work = tmp_path / "work"
+    doc = hydrate(work, drive_root=drive, sessions=70)
+
+    assert doc["last_session"] != last_day
+    assert last_day in doc["partial_sessions_excluded"]
+    assert doc["session_close_ist"] == "15:25"
+    assert doc["session_count"] == info["sessions"] - 1
+    assert all(rec["session_dates"][-1] != last_day for rec in doc["per_symbol"].values())
+
+    manifest = RP.replay(work, bundle, sessions=70)
+    assert manifest["symbols_written"] == len(info["symbols"])
+    frame = pd.read_parquet(work / "ledger" / f"symbol={info['symbols'][0]}.parquet")
+    assert last_day not in set(frame["decision_ts"].dt.strftime("%Y-%m-%d"))

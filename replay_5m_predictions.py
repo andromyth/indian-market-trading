@@ -35,7 +35,7 @@ import pandas as pd
 import features_5m_v2 as F2
 import pretrain_pipeline as P
 import retrain_to_close_job as R
-from backtest_5m_hydrate import BACKTEST_MIN_SESSION_BARS
+from backtest_5m_hydrate import BACKTEST_MIN_SESSION_BARS, SESSION_CLOSE
 import session_table_v2 as T
 from assemble_native_5m_bars import _frame
 from dhan_backfill_all_nse_5m_history import retain_latest_sessions
@@ -352,7 +352,9 @@ def replay(
     total_rows = 0
     for index, (symbol, path) in enumerate(selected, 1):
         try:
-            bars = retain_latest_sessions(_frame(path), n_sessions, min_bars)
+            bars = retain_latest_sessions(
+                _frame(path), n_sessions, min_bars, last_bar_at_or_after=SESSION_CLOSE
+            )
             if bars.empty:
                 skipped.append({"symbol": symbol, "reason": "no_usable_sessions"})
                 continue

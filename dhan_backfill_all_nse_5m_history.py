@@ -108,9 +108,37 @@ def choose_backfill_start(
     return initial_start
 
 
-def retain_latest_sessions(frame: pd.DataFrame, maximum_sessions: int = 500, minimum_bars: int = MIN_SESSION_BARS) -> pd.DataFrame:
+def sessions_closed_mask(frame: pd.DataFrame, last_bar_at_or_after: Any) -> pd.Series:
+    """Rows of sessions whose final bar is at/after ``last_bar_at_or_after`` (IST clock).
+
+    A parquet refreshed mid-session ends at, say, 12:40 instead of 15:25. Such a day is
+    still "usable" by bar count but it is not a finished session: including it would add
+    a partial day to a replay (or a training window) and would slide a fixed-session
+    window forward by one.
+    """
+    threshold = last_bar_at_or_after
+    if not hasattr(threshold, "hour"):
+        threshold = pd.Timestamp(str(threshold)).time()
+    index = pd.DatetimeIndex(frame.index)
+    days = pd.Index(index.strftime("%Y-%m-%d"))
+    last_bar = pd.Series(index, index=days).groupby(level=0).max().dt.time
+    closed = set(last_bar[last_bar >= threshold].index)
+    return pd.Series(days.isin(closed), index=frame.index, dtype=bool)
+
+
+def retain_latest_sessions(
+    frame: pd.DataFrame,
+    maximum_sessions: int = 500,
+    minimum_bars: int = MIN_SESSION_BARS,
+    *,
+    last_bar_at_or_after: Any = None,
+) -> pd.DataFrame:
     if frame is None or frame.empty:
         return pd.DataFrame(columns=OHLCV, index=pd.DatetimeIndex([], tz=IST, name="Datetime"))
+    if last_bar_at_or_after is not None:
+        frame = frame.loc[sessions_closed_mask(frame, last_bar_at_or_after).to_numpy()]
+        if frame.empty:
+            return pd.DataFrame(columns=OHLCV, index=pd.DatetimeIndex([], tz=IST, name="Datetime"))
     summary = usable_session_summary(frame, minimum_bars)
     dates = summary["usable_session_dates"][-int(maximum_sessions):]
     if not dates:

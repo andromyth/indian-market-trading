@@ -116,10 +116,36 @@ jobs:
           print("BACKTEST_REPORT_FOLDER=" + ("FOUND" if base else "MISSING"))
           if not base:
               raise SystemExit(0)
+
+          def digest_summary(doc):
+              pnl = doc.get("pnl") or {}
+              return {
+                  "generated_at": doc.get("generated_at"),
+                  "settings": doc.get("settings"),
+                  "quality": doc.get("quality"),
+                  "trained_through": doc.get("trained_through"),
+                  "holdout_start": doc.get("holdout_start"),
+                  "holdout_clean": doc.get("holdout_clean"),
+                  "in_sample_warning": doc.get("in_sample_warning"),
+                  "by_horizon": doc.get("by_horizon"),
+                  "pnl": {
+                      variant: {
+                          horizon: {k: v for k, v in row.items() if k != "daily_net_bps"}
+                          for horizon, row in rows.items()
+                      }
+                      for variant, rows in pnl.items()
+                  },
+                  "flip_close": (doc.get("flip") or {}).get("close"),
+                  "lead_time": doc.get("lead_time"),
+              }
+
           files = children(base)
           latest = [x for x in files if x["name"] == "latest.json"]
           if latest:
-              print("BACKTEST_LATEST=" + read(latest[0]).decode("utf-8", "replace")[:6000])
+              doc = json.loads(read(latest[0]).decode("utf-8", "replace"))
+              keep = ("run_id", "generated_at", "verdict", "holdout_clean",
+                      "trained_through", "holdout_start", "settings")
+              print("BACKTEST_LATEST=" + json.dumps({k: doc.get(k) for k in keep}, sort_keys=True))
           runs = [x for x in files if x["name"] == "runs" and x["mimeType"] == FOLDER]
           if runs:
               run_folders = sorted(
@@ -132,8 +158,15 @@ jobs:
                   rfiles = children(run_folders[0]["id"])
                   for name in ("summary.json", "verdict.json"):
                       hit = [x for x in rfiles if x["name"] == name]
-                      if hit:
-                          print(f"BACKTEST_{name.upper()}=" + read(hit[0]).decode("utf-8", "replace"))
+                      if not hit:
+                          continue
+                      text = read(hit[0]).decode("utf-8", "replace")
+                      if name == "summary.json":
+                          print("BACKTEST_SUMMARY_BYTES=" + str(len(text)))
+                          print("BACKTEST_SUMMARY_DIGEST=" + json.dumps(
+                              digest_summary(json.loads(text)), sort_keys=True))
+                      else:
+                          print("BACKTEST_VERDICT.JSON=" + text)
                   print("BACKTEST_ARTIFACTS=" + json.dumps(sorted(
                       [{"name": x["name"], "bytes": int(x.get("size") or 0)} for x in rfiles],
                       key=lambda d: d["name"],
