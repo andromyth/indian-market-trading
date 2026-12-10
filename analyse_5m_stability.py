@@ -196,6 +196,8 @@ def _flip_rows(frame: pd.DataFrame) -> pd.DataFrame:
 def _equity_rows(frame: pd.DataFrame) -> pd.DataFrame:
     """Per-session gross/net sums for each horizon and signal variant."""
     session = frame["decision_ts"].dt.strftime("%Y-%m-%d")
+    symbol = str(frame["symbol"].iloc[0]) if len(frame) and "symbol" in frame else ""
+    stable = bool(frame["stable"].iloc[0]) if len(frame) and "stable" in frame else True
     out: list[pd.DataFrame] = []
     for variant, column in (("gated", "signal"), ("raw", "signal_raw")):
         direction = position_of(frame[column])
@@ -203,18 +205,19 @@ def _equity_rows(frame: pd.DataFrame) -> pd.DataFrame:
         traded = direction != 0
         piece = pd.DataFrame(
             {"session": session, "horizon": frame["horizon"], "variant": variant,
-             "gross": gross, "traded": traded, "win": traded & (gross > 0)}
+             "gross": gross, "traded": traded, "win": traded & (gross > 0),
+             "symbol": symbol, "stable": stable}
         )
         piece = piece[piece["traded"]]
         if piece.empty:
             continue
         out.append(
-            piece.groupby(["session", "horizon", "variant"], sort=True).agg(
+            piece.groupby(["session", "horizon", "variant", "symbol", "stable"], sort=True).agg(
                 trades=("gross", "size"), gross=("gross", "sum"), wins=("win", "sum")
             ).reset_index()
         )
     return pd.concat(out, ignore_index=True) if out else pd.DataFrame(
-        columns=["session", "horizon", "variant", "trades", "gross", "wins"]
+        columns=["session", "horizon", "variant", "symbol", "stable", "trades", "gross", "wins"]
     )
 
 
@@ -223,11 +226,18 @@ def symbol_partials(
     closes: pd.Series,
     *,
     holdout_sessions: Iterable[str],
+    stable: bool = True,
 ) -> dict[str, Any]:
     """Every partial aggregate for one symbol ledger frame.
 
     ``closes`` is the archive Close series (tz-aware IST) for this symbol; ``target_ts``
     is reindexed against it to obtain the realised label.
+
+    ``stable`` marks a symbol whose replay window starts with the earliest session of the
+    union (it existed for the whole window). Symbols listed later get a ``holdout_stable``
+    split and a ``stable`` column on ``equity`` so the report can show survivorship
+    sensitivity; the archive itself cannot contain names that were delisted, so this is a
+    disclosure, not a fix.
     """
     frame = ledger.copy()
     frame["horizon"] = horizon_label(frame["k_steps"], frame["is_close"])
@@ -244,6 +254,7 @@ def symbol_partials(
 
     holdout = set(holdout_sessions)
     holdout_mask = frame["session"].isin(holdout)
+    frame["stable"] = bool(stable)
 
     # Flips, P&L and lead time are decision-level aggregates, so they are evaluated on the
     # holdout only. The frozen bundle was trained through ``trained_through``; including the
@@ -266,7 +277,11 @@ def symbol_partials(
     base_ok = frame["fr"].notna() & frame["p_up"].notna() & frame["exp_return"].notna()
     for horizon, group in frame.groupby("horizon", sort=True):
         ok = base_ok.loc[group.index]
-        for split, mask in (("all", pd.Series(True, index=group.index)), ("holdout", holdout_mask.loc[group.index])):
+        splits = [("all", pd.Series(True, index=group.index)),
+                  ("holdout", holdout_mask.loc[group.index])]
+        if stable:
+            splits.append(("holdout_stable", holdout_mask.loc[group.index]))
+        for split, mask in splits:
             sel = ok & mask
             if not sel.any():
                 continue
@@ -305,6 +320,15 @@ def symbol_partials(
     lead["symbol"] = str(frame["symbol"].iloc[0]) if len(frame) else ""
 
     return {
+        "symbol": str(frame["symbol"].iloc[0]) if len(frame) and "symbol" in frame else "",
+        "stable": bool(stable),
+        "roster": {
+            "symbol": str(frame["symbol"].iloc[0]) if len(frame) and "symbol" in frame else "",
+            "sessions": int(frame["session"].nunique()),
+            "first_session": str(frame["session"].min()),
+            "last_session": str(frame["session"].max()),
+            "stable": bool(stable),
+        },
         "stats": list(stats.values()),
         "hists": hists,
         "calibration": pd.concat(calib, ignore_index=True) if calib else pd.DataFrame(),
@@ -344,6 +368,7 @@ def combine(partials: list[dict[str, Any]]) -> dict[str, Any]:
         "holdout": sum(p["quality"]["holdout"] for p in partials),
         "close_rows": sum(p["quality"]["close_rows"] for p in partials),
         "symbols": len(partials),
+        "stable_symbols": sum(1 for p in partials if p.get("stable")),
     }
     coverage_sum = sum(p["quality"]["coverage_sum"] for p in partials)
     coverage_n = sum(p["quality"]["coverage_n"] for p in partials)
@@ -351,10 +376,38 @@ def combine(partials: list[dict[str, Any]]) -> dict[str, Any]:
     rows = max(quality["rows"], 1)
     quality["mean_coverage"] = float(coverage_sum / coverage_n) if coverage_n else float("nan")
     quality["share_coverage_below_70"] = float(below / rows)
-    return {"stats": stats, "hists": hists, **merged, "quality": quality}
+    roster = [p["roster"] for p in partials if p.get("roster")]
+    return {"stats": stats, "hists": hists, **merged, "quality": quality, "roster": roster}
 
 
-def summarise(combined: dict[str, Any], *, holdout: int, cost_bps: float) -> dict[str, Any]:
+def _pnl_block(equity: pd.DataFrame, *, cost_bps: float) -> dict[str, Any]:
+    pnl: dict[str, Any] = {}
+    if not len(equity):
+        return pnl
+    daily = equity.groupby(["session", "horizon", "variant"], sort=True).agg(
+        trades=("trades", "sum"), gross=("gross", "sum"), wins=("wins", "sum")
+    ).reset_index()
+    for variant in sorted(daily["variant"].unique()):
+        pnl[variant] = {}
+        for horizon, group in daily[daily["variant"] == variant].groupby("horizon", sort=True):
+            trades = int(group["trades"].sum())
+            if trades == 0:
+                continue
+            gross = float(group["gross"].sum())
+            pnl[variant][horizon] = {
+                "trades": trades,
+                "hit_rate": float(group["wins"].sum()) / trades,
+                "gross_bps": gross / trades * 1e4,
+                **{f"net_bps_{int(c)}": (gross - c / 1e4 * trades) / trades * 1e4 for c in COST_BPS},
+                "sessions_traded": int(group["session"].nunique()),
+            }
+            net = group.assign(net=group["gross"] - cost_bps / 1e4 * group["trades"])
+            pnl[variant][horizon]["daily_net_bps"] = [float(v) * 1e4 for v in net["net"].to_numpy()]
+    return pnl
+
+
+def summarise(combined: dict[str, Any], *, holdout: int, cost_bps: float,
+              window_first: str | None = None) -> dict[str, Any]:
     by_horizon: dict[str, Any] = {}
     for (horizon, split), acc in sorted(combined["stats"].items()):
         if split != "all":
@@ -396,6 +449,17 @@ def summarise(combined: dict[str, Any], *, holdout: int, cost_bps: float) -> dic
                     "holdout_mae_er_bps": hold["sum_abs_er_minus_fr"] / nh * 1e4,
                 }
             )
+            stable = combined["stats"].get((horizon, "holdout_stable"))
+            if stable and stable["n"]:
+                ns = stable["n"]
+                entry.update(
+                    {
+                        "holdout_stable_rows": int(ns),
+                        "holdout_stable_auc": binned_auc(
+                            *combined["hists"].get((horizon, "holdout_stable"), (np.zeros(AUC_BINS),) * 2)),
+                        "holdout_stable_brier": stable["sum_brier"] / ns,
+                    }
+                )
         by_horizon[horizon] = entry
 
     flips = combined["flips"]
@@ -415,28 +479,9 @@ def summarise(combined: dict[str, Any], *, holdout: int, cost_bps: float) -> dic
             }
 
     equity = combined["equity"]
-    pnl: dict[str, Any] = {}
-    if len(equity):
-        daily = equity.groupby(["session", "horizon", "variant"], sort=True).agg(
-            trades=("trades", "sum"), gross=("gross", "sum"), wins=("wins", "sum")
-        ).reset_index()
-        for variant in sorted(daily["variant"].unique()):
-            pnl[variant] = {}
-            for horizon, group in daily[daily["variant"] == variant].groupby("horizon", sort=True):
-                trades = int(group["trades"].sum())
-                if trades == 0:
-                    continue
-                gross = float(group["gross"].sum())
-                pnl[variant][horizon] = {
-                    "trades": trades,
-                    "hit_rate": float(group["wins"].sum()) / trades,
-                    "gross_bps": gross / trades * 1e4,
-                    **{f"net_bps_{int(c)}": (gross - c / 1e4 * trades) / trades * 1e4 for c in COST_BPS},
-                    "sessions_traded": int(group["session"].nunique()),
-                }
-                # daily net series for the equity curve (default cost)
-                group = group.assign(net=group["gross"] - cost_bps / 1e4 * group["trades"])
-                pnl[variant][horizon]["daily_net_bps"] = [float(v) * 1e4 for v in group["net"].to_numpy()]
+    pnl = _pnl_block(equity, cost_bps=cost_bps)
+    stable_equity = equity[equity["stable"].astype(bool)] if len(equity) else equity
+    pnl_stable = _pnl_block(stable_equity, cost_bps=cost_bps)
 
     lead = combined["lead"]
     lead_summary: dict[str, Any] = {}
@@ -455,6 +500,30 @@ def summarise(combined: dict[str, Any], *, holdout: int, cost_bps: float) -> dic
             },
         }
 
+    roster = pd.DataFrame(combined.get("roster") or [])
+    universe: dict[str, Any] = {}
+    if len(roster):
+        late = sorted(roster.loc[~roster["stable"].astype(bool), "symbol"].astype(str).tolist())
+        close_hold = combined["stats"].get(("close", "holdout")) or {}
+        close_stable = combined["stats"].get(("close", "holdout_stable")) or {}
+        universe = {
+            "symbols": int(len(roster)),
+            "stable_symbols": int(roster["stable"].astype(bool).sum()),
+            "late_listed_symbols": late,
+            "late_listed_share": float(len(late) / len(roster)),
+            "window_first": window_first or str(roster["first_session"].min()),
+            "window_last": str(roster["last_session"].max()),
+            "holdout_close_rows_stable_share": (
+                float(close_stable.get("n", 0)) / float(close_hold.get("n", 1))
+                if close_hold.get("n") else None
+            ),
+            "note": (
+                "stable = the symbol's replayed window starts at the union's first session. "
+                "The archive cannot contain names delisted before it was built, so this only "
+                "bounds the survivorship bias; it does not remove it."
+            ),
+        }
+
     return {
         "generated_at": _now(),
         "settings": {
@@ -467,6 +536,8 @@ def summarise(combined: dict[str, Any], *, holdout: int, cost_bps: float) -> dic
         "by_horizon": by_horizon,
         "flip": flip_summary,
         "pnl": pnl,
+        "pnl_stable": pnl_stable,
+        "universe": universe,
         "lead_time": lead_summary,
     }
 
@@ -530,6 +601,17 @@ def analyse(
     holdout = max(1, min(int(holdout_sessions), len(sessions))) if sessions else int(holdout_sessions)
     holdout_set = set(sessions[-holdout:]) if sessions else set()
 
+    # Survivorship: a symbol is "stable" when its own replay window starts with the
+    # union's earliest session, i.e. it existed for the whole window. Late-listed names
+    # are still reported, but not used for the stable sensitivity split.
+    per_symbol = ledger_doc.get("per_symbol") or {}
+    firsts = [str(r["first_session"]) for r in per_symbol.values() if r.get("first_session")]
+    window_first = min(firsts) if firsts else None
+    stable_symbols = {
+        str(sym) for sym, rec in per_symbol.items()
+        if rec.get("first_session") and window_first and str(rec["first_session"]) <= window_first
+    }
+
     allow = {str(s).strip().upper() for s in (symbols or {}) if str(s).strip()}
     paths = sorted(ledger_dir.glob("symbol=*.parquet"))
     if allow:
@@ -555,7 +637,10 @@ def analyse(
                 continue
             closes = _frame(archive)["Close"].astype(float).sort_index()
             closes = closes[~closes.index.duplicated(keep="last")]
-            partials.append(symbol_partials(ledger, closes, holdout_sessions=holdout_set))
+            partials.append(symbol_partials(
+                ledger, closes, holdout_sessions=holdout_set,
+                stable=(symbol in stable_symbols) if stable_symbols else True,
+            ))
         except Exception as exc:  # noqa: BLE001 - isolate one symbol
             skipped.append({"symbol": symbol, "reason": f"{type(exc).__name__}: {exc}"})
         if index % 25 == 0:
@@ -565,7 +650,7 @@ def analyse(
         raise RuntimeError("no symbol ledger produced analysable rows")
 
     combined = combine(partials)
-    summary = summarise(combined, holdout=holdout, cost_bps=cost_bps)
+    summary = summarise(combined, holdout=holdout, cost_bps=cost_bps, window_first=window_first)
     summary.update(
         {
             "ledger": {
@@ -613,7 +698,8 @@ def analyse(
         ),
         flush=True,
     )
-    return {"summary": summary, "verdict": verdict, "out_dir": str(target)}
+    return {"summary": summary, "verdict": verdict, "out_dir": str(target),
+            "roster": combined["roster"]}
 
 
 def _json_default(value: Any) -> Any:

@@ -137,6 +137,35 @@ def _close_ledger(symbol: str, day: pd.Timestamp, p_values: list[float]) -> tupl
     return ledger, closes
 
 
+def test_universe_splits_stable_and_late_listed_symbols():
+    """Late-listed names stay in the report but not in the stable sensitivity split."""
+    day = pd.Timestamp("2026-01-05", tz="Asia/Kolkata")
+    stamp = day.strftime("%Y-%m-%d")
+    a, ca = _close_ledger("AAA", day, [0.62, 0.62])
+    b, cb = _close_ledger("BBB", day, [0.62, 0.62])
+    for frame in (a, b):
+        frame["signal"] = "BUY"
+        frame["signal_raw"] = "BUY"
+
+    pa = A.symbol_partials(a, ca, holdout_sessions={stamp}, stable=True)
+    pb = A.symbol_partials(b, cb, holdout_sessions={stamp}, stable=False)
+    assert pa["equity"]["stable"].all()
+    assert not pb["equity"]["stable"].any()
+    assert any(r["split"] == "holdout_stable" for r in pa["stats"])
+    assert not any(r["split"] == "holdout_stable" for r in pb["stats"])
+
+    combined = A.combine([pa, pb])
+    summary = A.summarise(combined, holdout=1, cost_bps=30.0, window_first=stamp)
+
+    assert summary["universe"]["symbols"] == 2
+    assert summary["universe"]["stable_symbols"] == 1
+    assert summary["universe"]["late_listed_symbols"] == ["BBB"]
+    assert summary["universe"]["holdout_close_rows_stable_share"] == pytest.approx(0.5)
+    assert summary["by_horizon"]["close"]["holdout_stable_rows"] == 2
+    assert summary["pnl"]["gated"]["close"]["trades"] == 4
+    assert summary["pnl_stable"]["gated"]["close"]["trades"] == 2
+
+
 def test_decision_level_aggregates_use_the_holdout_only():
     """P&L, flips and lead time must not include sessions the frozen bundle trained on."""
     day1 = pd.Timestamp("2026-01-05", tz="Asia/Kolkata")

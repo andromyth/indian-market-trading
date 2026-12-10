@@ -20,14 +20,39 @@ the INDstocks backfill path.
   session and put a partial day into the replay.
 - **Holdout-only evaluation.** AUC, calibration, P&L, flips and lead time are all computed
   on the last `holdout_sessions` of the window. Rows before that are warm-up/replay only.
+- **No look-ahead, measured.** Before replaying, the job tampers future inputs on a few
+  symbols and requires earlier decisions to be unchanged (see *Trust audit* below). A
+  measured leak fails the verdict (`lookahead_detected`).
+
+## Trust audit
+
+The report is only evidence if a decision at *t* could be made with the information
+available at *t*. `audit_5m_leakage.py` proves that on the real archive instead of
+trusting the feature code, and writes `leakage.json` next to the report:
+
+| check | what it tampers | what must not change |
+| --- | --- | --- |
+| `cross_session` | every input from session *S* onward (bars, NIFTY, F&O, daily context) | every decision before *S* |
+| `intra_session` | one session's bars after 11:30 | that session's decisions before 11:30 |
+| `labels` | nothing - re-derives the join | reference = decision close, target strictly later, close rows at 15:30 |
+
+A mismatch names the offending **feature column**, so a leak is fixable rather than
+just visible. A deliberately leaky feature makes the audit fail, so the check has power.
+
+`universe.json` carries the survivorship disclosure: per-symbol first/last session, a
+`stable` flag (the symbol existed for the whole window), the late-listed list, and
+`pnl_stable` in `summary.json` (P&L on stable names only). The archive cannot contain
+names delisted before it was built, so this **bounds** survivorship bias; it does not
+remove it. Late-listed names are still reported, just not used for the stable split.
 
 ## Stages
 
 | Stage | Module | Output |
 | --- | --- | --- |
 | 1 hydrate | `backtest_5m_hydrate.py` | `hydration.json` (calendar, per-symbol audit, excluded partial days) |
+| audit | `audit_5m_leakage.py` | `leakage.json` (no-look-ahead proof) |
 | 2 replay | `replay_5m_predictions.py` | `ledger/symbol=<SYM>.parquet` + `ledger.json` |
-| 3 analyse | `analyse_5m_stability.py` | `summary.json`, `verdict.json`, `calendar.json`, `equity/calibration/flip_matrix/lead_time.parquet` |
+| 3 analyse | `analyse_5m_stability.py` | `summary.json`, `verdict.json`, `calendar.json`, `universe.json`, `equity/calibration/flip_matrix/lead_time.parquet` |
 
 `backtest_5m_offline.py` orchestrates the three stages and uploads the report.
 
