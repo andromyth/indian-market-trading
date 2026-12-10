@@ -118,34 +118,49 @@ jobs:
               raise SystemExit(0)
 
           def digest_summary(doc):
-              pnl = doc.get("pnl") or {}
-              return {
-                  "generated_at": doc.get("generated_at"),
-                  "settings": doc.get("settings"),
-                  "quality": doc.get("quality"),
-                  "trained_through": doc.get("trained_through"),
-                  "holdout_start": doc.get("holdout_start"),
-                  "holdout_clean": doc.get("holdout_clean"),
-                  "in_sample_warning": doc.get("in_sample_warning"),
-                  "by_horizon": doc.get("by_horizon"),
-                  "pnl": {
-                      variant: {
-                          horizon: {k: v for k, v in row.items() if k != "daily_net_bps"}
-                          for horizon, row in rows.items()
-                      }
-                      for variant, rows in pnl.items()
-                  },
-                  "flip_close": (doc.get("flip") or {}).get("close"),
-                  "lead_time": doc.get("lead_time"),
-              }
+              """One key=value line per metric: readable in a log and easy to grep."""
+              def fmt(value, digits=4):
+                  if isinstance(value, float):
+                      return f"{value:.{digits}f}"
+                  return str(value)
+
+              quality = doc.get("quality") or {}
+              print("BACKTEST_QUALITY " + " ".join(
+                  f"{k}={fmt(v)}" for k, v in quality.items()))
+              sessions = doc.get("sessions") or {}
+              print("BACKTEST_SESSIONS " + " ".join(
+                  f"{k}={fmt(v)}" for k, v in sessions.items()))
+              ledger = doc.get("ledger") or {}
+              print("BACKTEST_LEDGER " + " ".join(
+                  f"{k}={fmt(v)}" for k, v in ledger.items()))
+              print("BACKTEST_FROZEN trained_through=" + fmt(doc.get("trained_through"))
+                    + " holdout_start=" + fmt(doc.get("holdout_start"))
+                    + " holdout_clean=" + fmt(doc.get("holdout_clean"))
+                    + " evaluated=" + fmt((doc.get("settings") or {}).get("evaluated")))
+              for horizon, row in sorted((doc.get("by_horizon") or {}).items()):
+                  print("BACKTEST_HORIZON h=" + horizon + " " + " ".join(
+                      f"{k}={fmt(v)}" for k, v in row.items()
+                      if k.endswith(("_rows", "_auc", "_brier", "_rate", "_bps", "ic"))))
+              for variant, rows in sorted((doc.get("pnl") or {}).items()):
+                  for horizon, row in sorted(rows.items()):
+                      print("BACKTEST_PNL variant=" + variant + " h=" + horizon + " " + " ".join(
+                          f"{k}={fmt(v)}" for k, v in row.items() if k != "daily_net_bps"))
+              for variant, row in sorted(((doc.get("flip") or {}).get("close") or {}).items()):
+                  print("BACKTEST_FLIP variant=" + variant + " " + " ".join(
+                      f"{k}={fmt(v)}" for k, v in row.items()))
+              lead = doc.get("lead_time") or {}
+              print("BACKTEST_LEAD mean_minutes=" + fmt(lead.get("mean_lead_minutes"))
+                    + " median_minutes=" + fmt(lead.get("median_lead_minutes")))
 
           files = children(base)
           latest = [x for x in files if x["name"] == "latest.json"]
           if latest:
               doc = json.loads(read(latest[0]).decode("utf-8", "replace"))
-              keep = ("run_id", "generated_at", "verdict", "holdout_clean",
-                      "trained_through", "holdout_start", "settings")
-              print("BACKTEST_LATEST=" + json.dumps({k: doc.get(k) for k in keep}, sort_keys=True))
+              print("BACKTEST_LATEST run_id=" + str(doc.get("run_id"))
+                    + " clean=" + str(doc.get("holdout_clean"))
+                    + " trained_through=" + str((doc.get("bundle") or {}).get("trained_through"))
+                    + " bundle_sha=" + str((doc.get("bundle") or {}).get("sha256"))
+                    + " finished=" + str(doc.get("finished_at_utc")))
           runs = [x for x in files if x["name"] == "runs" and x["mimeType"] == FOLDER]
           if runs:
               run_folders = sorted(
@@ -156,17 +171,25 @@ jobs:
               ]))
               if run_folders:
                   rfiles = children(run_folders[0]["id"])
-                  for name in ("summary.json", "verdict.json"):
+                  for name in ("verdict.json", "calendar.json"):
                       hit = [x for x in rfiles if x["name"] == name]
                       if not hit:
                           continue
                       text = read(hit[0]).decode("utf-8", "replace")
-                      if name == "summary.json":
-                          print("BACKTEST_SUMMARY_BYTES=" + str(len(text)))
-                          print("BACKTEST_SUMMARY_DIGEST=" + json.dumps(
-                              digest_summary(json.loads(text)), sort_keys=True))
+                      if name == "calendar.json":
+                          cal = json.loads(text)
+                          dates = cal.get("session_dates") or []
+                          print("BACKTEST_CALENDAR first=" + str(dates[0] if dates else None)
+                                + " last=" + str(dates[-1] if dates else None)
+                                + " count=" + str(cal.get("session_count"))
+                                + " holdout_start=" + str(cal.get("holdout_start"))
+                                + " close=" + str(cal.get("session_close_ist"))
+                                + " partial_excluded=" + json.dumps(cal.get("partial_sessions_excluded")))
                       else:
-                          print("BACKTEST_VERDICT.JSON=" + text)
+                          print("BACKTEST_VERDICT=" + text.replace("\n", " "))
+                  hit = [x for x in rfiles if x["name"] == "summary.json"]
+                  if hit:
+                      digest_summary(json.loads(read(hit[0]).decode("utf-8", "replace")))
                   print("BACKTEST_ARTIFACTS=" + json.dumps(sorted(
                       [{"name": x["name"], "bytes": int(x.get("size") or 0)} for x in rfiles],
                       key=lambda d: d["name"],
