@@ -60,7 +60,7 @@ jobs:
             "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$JOB\"" \
             --project="$PROJECT_ID" --limit="$LOG_LIMIT" --order=desc \
             --format='value(timestamp,textPayload)' 2>/dev/null \
-            | grep -aE "BACKTEST_|Traceback|ERROR|FAILED|MemoryError|Killed" || true
+            | head -n "$LOG_LIMIT" || true
 
       - name: Read the latest Drive report pointer
         shell: bash
