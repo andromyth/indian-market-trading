@@ -150,7 +150,9 @@ jobs:
                   return None
 
           # ---- newest candidate whose training window ends exactly at the cutoff ----
-          runs = descend([HORIZON, "runs"])
+          runs = descend(HORIZON.split("/") + ["runs"])
+          if not runs:
+              print(f"AUTORUN_NO_RUNS_FOLDER {HORIZON}/runs")
           candidates = []
           if runs:
               for rf in children(runs):
