@@ -128,4 +128,14 @@ jobs:
               print("BACKTEST_RUNS=" + json.dumps([
                   {"run_id": x["name"], "modified": x.get("modifiedTime")} for x in run_folders[:5]
               ]))
+              if run_folders:
+                  rfiles = children(run_folders[0]["id"])
+                  for name in ("summary.json", "verdict.json"):
+                      hit = [x for x in rfiles if x["name"] == name]
+                      if hit:
+                          print(f"BACKTEST_{name.upper()}=" + read(hit[0]).decode("utf-8", "replace"))
+                  print("BACKTEST_ARTIFACTS=" + json.dumps(sorted(
+                      [{"name": x["name"], "bytes": int(x.get("size") or 0)} for x in rfiles],
+                      key=lambda d: d["name"],
+                  )))
           PY
