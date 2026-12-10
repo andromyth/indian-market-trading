@@ -210,13 +210,16 @@ def audit_labels(ledger: pd.DataFrame, bars: pd.DataFrame, *, symbol: str = "") 
         "target_not_strictly_future": int((~future_ok).sum()),
         "reference_mismatch": int((~ref_ok).sum()),
         "close_target_not_1530": int((~close_at_1530).sum()),
-        "close_row_without_target_bar": int((close_rows & ~labelled).sum()),
     }
+    # A missing 15:30 bar is an archive gap, not look-ahead: the pipeline already reports
+    # it through the labelled rate. Keep it visible without failing the audit.
+    missing_targets = int((close_rows & ~labelled).sum())
     return {
         "symbol": symbol,
         "rows": int(len(ledger)),
         "labelled": int(labelled.sum()),
         "labelled_rate": float(labelled.mean()) if len(ledger) else float("nan"),
+        "missing_target_rows": missing_targets,
         "violations": violations,
         "ok": not any(violations.values()),
     }
