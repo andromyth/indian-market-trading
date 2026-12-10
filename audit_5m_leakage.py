@@ -333,11 +333,20 @@ def audit_work_root(
 
     wanted = [str(s).strip().upper() for s in (symbols or []) if str(s).strip()]
     if not wanted:
-        wanted = list(doc.get("per_symbol") or {})[:max_symbols]
+        # Audit the symbols with the most history: they always have enough sessions and
+        # exercise the full feature stack (including the open row and daily context).
+        records = doc.get("per_symbol") or {}
+        wanted = [sym for sym, _ in sorted(
+            records.items(), key=lambda kv: -int((kv[1] or {}).get("sessions") or 0))]
+        wanted = wanted[:max_symbols]
 
     results: list[dict[str, Any]] = []
     for symbol in wanted[:max_symbols]:
-        path = archive_root / f"symbol={symbol}" / f"{symbol}.parquet"
+        directory = archive_root / f"symbol={symbol}"
+        path = directory / f"{symbol}.parquet"
+        if not path.is_file() and directory.is_dir():
+            candidates = sorted(directory.glob("*.parquet"))
+            path = candidates[0] if candidates else path
         if not path.is_file():
             results.append({"symbol": symbol, "ok": False, "error": "archive_missing"})
             continue
