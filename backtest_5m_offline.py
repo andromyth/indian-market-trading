@@ -164,6 +164,7 @@ def upload_report(
     names = [
         "summary.json",
         "verdict.json",
+        "calendar.json",
         "calibration.parquet",
         "flip_matrix.parquet",
         "lead_time.parquet",
@@ -291,6 +292,21 @@ def run(
     out_dir = Path(result["out_dir"])
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=A._json_default), encoding="utf-8")
     (out_dir / "verdict.json").write_text(json.dumps(verdict, indent=2, sort_keys=True), encoding="utf-8")
+
+    # Small, human-readable evidence of exactly which sessions were replayed and where the
+    # holdout starts. hydration.json is too large to upload (per-symbol session lists).
+    calendar = {
+        "session_close_ist": hydration.get("session_close_ist"),
+        "sessions_requested": hydration.get("sessions_requested"),
+        "session_count": hydration.get("session_count"),
+        "session_dates": hydration.get("session_dates"),
+        "holdout_sessions": holdout,
+        "holdout_start": holdout_start,
+        "partial_sessions_excluded": hydration.get("partial_sessions_excluded"),
+        "symbols_ready": hydration.get("symbols_ready"),
+        "symbols_skipped": hydration.get("symbols_skipped"),
+    }
+    (out_dir / "calendar.json").write_text(json.dumps(calendar, indent=2), encoding="utf-8")
 
     run_doc: dict[str, Any] = {
         "run_id": run_id,

@@ -201,6 +201,13 @@ def test_cli_entrypoint_runs_and_reports_failures(frozen, tmp_path):
     assert run["holdout_clean"] is True
     assert run["mode"] == "local"
 
+    calendar = json.loads((Path(run["out_dir"]) / "calendar.json").read_text(encoding="utf-8"))
+    assert calendar["session_count"] == len(calendar["session_dates"])
+    assert calendar["holdout_start"] == run["settings"]["holdout_start"]
+    assert calendar["holdout_start"] == calendar["session_dates"][-calendar["holdout_sessions"]]
+    assert calendar["partial_sessions_excluded"] == []
+    assert calendar["session_close_ist"] == "15:25"
+
     blocked = tmp_path / "cli_blocked"
     rc = B.main([
         "--work-root", str(blocked),
