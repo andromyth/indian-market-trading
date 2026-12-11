@@ -39,6 +39,14 @@ trusting the feature code, and writes `leakage.json` next to the report:
 A mismatch names the offending **feature column**, so a leak is fixable rather than
 just visible. A deliberately leaky feature makes the audit fail, so the check has power.
 
+`_compare` also reports the mismatch dates. That matters: the real archive once failed
+`cross_session` with exactly one session (the one before the tamper boundary) and every
+context column changed. The cause was the audit, not the pipeline — `_naive_day` turned
+an IST midnight into 18:30 UTC the previous day, so the F&O/context tamper boundary
+moved back one session. It now drops the zone with `tz_localize(None)` and keeps the
+wall-clock date. Use `--audit-only` on a few symbols to re-check in minutes without a
+full replay.
+
 `universe.json` carries the survivorship disclosure: per-symbol first/last session, a
 `stable` flag (the symbol existed for the whole window), the late-listed list, and
 `pnl_stable` in `summary.json` (P&L on stable names only). The archive cannot contain
