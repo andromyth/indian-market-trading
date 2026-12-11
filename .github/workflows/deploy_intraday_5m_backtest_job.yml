@@ -104,7 +104,9 @@ jobs:
           fi
 
       - name: Cancel any running execution
-        if: steps.guard.outputs.skip != 'true'
+        # A manual dispatch skips the guard, so only cancel when the guard ran and
+        # explicitly decided to proceed. Otherwise a manual run would kill a live one.
+        if: steps.guard.outputs.skip == 'false'
         shell: bash
         run: |
           set -uo pipefail
