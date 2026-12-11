@@ -1,0 +1,191 @@
+name: Diagnose 5m skill concentration (read only)
+
+# Read-only. Answers "where does the model's skill actually live?" from artefacts that
+# already exist on Drive:
+#   1. the latest (or named) backtest run: per-bin calibration, monthly P&L, lead time;
+#   2. a frozen horizon bundle run: its own holdout AUC by time-left / horizon and the
+#      calibrated-vs-realised table per horizon.
+# Never writes to Drive and never starts a Cloud Run job.
+
+on:
+  workflow_dispatch:
+    inputs:
+      backtest_run:
+        description: "Backtest run id under production_data/backtests/intraday_5m/runs (blank = latest.json)"
+        default: ""
+      bundle_run:
+        description: "Horizon bundle run id under models/horizon/runs"
+        default: "20261209T104136Z"
+      top_n:
+        description: "Months and symbols to print"
+        default: "16"
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      BACKTEST_RUN: ${{ github.event.inputs.backtest_run || '' }}
+      BUNDLE_RUN: ${{ github.event.inputs.bundle_run || '20261209T104136Z' }}
+      TOP_N: ${{ github.event.inputs.top_n || '16' }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --disable-pip-version-check "pandas<3" "pyarrow<25" google-api-python-client google-auth google-auth-oauthlib
+      - name: Print skill diagnostics
+        shell: bash
+        run: |
+          python - <<'PY'
+          import io, json, os
+
+          import pandas as pd
+          from google.oauth2.credentials import Credentials
+          from google.auth.transport.requests import Request
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaIoBaseDownload
+
+          creds = Credentials.from_authorized_user_info(
+              json.loads(os.environ["GOOGLE_OAUTH_TOKEN_JSON"]),
+              scopes=["https://www.googleapis.com/auth/drive"])
+          if not creds.valid:
+              creds.refresh(Request())
+          svc = build("drive", "v3", credentials=creds, cache_discovery=False)
+          FOLDER = "application/vnd.google-apps.folder"
+
+          def children(fid):
+              out, page = [], None
+              while True:
+                  r = svc.files().list(
+                      q=f"'{fid}' in parents and trashed = false",
+                      pageSize=1000, pageToken=page,
+                      fields="nextPageToken,files(id,name,mimeType,size,modifiedTime)",
+                      supportsAllDrives=True, includeItemsFromAllDrives=True,
+                  ).execute()
+                  out.extend(r.get("files", []))
+                  page = r.get("nextPageToken")
+                  if not page:
+                      return out
+
+          def descend(parts):
+              cur = os.environ["GOOGLE_DRIVE_ROOT_ID"]
+              for part in parts:
+                  hit = [x for x in children(cur) if x["name"] == part and x["mimeType"] == FOLDER]
+                  if not hit:
+                      return None
+                  cur = hit[0]["id"]
+              return cur
+
+          def read(item):
+              buf = io.BytesIO()
+              dl = MediaIoBaseDownload(buf, svc.files().get_media(fileId=item["id"], supportsAllDrives=True))
+              done = False
+              while not done:
+                  _, done = dl.next_chunk()
+              return buf.getvalue()
+
+          def find(folder, name):
+              if not folder:
+                  return None
+              return next((x for x in children(folder) if x["name"] == name), None)
+
+          def frame(folder, name):
+              hit = find(folder, name)
+              return pd.read_parquet(io.BytesIO(read(hit))) if hit else None
+
+          top_n = max(1, int(os.environ.get("TOP_N", "16")))
+
+          # ---- backtest run ---------------------------------------------------------------
+          base = descend(["production_data", "backtests", "intraday_5m"])
+          run_id = os.environ.get("BACKTEST_RUN", "").strip()
+          if base and not run_id:
+              latest = find(base, "latest.json")
+              if latest:
+                  run_id = str(json.loads(read(latest).decode("utf-8", "replace")).get("run_id") or "")
+          runs = descend(["production_data", "backtests", "intraday_5m", "runs"]) if base else None
+          run_folder = None
+          if runs and run_id:
+              run_folder = next((x for x in children(runs) if x["name"] == run_id and x["mimeType"] == FOLDER), None)
+          print("SKILL_BACKTEST_RUN=" + str(run_id or "MISSING"))
+          if run_folder:
+              summary_item = find(run_folder, "summary.json")
+              if summary_item:
+                  doc = json.loads(read(summary_item).decode("utf-8", "replace"))
+                  print("SKILL_BACKTEST_FROZEN trained_through=" + str(doc.get("trained_through"))
+                        + " holdout_start=" + str(doc.get("holdout_start"))
+                        + " bundle_sha=" + str((doc.get("ledger") or {}).get("bundle_sha256")))
+                  for h, row in sorted((doc.get("by_horizon") or {}).items()):
+                      print("SKILL_BACKTEST_AUC h=" + h
+                            + " holdout_auc=" + f"{row.get('holdout_auc', float('nan')):.4f}"
+                            + " brier=" + f"{row.get('holdout_brier', float('nan')):.4f}"
+                            + " base=" + f"{row.get('holdout_brier_baseline', float('nan')):.4f}"
+                            + " up_rate=" + f"{row.get('holdout_up_rate', float('nan')):.4f}"
+                            + " rows=" + str(row.get("holdout_rows")))
+
+              cal = frame(run_folder, "calibration.parquet")
+              if cal is not None:
+                  cal = cal.sort_values(["horizon", "bin"])
+                  for row in cal.itertuples(index=False):
+                      print("SKILL_CAL h=" + str(row.horizon)
+                            + " bin=" + str(int(row.bin))
+                            + " n=" + str(int(row.n))
+                            + " mean_p=" + f"{row.mean_p:.4f}"
+                            + " frac_up=" + f"{row.frac_up:.4f}"
+                            + " mean_er_bps=" + f"{row.mean_er_bps:.2f}"
+                            + " mean_fr_bps=" + f"{row.mean_fr_bps:.2f}")
+
+              eq = frame(run_folder, "equity.parquet")
+              if eq is not None and len(eq):
+                  eq = eq.copy()
+                  eq["month"] = eq["session"].astype(str).str.slice(0, 7)
+                  g = (eq.groupby(["variant", "horizon", "month"], sort=True)
+                         .agg(trades=("trades", "sum"), gross=("gross", "sum"), wins=("wins", "sum"))
+                         .reset_index())
+                  g["hit"] = g["wins"] / g["trades"].replace(0, pd.NA)
+                  g["gross_bps"] = g["gross"] / g["trades"].replace(0, pd.NA) * 1e4
+                  g["net_bps_30"] = (g["gross"] - 0.0030 * g["trades"]) / g["trades"].replace(0, pd.NA) * 1e4
+                  g = g[g["variant"] == "gated"].sort_values(["horizon", "month"], ascending=[True, False])
+                  for h, part in g.groupby("horizon", sort=True):
+                      tail = part.head(min(top_n, 8))
+                      print("SKILL_MONTH h=" + h + " " + " | ".join(
+                          f"{r.month}:n={int(r.trades)},hit={r.hit:.3f},gross={r.gross_bps:.0f},net30={r.net_bps_30:.0f}"
+                          for r in tail.itertuples(index=False)))
+
+              lead = frame(run_folder, "lead_time.parquet")
+              if lead is not None and len(lead):
+                  print("SKILL_LEAD=" + json.dumps(lead.to_dict("records"), default=str))
+
+          # ---- frozen bundle training report ----------------------------------------------
+          bundle_runs = descend(["models", "horizon", "runs"])
+          bundle_folder = None
+          if bundle_runs:
+              bundle_folder = next(
+                  (x for x in children(bundle_runs)
+                   if x["name"] == os.environ.get("BUNDLE_RUN", "") and x["mimeType"] == FOLDER), None)
+          print("SKILL_BUNDLE_RUN=" + str(os.environ.get("BUNDLE_RUN")))
+          titem = find(bundle_folder, "training_report.json")
+          if titem:
+              rep = json.loads(read(titem).decode("utf-8", "replace"))
+              result = rep.get("result") or {}
+              print("SKILL_BUNDLE_VERDICT=" + str(result.get("verdict"))
+                    + " target_mode=" + str(result.get("target_mode"))
+                    + " features=" + str(result.get("feature_count"))
+                    + " holdout_rows=" + str(result.get("holdout_rows")))
+              print("SKILL_BUNDLE_TRADING=" + json.dumps(result.get("holdout_trading"), default=str))
+              print("SKILL_BUNDLE_RETURN_IC=" + json.dumps(result.get("holdout_return_ic"), default=str))
+              print("SKILL_BUNDLE_SIGN_AGREE=" + str(result.get("holdout_sign_agreement")))
+              print("SKILL_BUNDLE_P_RANGE=" + json.dumps(result.get("holdout_p_range"), default=str))
+              print("SKILL_BUNDLE_THRESHOLD=" + json.dumps(result.get("cv_threshold"), default=str))
+              for name in ("holdout_auc_by_time_left", "holdout_auc_by_horizon",
+                           "holdout_calibration_by_horizon", "holdout_auc"):
+                  print("SKILL_BUNDLE_" + name.upper() + "=" + json.dumps(result.get(name), default=str))
+              gate = result.get("gate") or {}
+              print("SKILL_BUNDLE_GATE=" + json.dumps(gate, sort_keys=True))
+          else:
+              print("SKILL_BUNDLE_REPORT=MISSING")
+          PY
