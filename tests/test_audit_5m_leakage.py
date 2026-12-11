@@ -109,6 +109,22 @@ def test_audit_detects_a_next_session_read(bundle, synth, monkeypatch):
     assert report["checks"]["intra_session"]["mismatched_rows"] == 0
 
 
+def test_tamper_boundary_keeps_the_wall_clock_date():
+    """IST midnight converted to UTC is the previous day; tampering a context
+    frame dated on the boundary made the audit blame the session before it."""
+    ist_boundary = pd.Timestamp("2026-12-09", tz="Asia/Kolkata")
+    assert A._naive_day(ist_boundary) == pd.Timestamp("2026-12-09")
+    assert A._naive_day(pd.Timestamp("2026-12-09")) == pd.Timestamp("2026-12-09")
+
+    frame = pd.DataFrame(
+        {"date": pd.to_datetime(["2026-12-07", "2026-12-08", "2026-12-09"]),
+         "ctx_x": [1.0, 1.0, 1.0]}
+    )
+    out = A._tamper_dated(frame, ist_boundary, 2.0)
+    # Only the boundary session itself moves; 12-08 is still point-in-time clean.
+    assert out["ctx_x"].tolist() == [1.0, 1.0, 2.0]
+
+
 def test_label_audit_flags_a_shifted_reference(bundle, synth):
     bars, market = synth
     deploy, _ = RP.load_bundle(bundle)

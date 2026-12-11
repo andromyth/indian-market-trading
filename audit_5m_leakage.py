@@ -68,8 +68,17 @@ def _date_column(frame: pd.DataFrame | None) -> str | None:
 
 
 def _naive_day(value: Any) -> pd.Timestamp:
+    """Calendar date of ``value`` in its OWN timezone, as a naive midnight.
+
+    ``tz_convert(None)`` would convert to UTC first: an IST midnight becomes
+    18:30 the previous day, so a tamper boundary of 2026-12-09 would silently
+    tamper rows dated 2026-12-08 (and the audit would blame a legitimate
+    same-day context join). Keep the wall-clock date, then drop the zone.
+    """
     ts = pd.Timestamp(value)
-    return (ts.tz_convert(None) if ts.tzinfo is not None else ts).normalize()
+    if ts.tzinfo is not None:
+        ts = ts.tz_localize(None)
+    return ts.normalize()
 
 
 def _tamper(frame: pd.DataFrame | None, mask: np.ndarray, factor: float,
