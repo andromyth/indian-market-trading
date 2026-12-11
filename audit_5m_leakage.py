@@ -135,6 +135,13 @@ def _compare(before: pd.DataFrame, after: pd.DataFrame,
             bad |= ~same
             result["columns"][col] = int((~same).sum())
     result["mismatched_rows"] = int(bad.sum())
+    if bad.any():
+        # Which sessions moved? A single uniform session is a boundary bug; several
+        # sessions with one drifting column is a real feature leak.
+        stamps = pd.DatetimeIndex(shared.get_level_values(0)[bad])
+        result["mismatch_dates"] = [str(d.date()) for d in pd.unique(stamps.normalize())]
+        result["first_mismatch_ts"] = str(stamps.min())
+        result["last_mismatch_ts"] = str(stamps.max())
     return result
 
 
@@ -263,13 +270,12 @@ def audit_symbol(
     cross = _compare(full[full["decision_ts"] < boundary], tampered[tampered["decision_ts"] < boundary])
     if cross["mismatched_rows"]:
         try:
+            ref_feats = _features(deploy, bars, market, symbol=symbol, fno=fno, ctx=ctx)
+            tam_feats = _features(deploy, tampered_bars, tampered_market, symbol=symbol,
+                                  fno=_tamper_dated(fno, boundary, tamper),
+                                  ctx=_tamper_dated(ctx, boundary, tamper))
             cross["feature_columns"] = _feature_diff(
-                _features(deploy, bars, market, symbol=symbol, fno=fno, ctx=ctx),
-                _features(deploy, tampered_bars, tampered_market, symbol=symbol,
-                          fno=_tamper_dated(fno, boundary, tamper),
-                          ctx=_tamper_dated(ctx, boundary, tamper)),
-                np.asarray(bars.index < boundary),
-            )
+                ref_feats, tam_feats, np.asarray(ref_feats.index < boundary))
         except Exception as exc:  # noqa: BLE001 - attribution is a diagnostic
             cross["feature_columns_error"] = f"{type(exc).__name__}: {exc}"
     checks["cross_session"] = {"boundary": str(boundary.date()), **cross}
@@ -282,10 +288,11 @@ def audit_symbol(
     intra_report = _compare(full[before_mask], intra[after_mask])
     if intra_report["mismatched_rows"]:
         try:
+            ref_feats = _features(deploy, bars, market, symbol=symbol, fno=fno, ctx=ctx)
+            intra_feats = _features(deploy, intra_bars, market, symbol=symbol, fno=fno, ctx=ctx)
             intra_report["feature_columns"] = _feature_diff(
-                _features(deploy, bars, market, symbol=symbol, fno=fno, ctx=ctx),
-                _features(deploy, intra_bars, market, symbol=symbol, fno=fno, ctx=ctx),
-                np.asarray((bars.index.normalize() == intra_day) & (bars.index < intra_at)),
+                ref_feats, intra_feats,
+                np.asarray((ref_feats.index.normalize() == intra_day) & (ref_feats.index < intra_at)),
             )
         except Exception as exc:  # noqa: BLE001 - attribution is a diagnostic
             intra_report["feature_columns_error"] = f"{type(exc).__name__}: {exc}"

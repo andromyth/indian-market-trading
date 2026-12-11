@@ -38,6 +38,10 @@ on:
       auto:
         description: Set by the cutoff autorun; skip when an execution is already active
         default: "false"
+      audit_only:
+        description: Diagnostic - hydrate and run the look-ahead audit, then stop
+        type: boolean
+        default: false
   schedule:
     # 16:00 UTC = 21:30 IST, Monday-Friday.
     - cron: "0 16 * * 1-5"
@@ -67,6 +71,7 @@ jobs:
       MAX_SYMBOLS: ${{ github.event.inputs.max_symbols || '500' }}
       UNIVERSE: ${{ github.event.inputs.universe || 'pinned' }}
       COST_BPS: ${{ github.event.inputs.cost_bps || '30' }}
+      AUDIT_ONLY: ${{ github.event.inputs.audit_only || 'false' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -132,6 +137,9 @@ jobs:
           EXTRA=""
           if [ -n "$BUNDLE_RUN" ]; then
             EXTRA=",--bundle-run=$BUNDLE_RUN"
+          fi
+          if [ "$AUDIT_ONLY" = "true" ]; then
+            EXTRA="$EXTRA,--audit-only"
           fi
           gcloud run jobs deploy "$JOB" \
             --project="$PROJECT_ID" \

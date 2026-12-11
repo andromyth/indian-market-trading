@@ -212,6 +212,7 @@ def run(
     upload_prefix: str = "",
     no_upload: bool = True,
     clean: bool = False,
+    audit_only: bool = False,
 ) -> dict[str, Any]:
     """Run all three stages and return the run document."""
     work = Path(work_root).resolve()
@@ -275,6 +276,13 @@ def run(
     print("BACKTEST_LEAKAGE=" + json.dumps(
         {"ok": leakage.get("ok"), "symbols": leakage.get("symbols"),
          "error": leakage.get("error")}, sort_keys=True, default=str), flush=True)
+
+    if audit_only:
+        # Diagnostic mode: hydrate a few symbols, prove/disprove look-ahead and stop
+        # before the expensive replay. Prints the full report so CI logs carry it.
+        print("BACKTEST_LEAKAGE_DETAIL=" + json.dumps(
+            leakage, sort_keys=True, default=str), flush=True)
+        return {"audit_only": True, "leakage": leakage}
 
     ledger_doc = RP.replay(
         work,
@@ -417,6 +425,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--upload-prefix", default=DEFAULT_UPLOAD_PREFIX)
     parser.add_argument("--no-upload", action="store_true")
     parser.add_argument("--clean", action="store_true")
+    parser.add_argument("--audit-only", action="store_true",
+                        help="Hydrate and run the look-ahead audit, then stop before the replay")
     args = parser.parse_args(argv)
     symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()] or None
     horizons = [h.strip() for h in args.horizons.split(",") if h.strip()]
@@ -441,6 +451,7 @@ def main(argv: list[str] | None = None) -> int:
             upload_prefix=args.upload_prefix,
             no_upload=args.no_upload,
             clean=args.clean,
+            audit_only=args.audit_only,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"BACKTEST_RUN_FAILED {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)

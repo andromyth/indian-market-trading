@@ -75,6 +75,38 @@ def test_audit_detects_a_feature_that_reads_the_future(bundle, synth, monkeypatc
     cross = report["checks"]["cross_session"]
     assert cross["mismatched_rows"] > 0
     assert "range_so_far_pct" in cross["feature_columns"]
+    assert len(cross["mismatch_dates"]) > 1
+
+
+def test_audit_detects_a_next_session_read(bundle, synth, monkeypatch):
+    """The failure signature on the real archive: exactly the session before the
+    tamper boundary moved. That is a read of the *next* session, which the
+    intra-session test cannot see (it never touches tomorrow's bars)."""
+    bars, market = synth
+    deploy, _ = RP.load_bundle(bundle)
+    original = F2.make_features_5m_v2
+
+    def next_session(x, *args, **kwargs):
+        out = original(x, *args, **kwargs)
+        if len(out):
+            out = out.copy()
+            sessions = x.index.floor("D")
+            nxt_close = x["Close"].astype(float).groupby(sessions).last().shift(-1)
+            mapped = pd.Series(out.index.floor("D"), index=out.index).map(nxt_close)
+            out["log_price"] = out["log_price"].astype(float) + mapped.to_numpy() * 1e-6
+        return out
+
+    monkeypatch.setattr(F2, "make_features_5m_v2", next_session)
+    report = A.audit_symbol(deploy, _bars(bars), market, symbol="SYN01")
+
+    assert not report["ok"]
+    cross = report["checks"]["cross_session"]
+    assert cross["mismatched_rows"] > 0
+    # Only the session whose successor was tampered may move, and the audit names it.
+    assert len(cross["mismatch_dates"]) == 1
+    assert "log_price" in cross["feature_columns"]
+    # Same-day tampering must stay clean: the leak is across sessions, not within one.
+    assert report["checks"]["intra_session"]["mismatched_rows"] == 0
 
 
 def test_label_audit_flags_a_shifted_reference(bundle, synth):
