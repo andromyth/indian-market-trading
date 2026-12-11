@@ -10,6 +10,9 @@ on:
       log_limit:
         description: Log lines to print
         default: "120"
+      leak_detail:
+        description: Dump the full leakage.json for the newest run
+        default: "false"
 
 permissions:
   contents: read
@@ -25,6 +28,7 @@ jobs:
       GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
       GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
       LOG_LIMIT: ${{ github.event.inputs.log_limit || '120' }}
+      LEAK_DETAIL: ${{ github.event.inputs.leak_detail || 'false' }}
     steps:
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v2
@@ -140,10 +144,16 @@ jobs:
               leak = doc.get("leakage") or {}
               print("BACKTEST_LEAKAGE ok=" + fmt(leak.get("ok")) + " symbols=" + fmt(leak.get("symbols")))
               for item in leak.get("checks") or []:
+                  cross = item.get("cross_session") or {}
+                  intra = item.get("intra_session") or {}
                   print("BACKTEST_LEAKAGE_SYMBOL symbol=" + fmt(item.get("symbol"))
                         + " ok=" + fmt(item.get("ok"))
-                        + " cross=" + fmt((item.get("cross_session") or {}).get("mismatched"))
-                        + " intra=" + fmt((item.get("intra_session") or {}).get("mismatched"))
+                        + " cross=" + fmt(cross.get("mismatched"))
+                        + " cross_rows=" + fmt(cross.get("rows"))
+                        + " cross_cols=" + json.dumps(sorted((cross.get("feature_columns") or {}).items()))
+                        + " intra=" + fmt(intra.get("mismatched"))
+                        + " intra_rows=" + fmt(intra.get("rows"))
+                        + " intra_cols=" + json.dumps(sorted((intra.get("feature_columns") or {}).items()))
                         + " labels=" + fmt((item.get("labels") or {}).get("ok")))
               universe = doc.get("universe") or {}
               print("BACKTEST_UNIVERSE symbols=" + fmt(universe.get("symbols"))
@@ -207,6 +217,11 @@ jobs:
                   hit = [x for x in rfiles if x["name"] == "summary.json"]
                   if hit:
                       digest_summary(json.loads(read(hit[0]).decode("utf-8", "replace")))
+                  if os.environ.get("LEAK_DETAIL", "").lower() in ("1", "true", "yes"):
+                      hit = [x for x in rfiles if x["name"] == "leakage.json"]
+                      print("BACKTEST_LEAKAGE_DETAIL=" + (
+                          read(hit[0]).decode("utf-8", "replace").replace("\n", " ")
+                          if hit else "MISSING"))
                   print("BACKTEST_ARTIFACTS=" + json.dumps(sorted(
                       [{"name": x["name"], "bytes": int(x.get("size") or 0)} for x in rfiles],
                       key=lambda d: d["name"],
