@@ -89,10 +89,13 @@ jobs:
                   _, done = dl.next_chunk()
               return buf.getvalue()
 
+          def _fid(folder):
+              return folder["id"] if isinstance(folder, dict) else folder
+
           def find(folder, name):
               if not folder:
                   return None
-              return next((x for x in children(folder) if x["name"] == name), None)
+              return next((x for x in children(_fid(folder)) if x["name"] == name), None)
 
           def frame(folder, name):
               hit = find(folder, name)
