@@ -87,25 +87,32 @@ execution; it only builds the image and starts a new one.
    `INTRADAY_5M_BACKTEST_SCHEDULE`.
 3. The backtest runs at 16:00 UTC (21:30 IST).
 
-## Verified run — 2026-12-10
+## Verified run — 2026-12-11
 
-- Report: `production_data/backtests/intraday_5m/runs/20261210T091330Z/`
+- Report: `production_data/backtests/intraday_5m/runs/20261211T062811Z/`
 - Bundle: `models/horizon/runs/20261209T104136Z`, `sha256 7d40a1e1…453a`,
   `trained_through=2026-04-30`, gate `PASS`, 120 features, policy active.
-- Window: 500 sessions per symbol ending 2026-12-09; holdout `2026-05-05 … 2026-12-09`
+- Window: 500 sessions per symbol ending 2026-12-10; holdout `2026-05-06 … 2026-12-10`
   (150 sessions), `holdout_clean=true`.
-- 54,270,842 ledger rows; 54,151,064 labelled; 15,841,774 holdout rows; mean feature
+- 54,282,732 ledger rows; 54,133,104 labelled; 15,822,074 holdout rows; mean feature
   coverage 0.885 (4.1 % of rows below 0.70); 500 symbols replayed.
-- Execution: `intraday-5m-backtest-mqnp7`, 1 h 25 m.
+- Execution: `intraday-5m-backtest-ll69n`, 1 h 25 m.
+
+### Trust audit (real archive)
+
+`leakage.json`: `ok=true`. On the three deepest-history symbols the cross-session check
+compared 4,930 / 4,930 / 4,350 pre-boundary decisions and the intra-session check 108
+apiece — **0 mismatches** in every check, labels clean. This is the run that clears
+`no_lookahead` after the tz-boundary fix above.
 
 ### Holdout AUC / Brier
 
-| horizon | rows | AUC | Brier | baseline | up-rate |
-| --- | --- | --- | --- | --- | --- |
-| k=1 | 4,071,668 | 0.5760 | 0.2445 | 0.2482 | 0.457 |
-| k=3 | 3,961,589 | 0.5956 | 0.2427 | 0.2482 | 0.458 |
-| k=6 | 3,796,470 | 0.5994 | 0.2418 | 0.2479 | 0.454 |
-| close | 4,006,951 | 0.5736 | 0.2435 | 0.2478 | 0.454 |
+| horizon | rows | AUC | Brier | up-rate |
+| --- | --- | --- | --- | --- |
+| k=1 | 4,074,271 | 0.5760 | 0.2445 | 0.4570 |
+| k=3 | 3,964,122 | 0.5957 | 0.2426 | 0.4577 |
+| k=6 | 3,798,898 | 0.5995 | 0.2418 | 0.4539 |
+| close | 3,979,739 | 0.5733 | 0.2434 | 0.4533 |
 
 ### Holdout P&L per trade (flat round-trip cost)
 
@@ -113,28 +120,39 @@ execution; it only builds the image and starts a new one.
 
 | variant | horizon | trades | hit | gross bps | net 20 | net 30 | net 40 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| gated | close | 48,520 | 69.5 % | 163.5 | 143.5 | 133.5 | 123.5 |
-| gated | k=6 | 38,126 | 70.9 % | 125.6 | 105.6 | 95.6 | 85.6 |
-| gated | k=3 | 35,790 | 67.5 % | 110.0 | 90.0 | 80.0 | 70.0 |
-| gated | k=1 | 32,503 | 60.7 % | 75.0 | 55.0 | 45.0 | 35.0 |
-| raw | close | 441,717 | 65.2 % | 88.0 | 68.0 | 58.0 | 48.0 |
-| raw | k=6 | 356,944 | 67.3 % | 62.9 | 42.9 | 32.9 | 22.9 |
-| raw | k=3 | 349,290 | 64.2 % | 53.5 | 33.5 | 23.5 | 13.5 |
-| raw | k=1 | 332,797 | 57.7 % | 34.8 | 14.8 | 4.8 | **-5.2** |
+| gated | close | 49,130 | 68.5 % | 160.9 | 140.9 | 130.9 | 120.9 |
+| gated | k=6 | 38,568 | 70.8 % | 125.4 | 105.4 | 95.4 | 85.4 |
+| gated | k=3 | 36,227 | 67.5 % | 109.9 | 89.9 | 79.9 | 69.9 |
+| gated | k=1 | 32,934 | 60.6 % | 74.6 | 54.6 | 44.6 | 34.6 |
+| raw | close | 443,921 | 64.6 % | 87.1 | 67.1 | 57.1 | 47.1 |
+| raw | k=6 | 358,791 | 67.3 % | 63.0 | 43.0 | 33.0 | 23.0 |
+| raw | k=3 | 351,119 | 64.2 % | 53.5 | 33.5 | 23.5 | 13.5 |
+| raw | k=1 | 334,585 | 57.7 % | 34.8 | 14.8 | 4.8 | **-5.2** |
 
 All 150 holdout sessions traded at every horizon. Close-signal stability: gated flip rate
-1.24 % (direction flips 52.4 %), raw 7.69 %; mean |Δp| 0.025. Median lead time 375 min.
+1.25 % (direction flips 52.3 %), raw 7.70 % (69.4 %); mean |Δp| 0.025 / 0.023. Mean lead
+336 min, median 375 min.
+
+### Survivorship split
+
+`universe.json`: 500 symbols, but only **1** spans the whole window (`stable_symbols=1`,
+`late_listed_share=0.998`), and just 0.07 % of holdout close rows come from it. So
+`pnl_stable` (gated close: 334 trades, 78.4 % hit, +294.5 bps net @30) and the stable
+AUCs are **single-name evidence**, not a second independent sample. They bound the
+survivorship question; they do not settle it.
 
 `verdict.json`: PASS — `auc_close_above_chance`, `coverage_ok`,
-`flip_rate_close_within_budget`, `holdout_rows_sufficient`, `net_positive_after_40bps`.
+`flip_rate_close_within_budget`, `holdout_rows_sufficient`, `net_positive_after_40bps`,
+and `no_lookahead`.
 
 ## Caveats
 
 - Costs are a flat bps per trade; no slippage, impact, sizing or compounding. `net_*` is the
   average per-trade return, so it is not a portfolio return.
-- The hydration calendar is the union across symbols (683 dates), while each symbol replays
+- The hydration calendar is the union across symbols (684 dates), while each symbol replays
   its own latest 500 finished sessions; the holdout is the last 150 dates of that union.
 - Sessions that never reach the 15:25 close are dropped and listed in
-  `calendar.json` → `partial_sessions_excluded` (2026-07-07 in this run).
+  `calendar.json` → `partial_sessions_excluded` (2026-07-07 and 2026-12-10 here). The
+  2026-07-07 truncation is an upstream archive gap, not a replay choice.
 - The 350/150 split only guarantees `trained_through < holdout_start`; the replay window
-  ending on a later session moves the holdout later in calendar time (2026-05-05 here).
+  ending on a later session moves the holdout later in calendar time (2026-05-06 here).
