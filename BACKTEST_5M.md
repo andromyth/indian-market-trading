@@ -73,8 +73,9 @@ gh workflow run deploy_intraday_5m_backtest_job.yml --ref main \
   -f universe=pinned -f cost_bps=30 -f auto=false
 ```
 
-`auto=true` (used by the nightschedule and the autorun) skips instead of cancelling when an
-execution is already active. `auto=false` cancels any running execution first.
+`auto=true` (used by the nightly schedule and the autorun) skips instead of starting
+when an execution is already active. A manual `auto=false` dispatch never cancels a live
+execution; it only builds the image and starts a new one.
 
 ### Nightly chain
 
