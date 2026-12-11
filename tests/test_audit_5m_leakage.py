@@ -125,6 +125,24 @@ def test_tamper_boundary_keeps_the_wall_clock_date():
     assert out["ctx_x"].tolist() == [1.0, 1.0, 2.0]
 
 
+def test_context_tamper_does_not_move_the_prior_session():
+    """The real-archive regression: a tz-aware session and a same-day ctx join."""
+    idx = pd.DatetimeIndex(
+        ["2026-12-08 09:15", "2026-12-08 09:20", "2026-12-08 15:25"]
+    ).tz_localize("Asia/Kolkata")
+    ctx = pd.DataFrame(
+        {"date": pd.to_datetime(["2026-12-07", "2026-12-08", "2026-12-09"]),
+         "ctx_x": [1.0, 2.0, 3.0]}
+    )
+    before = F2.ctx_asof(idx, F2.prepare_ctx(ctx, "SYN01"), ["ctx_x"])
+    assert before["ctx_x"].tolist() == [2.0, 2.0, 2.0]
+
+    boundary = pd.Timestamp("2026-12-09", tz="Asia/Kolkata")
+    tampered = A._tamper_dated(ctx, boundary, 1.37)
+    after = F2.ctx_asof(idx, F2.prepare_ctx(tampered, "SYN01"), ["ctx_x"])
+    assert before.equals(after)
+
+
 def test_label_audit_flags_a_shifted_reference(bundle, synth):
     bars, market = synth
     deploy, _ = RP.load_bundle(bundle)
