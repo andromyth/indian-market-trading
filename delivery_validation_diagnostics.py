@@ -7,6 +7,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_auc_score
+from all_nse_delivery_model import _signal_policy
+from delivery_policy_update import _date_block_split
+from delivery_quality_gate import _known_binary
+from delivery_signal_policy import DEFAULT, policy_actions, resolve_policy
 from persistent_store import GoogleDriveStore
 from prediction_ledger import load_records, load_validation_records
 from prediction_validation import ValidationConfig, validation_status_for_sample_count
@@ -18,11 +22,10 @@ DIAGNOSTICS_SCHEMA_VERSION = "2.0"
 MIN_TARGET_VALIDATION_SAMPLES = 80
 MIN_TARGET_ACTIONS = 30
 TARGET_ACTION_PRECISION = 0.80
-ACTIVE_DELIVERY_MODEL_VERSIONS = {
-    "2026-all-nse-delivery-multifactor-59-replacement-v1",
-    "2026-all-nse-delivery-multifactor-59-candidate-v2",
-    "2026-all-nse-delivery-multifactor-59-replacement-v2",
-}
+V1 = "2026-all-nse-delivery-multifactor-59-replacement-v1"
+V2 = "2026-all-nse-delivery-multifactor-59-replacement-v2"
+CANDIDATE_V2 = "2026-all-nse-delivery-multifactor-59-candidate-v2"
+ACTIVE_DELIVERY_MODEL_VERSIONS = {V1, V2, CANDIDATE_V2}
 
 def _evaluate(x):
     x=x.copy()
@@ -40,7 +43,9 @@ def _evaluate(x):
     r=pd.to_numeric(x["predicted_return_next_session"],errors="coerce")
     actual=x["actual_direction_d1"].astype(str).str.upper()
     y=actual.map({"UP":1,"DOWN":0}).astype(float)
-    signal=np.where((p>=0.60)&(r>0.0015),"BUY",np.where((p<=0.40)&(r<-0.0015),"SELL","HOLD"))
+    # Preserve the historical fixed-policy series for comparison.
+    signal=policy_actions(p, r, DEFAULT["buy_probability_threshold"],
+                          DEFAULT["sell_probability_threshold"], DEFAULT["min_expected_return"])
     action=np.isin(signal,["BUY","SELL"])
     correct=((signal=="BUY")&(y==1))|((signal=="SELL")&(y==0))
     out={
@@ -53,9 +58,88 @@ def _evaluate(x):
       "buy_count":int((signal=="BUY").sum()),
       "sell_count":int((signal=="SELL").sum()),
       "hold_count":int((signal=="HOLD").sum()),
-      "mean_actual_return":float(pd.to_numeric(x["actual_d1_return"],errors="coerce").mean()),
+      "mean_actual_return":float(pd.to_numeric(x["actual_d1_return"],errors="coerce").mean()) if "actual_d1_return" in x else None,
     }
     return out
+
+
+def _chronological_metrics(rows):
+    """Rows are already ordered and de-duplicated. FLAT has no binary AUC label."""
+    binary = rows.loc[rows["direction"].isin(["UP", "DOWN"])]
+    y = binary["direction"].eq("UP")
+    first = binary["decision_timestamp"].iloc[0] if len(binary) else None
+    last = binary["decision_timestamp"].iloc[-1] if len(binary) else None
+    result = {
+        "samples": len(binary),
+        "roc_auc": float(roc_auc_score(y, binary["p"])) if y.nunique() == 2 else None,
+        "first_timestamp": first.isoformat() if pd.notna(first) else None,
+        "last_timestamp": last.isoformat() if pd.notna(last) else None,
+    }
+    for side, expected, sign in (("BUY", "UP", 1), ("SELL", "DOWN", -1)):
+        trades = rows.loc[rows["signal"].eq(side)]
+        returns = trades["realised"].dropna()
+        result[side] = {
+            "trades": len(trades),
+            "precision": float(trades["direction"].eq(expected).mean()) if len(trades) else None,
+            "return_samples": len(returns),
+            "hit_rate": float((sign * returns > 0).mean()) if len(returns) else None,
+        }
+    return result
+
+
+def _quality_metrics(rows):
+    return {
+        "approved": _chronological_metrics(rows.loc[rows["gate"].eq(1)]),
+        "rejected": _chronological_metrics(rows.loc[rows["gate"].eq(0)]),
+        "unknown": _chronological_metrics(rows.loc[rows["gate"].isna()]),
+        "all_states": _chronological_metrics(rows),
+    }
+
+
+def _serving_diagnostics(active, policy):
+    """Replay the effective policy on resolved, validated Delivery outcomes."""
+    rows = active.reindex(columns=[
+        "model_version", "_metrics_order_timestamp", "production_data_quality_gate",
+        "probability_up_next_session", "predicted_return_next_session", "actual_direction_d1",
+        "actual_d1_return",
+    ]).rename(columns={
+        "_metrics_order_timestamp": "decision_timestamp", "production_data_quality_gate": "gate",
+        "probability_up_next_session": "p", "predicted_return_next_session": "r",
+        "actual_direction_d1": "direction", "actual_d1_return": "realised",
+    })
+    for col in ("p", "r", "realised"):
+        rows[col] = pd.to_numeric(rows[col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    rows["direction"] = rows["direction"].astype(str).str.strip().str.upper()
+    rows = rows.loc[rows["direction"].isin(["UP", "DOWN", "FLAT"])].dropna(subset=["p", "r"])
+    rows["gate"] = rows["gate"].map(_known_binary)
+    rows["signal"] = policy_actions(
+        rows["p"], rows["r"], policy["buy_probability_threshold"],
+        policy["sell_probability_threshold"], policy["min_expected_return"],
+    )
+    rows.loc[~rows["gate"].eq(1), "signal"] = "DATA INSUFFICIENT"
+    groups = {}
+    for name, versions in (
+        ("replacement_v1", [V1]), ("replacement_v2", [V2]),
+        ("pooled_replacement_v1_v2", [V1, V2]), ("candidate_v2", [CANDIDATE_V2]),
+    ):
+        cohort = rows.loc[rows["model_version"].isin(versions)]
+        split, sessions, holdout_sessions = _date_block_split(cohort)
+        groups[name] = {
+            "model_versions": versions,
+            "sessions": sessions,
+            "chronological": _quality_metrics(cohort),
+            "holdout_sessions": holdout_sessions,
+            "chronological_holdout": _quality_metrics(split[1]) if split else None,
+        }
+    return {
+        "effective_policy": policy,
+        "ordering": "decision_timestamp with prediction_for_date fallback, split by IST session",
+        "holdout": "Later 30% of sessions within each cohort using the updater's history minimums. Descriptive replay.",
+        "precision": "Share of approved trades matching the validated direction, including FLAT as a miss.",
+        "hit_rate": "Share with positive signed actual_d1_return among trades with finite returns.",
+        "by_model_version": groups,
+    }
+
 
 def _score_input_coverage(frame: pd.DataFrame) -> dict:
     """Explain why joined outcomes may or may not be scorable."""
@@ -128,6 +212,7 @@ def build_report(
     vals: pd.DataFrame,
     *,
     latest_official_eod_date: str | date | None = None,
+    signal_policy: dict | None = None,
 ) -> dict:
     """Score completed outcomes, distinguishing un-matured forecasts from data gaps."""
     rolling_health_minimum = int(ValidationConfig().minimum_health_samples)
@@ -320,6 +405,8 @@ def build_report(
         active_mask = pd.Series(False, index=x.index)
     active = x.loc[active_mask].copy()
     legacy = x.loc[~active_mask].copy()
+    policy = _signal_policy() if signal_policy is None else resolve_policy(signal_policy)
+    report["serving_policy_diagnostics"] = _serving_diagnostics(active, policy)
     if "production_data_quality_gate" in active.columns:
         quality_active = active.loc[active["production_data_quality_gate"].map(_gate_pass)].copy()
     else:

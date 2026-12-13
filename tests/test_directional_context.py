@@ -76,3 +76,29 @@ def test_context_exposes_official_nse_source(monkeypatch):
     assert result["official_nse_announcement_count"] == 1
     assert result["high_impact_news_count"] >= 1
     assert result["model_direction"] == "DOWN"
+
+
+def test_ist_cutoff_includes_exact_bar_and_excludes_future_rows(monkeypatch):
+    monkeypatch.setattr(dc, "historical_announcements", lambda symbol, when: [])
+    monkeypatch.setattr(dc, "historical_news", lambda symbol, when: [
+        {"published": "2026-08-12 10:00:00Z", "source": "At close"},
+        {"published": "2026-08-12 15:30:01+05:30", "source": "After close"},
+    ])
+    monkeypatch.setattr(dc, "technical_score", lambda frame: len(frame))
+    monkeypatch.setattr(dc, "market_regime_score", lambda frame: len(frame))
+    market = _market_history().iloc[:2].copy()
+    market.index = pd.date_range("2026-08-12 15:30", periods=2, freq="min")
+    stock = _stock_history()
+    result = dc.analyze_directional_context(
+        "SBIN", pd.Timestamp("2026-08-12 10:00", tz="UTC"), stock, market,
+    )
+    assert result["technical_score"] == 12
+    assert result["market_regime_score"] == 1
+    assert result["news_sources"] == ["At close"]
+
+    stock["date"] = stock["date"].dt.tz_localize("Asia/Kolkata").dt.tz_convert("UTC")
+    market.index = market.index.tz_localize("Asia/Kolkata").tz_convert("UTC")
+    local = dc.analyze_directional_context("SBIN", pd.Timestamp("2026-08-12 15:30"), stock, market)
+    assert local["technical_score"] == 12
+    assert local["market_regime_score"] == 1
+    assert local["news_sources"] == ["At close"]
