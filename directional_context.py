@@ -75,6 +75,11 @@ def _normalize_market(frame: pd.DataFrame) -> pd.DataFrame:
     return x[["Open", "High", "Low", "Close", "Volume"]].apply(pd.to_numeric, errors="coerce").dropna(subset=["Close"])
 
 
+def _ist_time(value):
+    """Naive exchange timestamps are IST wall times."""
+    return value.tz_localize("Asia/Kolkata") if value.tz is None else value.tz_convert("Asia/Kolkata")
+
+
 def analyze_directional_context(
     symbol: str,
     as_of: pd.Timestamp,
@@ -85,26 +90,31 @@ def analyze_directional_context(
 ) -> dict[str, Any]:
     """Analyze independent directional evidence using only point-in-time data."""
     as_of = pd.Timestamp(as_of)
+    cutoff = _ist_time(as_of)
 
     stock = stock_history.copy() if stock_history is not None else pd.DataFrame()
     if not stock.empty and "date" in stock.columns:
-        stock["date"] = pd.to_datetime(stock["date"], errors="coerce").dt.normalize()
-        stock = stock[stock["date"] <= as_of.normalize()].copy()
+        stock["date"] = _ist_time(pd.DatetimeIndex(pd.to_datetime(stock["date"], errors="coerce"))).normalize()
+        stock = stock[stock["date"] <= cutoff.normalize()].copy()
 
     market = _normalize_market(benchmark_history)
     if not market.empty:
         idx = pd.to_datetime(market.index, errors="coerce")
-        market.index = idx
-        market = market[market.index <= as_of]
+        market.index = _ist_time(idx)
+        market = market[market.index <= cutoff]
 
     # Historical news is best-effort and is never allowed to use future items.
-    raw_news = historical_news(symbol, as_of)
+    raw_news = []
+    for item in historical_news(symbol, cutoff.tz_localize(None)):
+        published = pd.to_datetime(item.get("published_ts", item.get("published")), errors="coerce")
+        if pd.isna(published) or _ist_time(published) <= cutoff:
+            raw_news.append(item)
     raw_announcements = historical_announcements(symbol, as_of)
     tagged_news = tag_news_items(raw_news)
     official_news = announcement_to_news(raw_announcements)
     all_news = tagged_news + official_news
 
-    news = news_metrics(all_news, now=as_of.to_pydatetime())
+    news = news_metrics(all_news, now=cutoff.to_pydatetime())
     event_risk = event_risk_score(tagged_news, raw_announcements)
 
     technical = 0.0
@@ -127,7 +137,7 @@ def analyze_directional_context(
             market_score = 0.0
 
     context_label, context_score = combined_signal(
-        technical_score_value=0.0 if not np.isfinite(technical) else technical,
+        tech_score_value=0.0 if not np.isfinite(technical) else technical,
         news_score=0.0 if not np.isfinite(news["score"]) else news["score"],
         market_score=0.0 if not np.isfinite(market_score) else market_score,
         event_risk=event_risk,

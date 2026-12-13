@@ -20,6 +20,10 @@ the decision bar's close and exited at ``target_ts``. Gross return is
 ``direction * realised_return``; a flat round-trip cost (default 30 bps, sensitivity
 20/40) is charged per trade. This measures signal quality, not a capital-constrained
 portfolio, so overlapping symbols are intentionally not netted.
+
+The advisory robustness block evaluates each signal horizon separately against the
+same 15:30 IST exit. It reports both independent entries and the first fired entry
+per symbol and session, using only holdout trades with valid prices.
 """
 from __future__ import annotations
 
@@ -32,6 +36,7 @@ from typing import Any, Iterable
 
 import numpy as np
 import pandas as pd
+from scipy.stats import t as student_t
 
 import retrain_to_close_job as R
 from assemble_native_5m_bars import _frame
@@ -41,6 +46,8 @@ ANALYSIS_DIR = "analysis"
 AUC_BINS = 100
 CALIB_BINS = 10
 COST_BPS = (20.0, 30.0, 40.0)
+SIGN_FLIP_SEED = 42
+SIGN_FLIP_PERMUTATIONS = 10_000
 FLIP_LIMIT = 0.35
 COVERAGE_FLOOR = 0.85
 AUC_FLOOR = 0.52
@@ -221,6 +228,47 @@ def _equity_rows(frame: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def _robustness_partials(
+    frame: pd.DataFrame, closes: pd.Series, holdout_mask: pd.Series,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Keep only session-level counts and gross sums across symbol ledgers."""
+    decision = frame["decision_ts"].dt
+    decision = decision.tz_localize(IST) if decision.tz is None else decision.tz_convert(IST)
+    exit_ts = decision.dt.normalize() + pd.Timedelta(hours=15, minutes=30)
+    if isinstance(closes.index, pd.DatetimeIndex) and str(closes.index.tz) != IST:
+        closes = closes.tz_localize(IST) if closes.index.tz is None else closes.tz_convert(IST)
+    price = closes.reindex(pd.DatetimeIndex(exit_ts)).to_numpy(float)
+    valid_price = np.isfinite(price) & (price > 0)
+    coverage = pd.DataFrame({"session": frame["session"], "valid_close_rows": valid_price, "holdout": holdout_mask})
+    coverage = coverage.loc[frame["horizon"] == "close"].groupby(["holdout", "session"], sort=True).agg(
+        close_rows=("valid_close_rows", "size"), valid_close_rows=("valid_close_rows", "sum"),
+    ).reset_index()
+
+    ref = frame["reference_close"].to_numpy(float)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        return_bps = (price / ref - 1.0) * 1e4
+    valid_trade = valid_price & np.isfinite(ref) & (ref > 0) & np.isfinite(return_bps)
+    eligible = (holdout_mask & (decision < exit_ts)).to_numpy()
+    parts = []
+    symbol = str(frame["symbol"].iloc[0]) if "symbol" in frame and len(frame) else ""
+    keys = ["horizon", "symbol", "session"]
+    for variant, column in (("gated", "signal"), ("raw", "signal_raw")):
+        direction = position_of(frame[column])
+        fired = eligible & (direction != 0)
+        trades = frame.loc[fired, ["horizon", "session", "decision_ts"]].assign(
+            symbol=symbol, gross_bps=direction[fired] * return_bps[fired],
+            valid=valid_trade[fired], variant=variant,
+        )
+        # Pick the entry before checking labels so missing data cannot move the entry later.
+        first = trades.sort_values("decision_ts", kind="stable").drop_duplicates(keys)
+        for accounting, selected in (("pooled", trades), ("non_overlapping", first)):
+            grouped = selected.loc[selected["valid"]].groupby([*keys, "variant"], sort=True).agg(
+                trades=("gross_bps", "size"), gross_bps=("gross_bps", "sum"),
+            ).reset_index()
+            parts.append(grouped.assign(accounting=accounting))
+    return coverage, pd.concat(parts, ignore_index=True)
+
+
 def symbol_partials(
     ledger: pd.DataFrame,
     closes: pd.Series,
@@ -318,6 +366,7 @@ def symbol_partials(
     )
     lead["bucket"] = lead["lead_minutes"].map(_lead_bucket)
     lead["symbol"] = str(frame["symbol"].iloc[0]) if len(frame) else ""
+    close_coverage, robustness_trades = _robustness_partials(frame, closes, holdout_mask)
 
     return {
         "symbol": str(frame["symbol"].iloc[0]) if len(frame) and "symbol" in frame else "",
@@ -334,6 +383,9 @@ def symbol_partials(
         "calibration": pd.concat(calib, ignore_index=True) if calib else pd.DataFrame(),
         "flips": _flip_rows(holdout_frame),
         "equity": _equity_rows(holdout_frame),
+        "close_coverage": close_coverage,
+        "robustness_trades": robustness_trades,
+        "robustness_horizons": set(frame["horizon"]),
         "lead": lead,
         "quality": quality,
     }
@@ -359,7 +411,7 @@ def combine(partials: list[dict[str, Any]]) -> dict[str, Any]:
             n_pos, n_neg = hists.get(key, (np.zeros(AUC_BINS), np.zeros(AUC_BINS)))
             hists[key] = (n_pos + row["n_pos"], n_neg + row["n_neg"])
     frames = {name: [p[name] for p in partials if len(p[name])] for name in
-              ("calibration", "flips", "equity", "lead")}
+              ("calibration", "flips", "equity", "lead", "close_coverage")}
     merged = {name: (pd.concat(parts, ignore_index=True) if parts else pd.DataFrame())
               for name, parts in frames.items()}
     quality = {
@@ -377,7 +429,10 @@ def combine(partials: list[dict[str, Any]]) -> dict[str, Any]:
     quality["mean_coverage"] = float(coverage_sum / coverage_n) if coverage_n else float("nan")
     quality["share_coverage_below_70"] = float(below / rows)
     roster = [p["roster"] for p in partials if p.get("roster")]
-    return {"stats": stats, "hists": hists, **merged, "quality": quality, "roster": roster}
+    trades = pd.concat([p["robustness_trades"] for p in partials], ignore_index=True) if partials else pd.DataFrame()
+    horizons = sorted({h for p in partials for h in p["robustness_horizons"]})
+    return {"stats": stats, "hists": hists, **merged, "quality": quality, "roster": roster,
+            "robustness_trades": trades, "robustness_horizons": horizons}
 
 
 def _pnl_block(equity: pd.DataFrame, *, cost_bps: float) -> dict[str, Any]:
@@ -404,6 +459,120 @@ def _pnl_block(equity: pd.DataFrame, *, cost_bps: float) -> dict[str, Any]:
             net = group.assign(net=group["gross"] - cost_bps / 1e4 * group["trades"])
             pnl[variant][horizon]["daily_net_bps"] = [float(v) * 1e4 for v in net["net"].to_numpy()]
     return pnl
+
+
+def _close_coverage_summary(coverage: pd.DataFrame) -> dict[str, Any]:
+    daily = coverage.groupby("session", sort=True)[["close_rows", "valid_close_rows"]].sum() if len(coverage) else coverage
+    rows = int(daily["close_rows"].sum()) if len(daily) else 0
+    valid = int(daily["valid_close_rows"].sum()) if len(daily) else 0
+    pct = 100.0 * daily["valid_close_rows"] / daily["close_rows"] if rows else pd.Series(dtype=float)
+    return {
+        "close_rows": rows,
+        "valid_close_rows": valid,
+        "overall_pct": 100.0 * valid / rows if rows else None,
+        "session_min_pct": float(pct.min()) if rows else None,
+        "session_median_pct": float(pct.median()) if rows else None,
+        "session_max_pct": float(pct.max()) if rows else None,
+    }
+
+
+def _finite_number(value: float) -> float | None:
+    return float(value) if np.isfinite(value) else None
+
+
+def _session_ci(means: np.ndarray) -> dict[str, Any]:
+    """Each traded session contributes one equally weighted mean net return."""
+    n = len(means)
+    mean = _finite_number(means.mean()) if n else None
+    se = _finite_number(means.std(ddof=1) / np.sqrt(n)) if n >= 2 and np.any(means != means[0]) else None
+    return {
+        "n_sessions": n,
+        "mean_net_bps": mean,
+        "session_clustered_se": se or None,
+        "t_statistic": _finite_number(mean / se) if mean is not None and se else None,
+        "lower_99_bps": _finite_number(mean - student_t.ppf(0.99, n - 1) * se) if mean is not None and se else None,
+        "fraction_positive": float(np.mean(means > 0)) if n else None,
+        "median_net_bps": _finite_number(np.median(means)) if n else None,
+    }
+
+
+def _sign_flip_p_value(means: np.ndarray) -> float | None:
+    """One-sided randomization test against zero, with a Monte Carlo plus-one correction."""
+    if len(means) < 2 or not np.isfinite(means).all():
+        return None
+    rng = np.random.default_rng(SIGN_FLIP_SEED)
+    flipped = rng.integers(0, 2, size=(SIGN_FLIP_PERMUTATIONS, len(means)), dtype=np.int8)
+    # A flipped mean is at least as high as observed when the flipped subset sums to <= 0.
+    extreme = np.count_nonzero(np.einsum("ij,j->i", flipped, means) <= 0.0)
+    return (int(extreme) + 1) / (SIGN_FLIP_PERMUTATIONS + 1)
+
+
+def _robustness_trade_summary(group: pd.DataFrame) -> dict[str, Any]:
+    n = int(group["trades"].sum())
+    gross = float(group["gross_bps"].sum())
+    by_symbol = group.groupby("symbol", sort=True)[["gross_bps", "trades"]].sum()
+    top_symbols = by_symbol.nlargest(10, "gross_bps")
+    by_symbol_session = group.groupby(["symbol", "session"], sort=True)["gross_bps"].sum()
+    top_sessions_n = (len(by_symbol_session) + 99) // 100
+    remaining = by_symbol.drop(top_symbols.index)
+    remaining_n = int(remaining["trades"].sum())
+    remaining_gross = float(remaining["gross_bps"].sum())
+    daily = group.groupby("session", sort=True)[["gross_bps", "trades"]].sum()
+    daily_gross = (daily["gross_bps"] / daily["trades"]).to_numpy(float)
+
+    return {
+        "trades": n,
+        "gross_concentration": {
+            "top_10_symbols_share": _finite_number(top_symbols["gross_bps"].sum() / gross) if gross > 0 else None,
+            "top_1_pct_symbol_sessions_share": (
+                _finite_number(by_symbol_session.nlargest(top_sessions_n).sum() / gross) if gross > 0 else None
+            ),
+        },
+        "by_cost_bps": {
+            str(int(cost)): {
+                "net_bps_per_trade": _finite_number(gross / n - cost) if n else None,
+                "h1": _session_ci(daily_gross - cost),
+                "h2": {
+                    "net_bps_excluding_top_10_symbols": (
+                        _finite_number(remaining_gross / remaining_n - cost) if remaining_n else None
+                    ),
+                    "sign_flip_p_value": _sign_flip_p_value(daily_gross - cost),
+                },
+            }
+            for cost in COST_BPS
+        },
+    }
+
+
+def _robustness_summary(combined: dict[str, Any]) -> dict[str, Any]:
+    coverage = combined["close_coverage"]
+    trades = combined["robustness_trades"]
+    groups = {}
+    if len(trades):
+        for key, group in trades.groupby(["horizon", "variant", "accounting"], sort=True):
+            groups[key] = _robustness_trade_summary(group)
+    horizons = combined["robustness_horizons"]
+    empty = _robustness_trade_summary(trades.iloc[:0]) if horizons else {}
+    return {
+        "advisory": True,
+        "evaluated": "holdout",
+        "exit_time_ist": "15:30",
+        "sign_flip": {"seed": SIGN_FLIP_SEED, "permutations": SIGN_FLIP_PERMUTATIONS, "alternative": "greater"},
+        "close_label_coverage": {
+            "all": _close_coverage_summary(coverage),
+            "holdout": _close_coverage_summary(coverage.loc[coverage["holdout"]] if len(coverage) else coverage),
+        },
+        "by_horizon": {
+            horizon: {
+                variant: {
+                    accounting: groups.get((horizon, variant, accounting), empty)
+                    for accounting in ("pooled", "non_overlapping")
+                }
+                for variant in ("gated", "raw")
+            }
+            for horizon in horizons
+        },
+    }
 
 
 def summarise(combined: dict[str, Any], *, holdout: int, cost_bps: float,
@@ -539,6 +708,7 @@ def summarise(combined: dict[str, Any], *, holdout: int, cost_bps: float,
         "pnl_stable": pnl_stable,
         "universe": universe,
         "lead_time": lead_summary,
+        "robustness": _robustness_summary(combined),
     }
 
 

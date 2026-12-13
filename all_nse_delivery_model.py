@@ -36,6 +36,7 @@ from nse_data_layer import (
     fetch_nse_equity_universe,
 )
 from delivery_training_universe import benchmark_for_symbol
+from delivery_signal_policy import BUY_P, SELL_P, MIN_EXPECTED_RETURN, fallback_policy, resolve_policy
 from multifactor_data_layer_v2 import build_feature_matrix
 
 
@@ -86,10 +87,6 @@ BANK_SYMBOLS = {
     "PNB",
 }
 
-# Signal policy already used in the candidate's research/deployment diagnostics.
-BUY_P = 0.60
-SELL_P = 0.40
-MIN_EXPECTED_RETURN = 0.0015
 POLICY_REMOTE = f"{DRIVE_MODEL_ROOT}/ACTIVE_SIGNAL_POLICY.json"
 LOCAL_POLICY = CACHE_ROOT / "ACTIVE_SIGNAL_POLICY.json"
 
@@ -186,34 +183,12 @@ def _signal_policy() -> dict[str, Any]:
     global _signal_policy_cache
     if _signal_policy_cache is not None:
         return _signal_policy_cache
-    policy = {
-        "status": "DEFAULT",
-        "samples": 0,
-        "buy_probability_threshold": BUY_P,
-        "sell_probability_threshold": SELL_P,
-        "min_expected_return": MIN_EXPECTED_RETURN,
-    }
     try:
         if not LOCAL_POLICY.exists() or LOCAL_POLICY.stat().st_size == 0:
             _drive_download(POLICY_REMOTE, LOCAL_POLICY)
-        if LOCAL_POLICY.exists() and LOCAL_POLICY.stat().st_size > 0:
-            candidate = json.loads(LOCAL_POLICY.read_text(encoding="utf-8"))
-            samples = int(candidate.get("samples", 0))
-            buy = float(candidate.get("buy_probability_threshold", BUY_P))
-            sell = float(candidate.get("sell_probability_threshold", SELL_P))
-            mer = float(candidate.get("min_expected_return", MIN_EXPECTED_RETURN))
-            if samples >= 80 and 0.10 <= sell < 0.50 < buy <= 0.90 and -0.05 <= mer <= 0.05:
-                policy.update({
-                    "status": candidate.get("status", "ADAPTIVE"),
-                    "samples": samples,
-                    "buy_probability_threshold": buy,
-                    "sell_probability_threshold": sell,
-                    "min_expected_return": mer,
-                    "updated_at": candidate.get("updated_at"),
-                    "method": candidate.get("method"),
-                })
-    except Exception:
-        pass
+        policy = resolve_policy(json.loads(LOCAL_POLICY.read_text(encoding="utf-8")))
+    except Exception as exc:
+        policy = fallback_policy(f"cannot load ACTIVE_SIGNAL_POLICY.json ({type(exc).__name__})")
     _signal_policy_cache = policy
     return policy
 

@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from multifactor_data_layer_v2 import FEATURES_59  # noqa: E402
+from delivery_signal_policy import policy_actions, valid_thresholds  # noqa: E402
 
 DEFAULT_REMOTE_PANEL = "models/all_nse_delivery_multifactor_replacement_2026/ALL_NSE_MULTIFACTOR_59_FEATURE_PIT_PANEL_2026.parquet"
 IST = "Asia/Kolkata"
@@ -512,9 +513,7 @@ def policy_signals(pred, buy, sell, min_return, abstain_all=False):
     signal = np.full(len(pred), "ABSTAIN", dtype=object)
     if abstain_all:
         return signal
-    signal[eligible] = "HOLD"
-    signal[eligible & (p >= buy) & (r > min_return)] = "BUY"
-    signal[eligible & (p <= sell) & (r < -min_return)] = "SELL"
+    signal[eligible] = policy_actions(p[eligible], r[eligible], buy, sell, min_return)
     return signal
 
 
@@ -610,6 +609,8 @@ def tune_policy_on_oof(oof):
     for buy in (0.55, 0.575, 0.60, 0.625, 0.65, 0.675, 0.70, 0.725, 0.75, 0.775, 0.80):
         for sell in (0.20, 0.25, 0.30, 0.35, 0.40, 0.45):
             for min_ret in (0.0015, 0.003):
+                if not valid_thresholds(buy, sell, min_ret):
+                    continue
                 policy = {"abstain_all": False, "buy_probability_threshold": float(buy),
                           "sell_probability_threshold": float(sell), "min_expected_return": float(min_ret),
                           "selection_source": "purged expanding-window OOF predictions before final holdout"}

@@ -1,8 +1,20 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
-from delivery_validation_diagnostics import ACTIVE_DELIVERY_MODEL_VERSIONS, build_report
+import all_nse_delivery_model as serving
+from delivery_validation_diagnostics import (
+    ACTIVE_DELIVERY_MODEL_VERSIONS, V1, V2, CANDIDATE_V2, _chronological_metrics, build_report,
+)
+
+
+@pytest.fixture(autouse=True)
+def local_policy(monkeypatch, tmp_path):
+    path = tmp_path / "policy.json"
+    path.write_text('{"samples": 80, "sell_probability_threshold": 0.4}')
+    monkeypatch.setattr(serving, "LOCAL_POLICY", path)
+    monkeypatch.setattr(serving, "_signal_policy_cache", None)
 
 
 def _frames(n: int, model_version: str, quality_gate: bool):
@@ -161,3 +173,69 @@ def test_join_normalizes_prediction_ids_after_numeric_to_string_coercion():
     assert report["active_model_scored_samples"] == 80
     assert report["quality_approved_active_samples"] == 80
     assert report["status"] == "OOS_HISTORY_AVAILABLE_TARGET_UNPROVEN"
+
+
+def test_chronological_metrics_missing_endpoints_are_null():
+    rows = pd.DataFrame({
+        "direction": ["UP"], "decision_timestamp": [pd.NaT],
+        "signal": ["BUY"], "realised": [0.01],
+    })
+    metrics = _chronological_metrics(rows)
+    assert metrics["samples"] == 1
+    assert metrics["first_timestamp"] is None
+    assert metrics["last_timestamp"] is None
+
+
+def test_version_quality_and_chronological_holdout_are_independent():
+    preds, vals = _frames(46, V2, True)
+    preds.loc[40:41, "model_version"] = V1
+    preds.loc[42:43, "model_version"] = CANDIDATE_V2
+    preds.loc[44:45, "model_version"] = "legacy"
+    preds["decision_timestamp"] = pd.bdate_range("2026-01-01", periods=23, tz="Asia/Kolkata").repeat(2)
+    preds["probability_up_next_session"] = [0.9, 0.1] * 14 + [0.1, 0.9] * 6 + [0.9, 0.1] * 3
+    preds["predicted_return_next_session"] = [0.01, -0.01] * 23
+    vals["actual_direction_d1"] = ["UP", "DOWN"] * 23
+    vals["actual_d1_return"] = [0.01, -0.01] * 23
+    preds["production_data_quality_gate"] = [True] * 28 + ["False"] * 10 + [None] * 2 + [True] * 6
+    report = build_report(preds.iloc[::-1], vals)
+    groups = report["serving_policy_diagnostics"]["by_model_version"]
+    v2 = groups["replacement_v2"]
+    scores = v2["chronological"]
+    assert scores["all_states"]["samples"] == 40
+    assert scores["all_states"]["roc_auc"] == pytest.approx(0.70)
+    assert scores["approved"]["roc_auc"] == 1.0
+    assert scores["rejected"]["roc_auc"] == 0.0
+    assert scores["rejected"]["samples"] == 10
+    assert scores["unknown"]["samples"] == 2
+    assert v2["holdout_sessions"] == 6
+    assert v2["chronological_holdout"]["all_states"]["samples"] == 12
+    assert v2["chronological_holdout"]["all_states"]["roc_auc"] == 0.0
+    assert v2["chronological_holdout"]["approved"]["roc_auc"] is None
+    pooled = groups["pooled_replacement_v1_v2"]["chronological"]["all_states"]
+    assert pooled["samples"] == 42 and pooled["roc_auc"] == pytest.approx(15 / 21)
+    assert groups["replacement_v1"]["chronological_holdout"] is None
+    assert groups["candidate_v2"]["chronological"]["all_states"]["samples"] == 2
+
+
+def test_effective_policy_counts_gated_actions_and_distinguishes_flat_returns(caplog):
+    preds, vals = _frames(6, V2, True)
+    preds["probability_up_next_session"] = [0.8, 0.65, 0.1, 0.3, 0.95, 0.1]
+    preds["predicted_return_next_session"] = [0.01, 0.01, -0.01, -0.01, 0.01, -0.01]
+    preds.loc[4, "production_data_quality_gate"] = False
+    vals["actual_direction_d1"] = ["UP", "DOWN", "FLAT", "UP", "UP", "DOWN"]
+    vals["actual_d1_return"] = [0.01, -0.01, -0.002, 0.01, 0.01, -0.01]
+    policy = {"samples": 80, "buy_probability_threshold": 0.7,
+              "sell_probability_threshold": 0.1, "min_expected_return": 0.003}
+    result = build_report(preds, vals, signal_policy=policy)["serving_policy_diagnostics"]
+    scores = result["by_model_version"]["replacement_v2"]["chronological"]
+    assert scores["all_states"]["BUY"]["trades"] == 1
+    assert scores["rejected"]["BUY"]["trades"] == 0
+    assert scores["approved"]["SELL"] == {"trades": 2, "precision": 0.5, "return_samples": 2, "hit_rate": 1.0}
+    assert scores["approved"]["samples"] == 4
+    policy["sell_probability_threshold"] = 0.0
+    fallback = build_report(preds, vals, signal_policy=policy)["serving_policy_diagnostics"]
+    assert fallback["effective_policy"]["status"] == "DEFAULT"
+    assert "fallback to DEFAULT" in caplog.text
+    scores = fallback["by_model_version"]["replacement_v2"]["chronological"]["approved"]
+    assert scores["SELL"]["trades"] == 3
+    assert scores["BUY"] == {"trades": 2, "precision": 0.5, "return_samples": 2, "hit_rate": 0.5}
