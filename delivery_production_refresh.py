@@ -166,7 +166,6 @@ def _append_fundamental_facts(history, parsed):
 
 def _refresh_fundamentals(store, *, decision_cutoff, max_filings=250):
     """Bound work on the refreshed index. Only successful parses advance a symbol."""
-    from tempfile import TemporaryDirectory
     import colab_build_all_nse_delivery_multifactor_candidate as builder
 
     published = "fundamental_available_at"
@@ -175,7 +174,7 @@ def _refresh_fundamentals(store, *, decision_cutoff, max_filings=250):
               "cache_hits": 0, "failed": 0, "added": 0}
     if max_filings <= 0 or pd.isna(cutoff):
         return report
-    path, meta = builder.FUND_BROAD, builder.FUND_BROAD_META
+    path = builder.FUND_BROAD
     if not path.exists() or not path.stat().st_size:
         return {**report, "status": "MISSING_BASELINE"}
     history = pd.read_parquet(path)
@@ -198,37 +197,62 @@ def _refresh_fundamentals(store, *, decision_cutoff, max_filings=250):
     filings = [(builder._funding_key(f), f) for f in pending.to_dict("records")]
     # Retry bad filings after untried ones, so they cannot monopolise the cap.
     filings.sort(key=lambda item: cached.get(item[0], {}).get("parse_status") == "failed")
-    parsed, updates = [], []
-    deadline = time.monotonic() + 300
-    for key, filing in filings[:max_filings]:
-        if time.monotonic() >= deadline:
+    # Five minutes per 250, with a 20-minute ceiling inside the 60-minute job.
+    batch_size = 250
+    budget = min(1200, 300 * ((max_filings + batch_size - 1) // batch_size))
+    deadline = time.monotonic() + budget
+    report["checkpoints"] = 0
+    for start in range(0, min(max_filings, len(filings)), batch_size):
+        parsed, updates = [], []
+        try:
+            for key, filing in filings[start:min(start + batch_size, max_filings)]:
+                if time.monotonic() >= deadline:
+                    report["stop_reason"] = "TIME_BUDGET"
+                    break
+                fact = cached.get(key, {})
+                if fact.get("parse_status") == "parsed":
+                    report["cache_hits"] += 1
+                else:
+                    report["attempted"] += 1
+                    try:
+                        fact = builder._parse_one_cached(filing)
+                    except Exception as exc:
+                        _stage(f"XBRL failed for {filing['symbol']}: {type(exc).__name__}")
+                        fact = {**filing, "filing_key": key, "parser_version": builder.FUND_PARSER_VERSION,
+                                "parse_status": "failed"}
+                    if fact.pop("rate_limited", False):
+                        report["stop_reason"] = "NSE_429"
+                    updates.append(fact)
+                if fact.get("parse_status") == "parsed":
+                    parsed.append({**fact, **filing})
+                else:
+                    report["failed"] += 1
+                if "stop_reason" in report:
+                    break
+        finally:
+            if updates or parsed:
+                if updates:
+                    cache = pd.concat([cache, pd.DataFrame(updates)], ignore_index=True)
+                    cache = cache.drop_duplicates("filing_key", keep="last")
+                    builder._save_filing_cache(cache)
+                    store.upload_or_update(builder.FUND_FILING_CACHE, REMOTE_SOURCES["fundamental_filing_cache"],
+                                           mime_type="application/octet-stream")
+                report["checkpoints"] += 1
+                if parsed:
+                    history = _append_fundamental_facts(history, parsed)
+                    report["added"] += len(parsed)
+                    _publish_fundamental_checkpoint(store, history, report)
+                _stage("XBRL checkpoint: " + json.dumps(report, allow_nan=False))
+        if "stop_reason" in report:
             break
-        fact = cached.get(key, {})
-        if fact.get("parse_status") == "parsed":
-            report["cache_hits"] += 1
-        else:
-            report["attempted"] += 1
-            try:
-                fact = builder._parse_one_cached(filing)
-            except Exception as exc:
-                _stage(f"XBRL failed for {filing['symbol']}: {type(exc).__name__}")
-                fact = {**filing, "filing_key": key, "parser_version": builder.FUND_PARSER_VERSION,
-                        "parse_status": "failed"}
-            updates.append(fact)
-        if fact.get("parse_status") == "parsed":
-            parsed.append({**fact, **filing})
-        else:
-            report["failed"] += 1
-    if updates:
-        cache = pd.concat([cache, pd.DataFrame(updates)], ignore_index=True)
-        builder._save_filing_cache(cache.drop_duplicates("filing_key", keep="last"))
-        store.upload_or_update(builder.FUND_FILING_CACHE, REMOTE_SOURCES["fundamental_filing_cache"],
-                               mime_type="application/octet-stream")
-    if not parsed:
-        return report
+    return report
 
-    result = _append_fundamental_facts(history, parsed)
-    report["added"] = len(parsed)
+
+def _publish_fundamental_checkpoint(store, result, report):
+    from tempfile import TemporaryDirectory
+    import colab_build_all_nse_delivery_multifactor_candidate as builder
+
+    path, meta = builder.FUND_BROAD, builder.FUND_BROAD_META
     # Stage both files before replacing either. Publish the hashed manifest last.
     with TemporaryDirectory(dir=path.parent) as tmp:
         data_tmp, meta_tmp = Path(tmp) / path.name, Path(tmp) / meta.name
@@ -247,7 +271,6 @@ def _refresh_fundamentals(store, *, decision_cutoff, max_filings=250):
             raise
         data_tmp.replace(path)
         meta_tmp.replace(meta)
-    return report
 
 
 def _is_retryable_download_error(exc: Exception) -> bool:

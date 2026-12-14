@@ -223,3 +223,73 @@ def test_missing_timestamp_and_nonfinite_outcomes_are_json_safe():
     assert group["approved"]["positive_return"]["samples"] == 0
     assert group["approved"]["mean_session_roc_auc"] is None
     assert group["shadow_platt"]["status"] == "INSUFFICIENT_HISTORY"
+
+
+def test_catchup_checkpoints_before_timeout_and_resumes(sources, monkeypatch):
+    import delivery_production_refresh as refresh
+
+    store, parser = sources
+    index = pd.read_parquet(builder.FUND_AVAILABILITY).iloc[[1]]
+    batch = pd.concat([index] * 255, ignore_index=True)
+    batch["symbol"] = [f"S{i:03d}" for i in range(len(batch))]
+    batch.to_parquet(builder.FUND_AVAILABILITY, index=False)
+    checkpoints = []
+    now = [0]
+    monkeypatch.setattr(refresh, "time", Mock(monotonic=lambda: now[0]))
+
+    def upload(path, name, **kwargs):
+        if name.endswith(".json"):
+            checkpoints.append(json.loads(path.read_text())["incremental_refresh"]["added"])
+
+    def parse(filing):
+        if filing["symbol"] == "S250":
+            assert checkpoints == [250]
+            assert len(builder._load_filing_cache()) == 250
+            assert len(pd.read_parquet(builder.FUND_BROAD)) == 251
+        if filing["symbol"] == "S252" and not now[0]:
+            now[0] = 1201
+            raise TimeoutError("interrupted second batch")
+        return {**filing, "fundamental_revenue": 110.0}
+
+    store.upload_or_update.side_effect = upload
+    parser.side_effect = parse
+    report = _refresh_fundamentals(store, decision_cutoff=CUTOFF, max_filings=1000)
+    assert report["stop_reason"] == "TIME_BUDGET"
+    assert checkpoints == [250, 252]
+    assert report["failed"] == 1 and report["added"] == 252
+    assert len(builder._load_filing_cache()) == 253
+    resumed = _refresh_fundamentals(store, decision_cutoff=CUTOFF, max_filings=1000)
+    assert resumed["attempted"] == resumed["added"] == 3
+    assert len(builder._load_filing_cache()) == 255
+    facts = pd.read_parquet(builder.FUND_BROAD)
+    assert len(facts) == facts.symbol.nunique() == 256
+    assert json.loads(builder.FUND_BROAD_META.read_text())["sha256"] == builder.sha256(builder.FUND_BROAD)
+
+
+def test_xbrl_backoff_and_rate_limit_flush_partial_batch(sources, tmp_path, monkeypatch):
+    import requests
+
+    store, parser = sources
+    monkeypatch.setattr(builder, "FUND_CACHE", tmp_path)
+    session = Mock()
+    monkeypatch.setattr(builder, "_fund_session", lambda: session)
+    sleep = Mock()
+    monkeypatch.setattr(builder, "time", Mock(sleep=sleep))
+    limited = requests.Response()
+    limited.status_code = 429
+    limited.headers["Retry-After"] = "7"
+    session.get.side_effect = [requests.Timeout(), limited, limited]
+
+    def parse(filing):
+        if filing["symbol"] == "ABC":
+            builder._fund_xml(filing)
+        return {**filing, "fundamental_revenue": 140.0}
+
+    parser.side_effect = parse
+    report = _refresh_fundamentals(store, decision_cutoff=CUTOFF, max_filings=1000)
+    assert report["stop_reason"] == "NSE_429"
+    assert report["attempted"] == 2 and report["failed"] == report["added"] == 1
+    assert pd.read_parquet(builder.FUND_BROAD).symbol.tolist() == ["ABC", "BAD"]
+    assert builder._load_filing_cache().parse_status.tolist() == ["parsed", "failed"]
+    assert [c.args[0] for c in sleep.call_args_list] == [2, 7]
+    assert all(c.kwargs["timeout"] == (5, 20) for c in session.get.call_args_list)
