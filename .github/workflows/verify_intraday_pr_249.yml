@@ -1,0 +1,20 @@
+name: Verify intraday PR 249
+on:
+  push:
+    branches: [verify/intraday-horizon-249]
+permissions:
+  contents: read
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 756e3a7aafb8bdaa050b0a2325430b813517122e
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt pytest 'scikit-learn==1.6.1' 'pandas<3' 'pyarrow<25'
+      - run: python -m pytest -q
