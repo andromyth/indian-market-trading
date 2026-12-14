@@ -545,7 +545,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sessions", type=int, default=500)
     parser.add_argument("--max-symbols", type=int, default=500)
     parser.add_argument("--target-session-date", type=str, default="", help="Explicit NSE session date YYYY-MM-DD for freshness comparison (default: latest completed session)")
-    parser.add_argument("--cost", type=float, default=0.0011)
+    from pretrain_pipeline import add_execution_args, validate_execution_args
+
+    add_execution_args(parser, default_cost=0.0011)
     parser.add_argument("--warmup-bars", type=int, default=3)
     parser.add_argument(
         "--consolidate-live-days",
@@ -583,6 +585,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--drive-root", type=Path, default=None, help="Local mounted Drive for debugging")
     parser.add_argument("--no-upload", action="store_true")
     args = parser.parse_args(argv)
+    tradable = validate_execution_args(parser, args)
+    if tradable:
+        # Manual experiments must not replace the regular candidate pointer.
+        args.candidate_prefix = "models/to_close_tradable"
+        args.also_horizon = False
     if args.consolidate_live_days < 0 or args.consolidate_live_days > 30:
         raise ValueError("--consolidate-live-days must be between 0 and 30")
     remote_prefix = (
@@ -840,6 +847,11 @@ def main(argv: list[str] | None = None) -> int:
                 "--max-train-rows",
                 str(args.max_train_rows),
             ]
+            if tradable:
+                cmd += ["--entry-lag-bars", str(args.entry_lag_bars), "--min-price", str(args.min_price),
+                        "--min-liquidity-quantile", str(args.min_liquidity_quantile)]
+                if args.long_only:
+                    cmd.append("--long-only")
             if use_v2 or use_horizon:
                 min_ctx = MIN_CTX_SESSIONS if sessions >= 200 else min(MIN_CTX_SESSIONS, max(20, sessions // 2))
                 ctx_args, ctx_label = _v2_context_args(

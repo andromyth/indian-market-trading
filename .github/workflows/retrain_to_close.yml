@@ -21,6 +21,27 @@ on:
         description: "Assumed round-trip cost + slippage (0.0011 = 11 bps)"
         required: false
         default: "0.0011"
+      cost_bps:
+        description: "Optional round-trip bps (e.g. 35) overrides cost. Execution options use isolated to-close candidates only."
+        required: false
+        default: ""
+      entry_lag_bars:
+        description: "0 = decision close, 1 = next 5m Open before 15:30"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
+      min_price:
+        description: "Minimum decision price in INR (e.g. 50)"
+        required: false
+        default: "0"
+      min_liquidity_quantile:
+        description: "Prior 20 sessions' median bar volume quantile (e.g. 0.50)"
+        required: false
+        default: "0"
+      long_only:
+        description: "Evaluate only BUY trades"
+        type: boolean
+        default: false
       warmup_bars:
         description: "3 = first decision 09:35"
         required: false
@@ -190,6 +211,11 @@ jobs:
       - name: Deploy Cloud Run training job
         shell: bash
         env:
+          COST_BPS: ${{ inputs.cost_bps }}
+          ENTRY_LAG_BARS: ${{ inputs.entry_lag_bars || '0' }}
+          MIN_PRICE: ${{ inputs.min_price || '0' }}
+          MIN_LIQUIDITY_QUANTILE: ${{ inputs.min_liquidity_quantile || '0' }}
+          LONG_ONLY: ${{ inputs.long_only }}
           ALLOW_STALE_ARCHIVE: ${{ inputs.allow_stale_archive }}
           V2_CANDIDATE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.v2) || 'true' }}
           ALSO_HORIZON: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.also_horizon) || 'true' }}
@@ -197,6 +223,19 @@ jobs:
           set -euo pipefail
           IMAGE="$IMAGE_REPO/to-close-retrain:$GITHUB_SHA"
           EXTRA_ARGS=""
+          COST_ARG="--cost=$COST"
+          if [ -n "$COST_BPS" ]; then
+            COST_ARG="--cost-bps=$COST_BPS"
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            for value in "$COST" "$COST_BPS" "$MIN_PRICE" "$MIN_LIQUIDITY_QUANTILE"; do
+              [[ -z "$value" || "$value" =~ ^[0-9]*[.]?[0-9]+$ ]] || exit 2
+            done
+            EXTRA_ARGS+=",--entry-lag-bars=$ENTRY_LAG_BARS,--min-price=$MIN_PRICE,--min-liquidity-quantile=$MIN_LIQUIDITY_QUANTILE"
+            if [ "$LONG_ONLY" = "true" ]; then
+              EXTRA_ARGS+=",--long-only"
+            fi
+          fi
           if [ "${ALLOW_STALE_ARCHIVE:-false}" = "true" ]; then
             EXTRA_ARGS+=",--allow-stale-archive"
           fi
@@ -216,7 +255,7 @@ jobs:
             --service-account "indian-market-intraday-runtime@$PROJECT_ID.iam.gserviceaccount.com" \
             --cpu 8 --memory 32Gi --task-timeout 86400 --max-retries 0 \
             --command python \
-            --args="-u,retrain_to_close_job.py,--universe=$UNIVERSE,--sessions=$SESSIONS,--max-symbols=$MAX_SYMBOLS,--cost=$COST,--warmup-bars=$WARMUP_BARS,--consolidate-live-days=$CONSOLIDATE_LIVE_DAYS$EXTRA_ARGS" \
+            --args="-u,retrain_to_close_job.py,--universe=$UNIVERSE,--sessions=$SESSIONS,--max-symbols=$MAX_SYMBOLS,$COST_ARG,--warmup-bars=$WARMUP_BARS,--consolidate-live-days=$CONSOLIDATE_LIVE_DAYS$EXTRA_ARGS" \
             --set-secrets "GOOGLE_DRIVE_ROOT_ID=google-drive-root-id:latest,GDRIVE_ROOT_FOLDER_ID=google-drive-root-id:latest,GOOGLE_OAUTH_TOKEN_JSON=google-oauth-token-json:latest"
           gcloud run jobs describe "$JOB" \
             --project="$PROJECT_ID" --region="$REGION" \

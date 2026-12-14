@@ -323,7 +323,7 @@ def run(
     elif leak_ok is None:
         verdict.setdefault("warnings", []).append("leakage_audit_inconclusive")
 
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=A._json_default), encoding="utf-8")
+    (out_dir / "summary.json").write_text(json.dumps(A._finite_report(summary), indent=2, default=A._json_default, allow_nan=False), encoding="utf-8")
     (out_dir / "verdict.json").write_text(json.dumps(verdict, indent=2, sort_keys=True), encoding="utf-8")
 
     # Small, human-readable evidence of exactly which sessions were replayed and where the
@@ -335,6 +335,8 @@ def run(
         "session_dates": hydration.get("session_dates"),
         "holdout_sessions": holdout,
         "holdout_start": holdout_start,
+        "missing_1530_symbol_sessions": hydration.get("missing_1530_symbol_sessions"),
+        "open_stamped_sessions_shifted": hydration.get("open_stamped_sessions_shifted"),
         "partial_sessions_excluded": hydration.get("partial_sessions_excluded"),
         "symbols_ready": hydration.get("symbols_ready"),
         "symbols_skipped": hydration.get("symbols_skipped"),

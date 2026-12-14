@@ -165,8 +165,8 @@ def test_robustness_coverage_valid_labels_and_legacy_pnl():
     closes.loc[days[-1] + pd.Timedelta(hours=15, minutes=25)] = 200.0
     part = A.symbol_partials(ledger, closes, holdout_sessions=days[1:].strftime("%Y-%m-%d"))
     summary = A.summarise(A.combine([part]), holdout=2, cost_bps=30)
-    assert summary["pnl"]["gated"]["close"]["trades"] == 3
-    np.testing.assert_allclose(summary["pnl"]["gated"]["close"]["net_bps_30"], 200 / 3 - 30)
+    assert summary["pnl"]["gated"]["close"]["trades"] == 2
+    np.testing.assert_allclose(summary["pnl"]["gated"]["close"]["net_bps_30"], 100 - 30)
     block = summary["robustness"]
     json.dumps(block, allow_nan=False)
     coverage = block["close_label_coverage"]

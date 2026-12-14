@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import date
+from datetime import time
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -23,6 +23,7 @@ import pandas as pd
 from dhan_backfill_all_nse_5m_history import OHLCV, retain_latest_sessions
 
 IST = ZoneInfo("Asia/Kolkata")
+SESSION_CLOSE = time(15, 30)
 ARCHIVE_REL = "production_data/nse_official/intraday_seed/olo_5m_archive/symbols"
 
 
@@ -53,6 +54,21 @@ def _frame(path: Path) -> pd.DataFrame:
         x[name] = pd.to_numeric(raw[source].to_numpy(), errors="coerce")
     x = x.loc[~x.index.isna()].sort_index()
     x = x.loc[~x.index.duplicated(keep="last")]
+    # Only an entire, unique 09:15..15:25 grid proves open stamping.
+    # A 74-bar 09:20..15:25 archive is missing its close, never shift it.
+    minute = x.index.hour * 60 + x.index.minute
+    x = x.loc[(x.index == x.index.floor("5min")) & (minute >= 555) & (minute <= 930)]
+    day = x.index.normalize()
+    stamps = pd.Series(x.index, index=day).groupby(level=0).agg(["min", "max", "size"])
+    early = stamps["min"].dt.time == time(9, 15)
+    shift = early & (stamps["size"] == 75) & (stamps["max"].dt.time == time(15, 25))
+    if early.any():
+        x.index = x.index + pd.to_timedelta(day.isin(stamps.index[shift]).astype(int) * 5, unit="min")
+        x = x.loc[~day.isin(stamps.index[early & ~shift])]
+    # With the grid bounded above, the shared >= cutoff now requires an exact, usable exit.
+    valid = x["Close"].gt(0) & x["Close"].lt(float("inf"))
+    x = x.loc[(x.index.time != SESSION_CLOSE) | valid]
+    x.attrs["open_stamped_sessions_shifted"] = int(shift.sum())
     return x
 
 
@@ -119,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     start = pd.Timestamp(args.start, tz=IST) if args.start else None
     end = pd.Timestamp(args.end, tz=IST) + pd.Timedelta(days=1) if args.end else None
     sessions: set[str] = set()
+    shifted = 0
     rows = 0
     written = 0
     skipped: list[dict[str, str]] = []
@@ -142,13 +159,14 @@ def main(argv: list[str] | None = None) -> int:
                 key=lambda path: ("kaggle" in str(path).lower(), str(path)),
             )
             frames = [_frame(path) for path in files]
+            shifted += sum(f.attrs["open_stamped_sessions_shifted"] for f in frames)
             x = pd.concat(frames).sort_index()
             x = x.loc[~x.index.duplicated(keep="last")]
             if start is not None:
                 x = x.loc[x.index >= start]
             if end is not None:
                 x = x.loc[x.index < end]
-            x = retain_latest_sessions(x, args.sessions, args.min_bars_per_session)
+            x = retain_latest_sessions(x, args.sessions, args.min_bars_per_session, last_bar_at_or_after=SESSION_CLOSE)
             if x.empty:
                 skipped.append({"symbol": symbol, "reason": "no_usable_sessions"})
                 continue
@@ -185,6 +203,7 @@ def main(argv: list[str] | None = None) -> int:
         "min_sessions_per_symbol_required": args.min_sessions,
         "min_symbol_sessions_observed": min(symbol_session_counts.values()) if symbol_session_counts else 0,
         "max_symbol_sessions_observed": max(symbol_session_counts.values()) if symbol_session_counts else 0,
+        "open_stamped_sessions_shifted": shifted,
         "rows": rows,
         "sessions": len(sessions),
         "first_session": min(sessions) if sessions else None,

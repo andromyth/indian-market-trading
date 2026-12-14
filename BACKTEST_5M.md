@@ -15,14 +15,30 @@ the INDstocks backfill path.
 - **Point-in-time ledger.** One row per symbol × decision slot × horizon
   (`k ∈ {1, 3, 6, left}`), emitted only when `bar_completed` is true. `left` always means
   the 15:30 close; fixed `k` rows exist only where `left > k`.
-- **Finished sessions only.** A session counts only if it reaches the 15:25 close-stamped
-  bar. A parquet refreshed mid-session would otherwise slide the fixed window by one
-  session and put a partial day into the replay.
+- **Finished sessions only.** A session counts only if it has a valid 15:30 close-stamped
+  bar. A full 75-bar 09:15–15:25 grid shifts forward five minutes. A 74-bar
+  09:20–15:25 grid lacks the exit and is excluded before selecting the window.
+  Check `calendar.json` for `open_stamped_sessions_shifted` and
+  `missing_1530_symbol_sessions` across the audited archive. P&L skips unlabelled trades.
 - **Holdout-only evaluation.** AUC, calibration, P&L, flips and lead time are all computed
   on the last `holdout_sessions` of the window. Rows before that are warm-up/replay only.
 - **No look-ahead, measured.** Before replaying, the job tampers future inputs on a few
   symbols and requires earlier decisions to be unchanged (see *Trust audit* below). A
   measured leak fails the verdict (`lookahead_detected`).
+
+## Manual to-close candidate
+
+In `retrain_to_close.yml` keep the pinned 500 and set `cost=0.0035` (or `cost_bps=35`),
+`entry_lag_bars=1`, `min_price=50`, and `min_liquidity_quantile=0.50`. Set `long_only`
+to suppress SELL trades. These execution options write only a single-target candidate
+under `models/to_close_tradable` and disable the extra horizon run.
+
+The price floor uses the decision close or the 09:15 opening print. Liquidity ranks
+each symbol by the median of daily median bar volumes over up to 20 previous sessions.
+Symbols without history are ineligible. A lagged fill requires the exact next five-minute
+stamp before 15:30 and a valid Open. The model sees the original decision features.
+`training_report.json` records the settings in `result.execution` and each side's
+threshold, holdout trade count and mean net basis points per trade in `result.by_side`.
 
 ## Trust audit
 
@@ -151,7 +167,7 @@ and `no_lookahead`.
   average per-trade return, so it is not a portfolio return.
 - The hydration calendar is the union across symbols (684 dates), while each symbol replays
   its own latest 500 finished sessions; the holdout is the last 150 dates of that union.
-- Sessions that never reach the 15:25 close are dropped and listed in
+- In this historical run, sessions ending before 15:25 were dropped and listed in
   `calendar.json` → `partial_sessions_excluded` (2026-07-07 and 2026-12-10 here). The
   2026-07-07 truncation is an upstream archive gap, not a replay choice.
 - The 350/150 split only guarantees `trained_through < holdout_start`; the replay window

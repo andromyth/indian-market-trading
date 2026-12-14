@@ -47,9 +47,9 @@ MIN_SLOT_COVERAGE = 0.70
 
 
 def expected_session_slots(first: time | None = None, last: time | None = None) -> list[time]:
-    """Five-minute decision slots between ``first`` and ``last`` (inclusive)."""
+    """Five-minute archive slots (including the label bar) between ``first`` and ``last`` (inclusive)."""
     first = first or time(9, 20)
-    last = last or time(15, 25)
+    last = last or time(15, 30)
     slots: list[time] = []
     current = datetime(2000, 1, 1, first.hour, first.minute)
     end = datetime(2000, 1, 1, last.hour, last.minute)
@@ -66,7 +66,7 @@ def session_coverage_report(
     slots: list[time] | None = None,
     min_coverage: float = MIN_SLOT_COVERAGE,
 ) -> dict[str, Any]:
-    """Verify that no five-minute decision slot is missing across the universe."""
+    """Verify that no five-minute archive slot is missing across the universe."""
     if not latest_session_frames:
         return {
             "complete": False,
@@ -74,14 +74,9 @@ def session_coverage_report(
             "symbols": len(symbols),
         }
     session = str(max(pd.Timestamp(frame.index.max()).date() for frame in latest_session_frames.values()))
-    observed = sorted({
-        stamp.time()
-        for frame in latest_session_frames.values()
-        for stamp in frame.index
-        if str(stamp.date()) == session
-    })
     if slots is None:
-        slots = expected_session_slots(observed[0], observed[-1]) if observed else []
+        # Observed bounds hide a missing last candle from the coverage gate.
+        slots = expected_session_slots()
     slot_set = set(slots)
     counts = {slot: 0 for slot in slots}
     per_symbol: dict[str, int] = {}
