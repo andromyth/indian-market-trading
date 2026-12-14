@@ -59,7 +59,7 @@ def test_purge_and_embargo():
     days = pd.bdate_range("2024-01-01", periods=400)
     spec = FoldSpec(n_folds=4, test_days=20, min_train_days=200, horizon_days=5, embargo_days=2)
     for tr, te in purged_folds(days, spec):
-        gap = np.searchsorted(days.values, te[0]) - np.searchsorted(days.values, tr[-1])
+        gap = days.get_loc(te[0]) - days.get_loc(tr[-1])
         assert gap >= spec.horizon_days + spec.embargo_days + 1 - 1  # >= 7 sessions between last train and first test
         assert tr.max() < te.min()
 

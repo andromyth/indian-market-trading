@@ -354,6 +354,9 @@ def _load_live_history_state(
             state = pd.read_parquet(state_path)
         except Exception:
             state = None
+    if state is not None and not state.empty:
+        # Parquet may restore a different timezone implementation than capture normalization.
+        state["Timestamp"] = pd.to_datetime(state["Timestamp"], utc=True).dt.tz_convert(IST)
 
     if pending:
         frames: list[pd.DataFrame] = []
