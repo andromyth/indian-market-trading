@@ -2739,7 +2739,7 @@ if interface_mode == "Live Test":
     # fragments below: changing them is a deliberate full rerun that rebinds
     # every panel to the new symbol/revision. Routine updates only rerun the
     # affected fragment (see @st.fragment blocks below).
-    sel_col, poll_col, ref_col = st.columns([3.4, 1.1, 0.9])
+    sel_col, poll_col, ref_col = st.columns([2.9, 1.3, 1.1])
     with sel_col:
         if labels:
             selected_label = st.selectbox(
