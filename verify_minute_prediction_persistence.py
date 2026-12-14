@@ -168,8 +168,8 @@ def _read_jsonl(store: GoogleDriveStore, file_meta: dict, max_bytes: int = 30_00
 def _required_prediction_snapshot_keys(
     expected_keys: list[str], session_date: date
 ) -> tuple[list[str], str]:
-    """Require pooled forecasts after warm-up, aligned to five-minute snapshot slots."""
-    from market_session_guard import OPEN
+    """Require pooled forecasts after warm-up, aligned to five-minute decision slots (< 15:30)."""
+    from market_session_guard import CLOSE, OPEN
 
     warmup_minutes = 16
     aligned_warmup_minutes = (
@@ -181,7 +181,10 @@ def _required_prediction_snapshot_keys(
         + timedelta(minutes=aligned_warmup_minutes)
     )
     first_forecast_key = first_forecast_minute.strftime("%Y%m%d_%H%M")
-    return [key for key in expected_keys if key >= first_forecast_key], first_forecast_key
+    close_key = datetime.combine(session_date, CLOSE, tzinfo=IST).strftime("%Y%m%d_%H%M")
+    return [
+        key for key in expected_keys if first_forecast_key <= key < close_key
+    ], first_forecast_key
 
 
 def _snapshot_summary(
@@ -210,11 +213,7 @@ def _snapshot_summary(
     expected_keys: list[str] = []
     if is_nse_trading_day(session_date):
         start = datetime.combine(session_date, OPEN, tzinfo=IST)
-        end = datetime.combine(
-            session_date,
-            time(CLOSE.hour, CLOSE.minute - WORKER_SNAPSHOT_INTERVAL_MINUTES),
-            tzinfo=IST,
-        )
+        end = datetime.combine(session_date, CLOSE, tzinfo=IST)
         if session_date == now_ist.date():
             last_completed_minute = now_ist.replace(second=0, microsecond=0) - timedelta(minutes=1)
             end = min(end, last_completed_minute)

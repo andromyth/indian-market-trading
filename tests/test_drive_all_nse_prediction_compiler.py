@@ -1177,3 +1177,48 @@ def test_recovery_capture_stops_scanning_at_max_seconds(monkeypatch):
     ) is None
     # The deadline is checked between manifests, so only the first is scanned.
     assert len(downloaded) == 1
+
+
+def test_recovery_capture_skips_close_only_1530_snapshot(monkeypatch, tmp_path):
+    import json
+    from types import SimpleNamespace
+    import drive_all_nse_prediction_compiler as compiler
+
+    target = pd.Timestamp("2026-11-23 15:30:00", tz=IST)
+    day_path = "production_data/all_universe_minute_snapshots/2026/11/23"
+    monkeypatch.setattr(
+        compiler, "_find_remote",
+        lambda store, remote: {"id": "day"} if remote == day_path else None,
+    )
+    monkeypatch.setattr(
+        compiler, "_list_children",
+        lambda store, parent: (
+            [{"id": "m1530", "name": "manifest_20261123_1530.json"}]
+            if parent == "day" else []
+        ),
+    )
+
+    def download_close(store, file_id, destination):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(
+            json.dumps({
+                "cycle_minute_ist": "2026-11-23T15:30:00+05:30",
+                "status": "STORED",
+                "snapshot_persisted": True,
+                "worker_count": 1,
+                "snapshot_drive_path": f"{day_path}/snapshot_20261123_1530.parquet",
+            }),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(compiler, "_download", download_close)
+    monkeypatch.setattr(compiler, "_recover_skip_minutes", lambda: set())
+    monkeypatch.setattr(
+        compiler,
+        "_prediction_already_stored",
+        lambda store, minute: (_ for _ in ()).throw(
+            AssertionError("15:30 close snapshot must be skipped before prediction checks")
+        ),
+    )
+
+    assert compiler._recovery_capture(SimpleNamespace(), target) is None

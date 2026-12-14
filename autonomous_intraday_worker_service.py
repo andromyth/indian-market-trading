@@ -31,7 +31,7 @@ from autonomous_intraday_worker import (
 )
 from all_nse_minute_prediction_capture import AllNSEMinutePredictor
 from intraday_prediction_cycle import slots_between
-from market_session_guard import IST, is_nse_trading_day
+from market_session_guard import CLOSE, IST, is_nse_trading_day
 from worker_tick_lease import acquire_lease
 
 PORT = int(os.getenv("PORT", "8080"))
@@ -516,6 +516,18 @@ def _run_five_minute_backfill() -> None:
         BACKFILL_OPTIONS = {}
 
 
+def _is_prediction_eligible_slot(value: Any) -> bool:
+    """Return True only when a slot precedes the 15:30 IST close target."""
+    if value is None:
+        return False
+    try:
+        stamp = pd.Timestamp(value)
+        stamp = stamp.tz_localize(IST) if stamp.tzinfo is None else stamp.tz_convert(IST)
+    except Exception:
+        return False
+    return stamp.time() < CLOSE
+
+
 def _run_all_nse_prediction_in_worker(
     capture: dict[str, Any],
     deadline_seconds: float | None = None,
@@ -527,6 +539,13 @@ def _run_all_nse_prediction_in_worker(
     of an inference error.
     """
     slot = capture.get("cycle_minute_ist")
+    if slot is not None and not _is_prediction_eligible_slot(slot):
+        return {
+            "status": "NOT_SCHEDULED",
+            "cycle_minute_ist": slot,
+            "source_snapshot_drive_path": capture.get("snapshot_drive_path"),
+            "reason": "Session-close 15:30 IST slot saves quote snapshot only (no forward target).",
+        }
     fallback = {
         "status": PREDICTION_PENDING,
         "cycle_minute_ist": slot,
@@ -733,7 +752,14 @@ def _count_missing_prediction_slots(store: Any, target: pd.Timestamp) -> dict[st
                 return set()
             return {str(item.get("name") or "") for item in _list_children(store, folder["id"])}
 
-        quote_names = {name for name in _names(quote_folder) if name.startswith("manifest_")}
+        def _is_prediction_manifest_name(name: str) -> bool:
+            if not (name.startswith("manifest_") and name.endswith(".json")):
+                return False
+            stem = name[len("manifest_"):-len(".json")]
+            hhmm = stem.rsplit("_", 1)[-1] if "_" in stem else ""
+            return not (len(hhmm) == 4 and hhmm.isdigit() and hhmm >= CLOSE.strftime("%H%M"))
+
+        quote_names = {name for name in _names(quote_folder) if _is_prediction_manifest_name(name)}
         prediction_names = {name for name in _names(prediction_folder) if name.startswith("manifest_")}
         missing = sorted(quote_names - prediction_names)
         return {
@@ -1780,6 +1806,12 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 result["all_nse_minute_predictions"] = {
                     "status": "NOT_SCHEDULED",
                     "reason": "No scheduled five-minute quote snapshot was captured.",
+                }
+            elif not _is_prediction_eligible_slot(capture_result.get("cycle_minute_ist")):
+                result["all_nse_minute_predictions"] = {
+                    "status": "NOT_SCHEDULED",
+                    "cycle_minute_ist": capture_result.get("cycle_minute_ist"),
+                    "reason": "Session-close 15:30 IST slot saves quote snapshot only (no forward target).",
                 }
             else:
                 result["all_nse_minute_predictions"] = _run_all_nse_prediction_in_worker(

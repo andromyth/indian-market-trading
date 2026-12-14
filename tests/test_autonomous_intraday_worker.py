@@ -46,8 +46,9 @@ def test_all_nse_capture_uses_five_minute_session_anchors():
     assert is_all_nse_capture_slot(datetime(2026, 10, 21, 9, 15, 20, tzinfo=IST))
     assert is_all_nse_capture_slot(datetime(2026, 10, 21, 9, 20, tzinfo=IST))
     assert is_all_nse_capture_slot(datetime(2026, 10, 21, 15, 25, tzinfo=IST))
+    assert is_all_nse_capture_slot(datetime(2026, 10, 21, 15, 30, tzinfo=IST))
     assert not is_all_nse_capture_slot(datetime(2026, 10, 21, 9, 17, tzinfo=IST))
-    assert not is_all_nse_capture_slot(datetime(2026, 10, 21, 15, 30, tzinfo=IST))
+    assert not is_all_nse_capture_slot(datetime(2026, 10, 21, 15, 35, tzinfo=IST))
     assert not is_all_nse_capture_slot(datetime(2026, 10, 24, 10, 0, tzinfo=IST))
 
 
@@ -69,6 +70,15 @@ def test_late_tick_still_resolves_to_its_anchor_within_grace():
     assert all_nse_capture_slot(
         datetime(2026, 10, 21, 10, 5, 0, tzinfo=IST), grace_minutes=0
     ) == pd.Timestamp("2026-10-21 10:05:00", tz=IST)
+    assert all_nse_capture_slot(
+        datetime(2026, 10, 21, 15, 33, 0, tzinfo=IST), grace_minutes=3
+    ) == pd.Timestamp("2026-10-21 15:30:00", tz=IST)
+    assert all_nse_capture_slot(
+        datetime(2026, 10, 21, 15, 34, 0, tzinfo=IST), grace_minutes=3
+    ) is None
+    assert all_nse_capture_slot(
+        datetime(2026, 10, 21, 15, 35, 0, tzinfo=IST), grace_minutes=4
+    ) is None
 
 
 def test_normalize_and_freshness_use_current_completed_candles():
@@ -592,7 +602,7 @@ def test_prediction_audit_starts_after_opening_warmup_and_caps_live_minutes():
     day = date(2026, 10, 21)
     full_session_keys = [
         (pd.Timestamp(day, tz=IST) + pd.Timedelta(minutes=9 * 60 + 15 + offset)).strftime("%Y%m%d_%H%M")
-        for offset in range(0, 375, 5)
+        for offset in range(0, 380, 5)
     ]
 
     required, first_key = _required_prediction_snapshot_keys(full_session_keys, day)
@@ -1219,3 +1229,102 @@ def test_native_5m_worker_defaults_slot_normalization_and_backfill(tmp_path, mon
     backfilled = backfill_mod._fetch_yahoo_bars("SBIN", date(2026, 10, 13))
     assert backfilled.index[0] == pd.Timestamp("2026-10-13 09:20:00", tz=IST)
     assert backfilled.index[-1] == pd.Timestamp("2026-10-13 15:30:00", tz=IST)
+
+
+def test_close_tick_1530_saves_snapshots_without_prediction_errors(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import autonomous_intraday_worker as worker_module
+    import autonomous_intraday_worker_service as service
+
+    idx = pd.date_range("2026-10-13 09:15", "2026-10-13 15:30", freq="min", tz=IST)
+    bars = pd.DataFrame({
+        "Open": 100.0,
+        "High": 101.0,
+        "Low": 99.0,
+        "Close": 100.0 + np.arange(len(idx)) * 0.01,
+        "Volume": 1000.0,
+    }, index=idx)
+
+    worker = worker_module.AutonomousIntradayWorker(segment="service", root=tmp_path, flush_every=5)
+    monkeypatch.setattr(worker, "_refresh_news_context_if_due", lambda: None)
+    monkeypatch.setattr(worker, "_refresh_watchlist_if_due", lambda force=False: None)
+    worker.symbols = ["SBIN"]
+    monkeypatch.setattr(worker_module, "_fetch_market_bars", lambda sym: (bars.copy(), "MOCK"))
+    monkeypatch.setattr(worker_module, "_fetch_stock_bars", lambda sym: (bars.copy(), "MOCK", {}))
+    monkeypatch.setattr(worker_module, "ALL_NSE_CAPTURE_WORKERS", 1)
+    monkeypatch.setattr(
+        worker,
+        "_flush",
+        lambda final=False: {
+            "status": "OK",
+            "data_partitions_synced": 1,
+            "ledger_synced": True,
+            "status_synced": True,
+            "errors": [],
+        },
+    )
+
+    uploads = []
+
+    class FakeDriveStore:
+        def upload_or_update(self, local_path, remote_path, mime_type=None):
+            uploads.append(remote_path)
+            return {"status": "OK", "path": remote_path}
+
+    monkeypatch.setitem(
+        sys.modules, "persistent_store", SimpleNamespace(GoogleDriveStore=FakeDriveStore)
+    )
+    capture_slots = []
+    import all_universe_minute_capture as capture_mod
+
+    monkeypatch.setattr(
+        capture_mod,
+        "capture_all_universe_minute_snapshot",
+        lambda **kwargs: (
+            capture_slots.append(pd.Timestamp(kwargs["now"]))
+            or {
+                "status": "STORED",
+                "snapshot_persisted": True,
+                "cycle_minute_ist": pd.Timestamp(kwargs["now"]).isoformat(),
+                "snapshot_drive_path": "production_data/all_universe_minute_snapshots/2026/10/13/snapshot_20261013_1530.parquet",
+            }
+        ),
+    )
+
+    result = worker.tick_once(datetime(2026, 10, 13, 15, 30, 10, tzinfo=IST))
+
+    assert result["status"] == "PASS"
+    assert result["summary"]["errors"] == []
+    assert result["summary"]["prediction_errors"] == 0
+    assert result["summary"]["predictions_written"] == 0
+    assert result["worker_status"] == "STOPPED"
+    assert capture_slots == [pd.Timestamp("2026-10-13 15:30:00", tz=IST)]
+    assert any(path.endswith("snapshot_20261013_1530.jsonl") for path in uploads)
+
+    pred_result = service._run_all_nse_prediction_in_worker(result["all_universe_capture"])
+    assert pred_result["status"] == "NOT_SCHEDULED"
+
+    # A 1-minute-late retry at 15:31:10 still resolves to the 15:30 close snapshot
+    # before the 15:32 post-close boundary.
+    uploads.clear()
+    capture_slots.clear()
+    late_worker = worker_module.AutonomousIntradayWorker(segment="service", root=tmp_path, flush_every=5)
+    monkeypatch.setattr(late_worker, "_refresh_news_context_if_due", lambda: None)
+    monkeypatch.setattr(late_worker, "_refresh_watchlist_if_due", lambda force=False: None)
+    late_worker.symbols = ["SBIN"]
+    monkeypatch.setattr(
+        late_worker,
+        "_flush",
+        lambda final=False: {
+            "status": "OK",
+            "data_partitions_synced": 1,
+            "ledger_synced": True,
+            "status_synced": True,
+            "errors": [],
+        },
+    )
+    late_result = late_worker.tick_once(datetime(2026, 10, 13, 15, 31, 10, tzinfo=IST))
+    assert late_result["status"] == "PASS"
+    assert capture_slots == [pd.Timestamp("2026-10-13 15:30:00", tz=IST)]
+    assert any(path.endswith("snapshot_20261013_1530.jsonl") for path in uploads)

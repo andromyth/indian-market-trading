@@ -86,7 +86,7 @@ jobs:
           }
           patch_schedule "intraday-worker-0915-0959" "15-55/5 9 * * 1-5"
           patch_schedule "intraday-worker-1000-1459" "*/5 10-14 * * 1-5"
-          patch_schedule "intraday-worker-1500-1530" "0-25/5 15 * * 1-5"
+          patch_schedule "intraday-worker-1500-1530" "0-30/5 15 * * 1-5"
 
           verify_schedule() {
             local job="$1"
@@ -103,4 +103,4 @@ jobs:
           }
           verify_schedule "intraday-worker-0915-0959" "15-55/5 9 * * 1-5"
           verify_schedule "intraday-worker-1000-1459" "*/5 10-14 * * 1-5"
-          verify_schedule "intraday-worker-1500-1530" "0-25/5 15 * * 1-5"
+          verify_schedule "intraday-worker-1500-1530" "0-30/5 15 * * 1-5"

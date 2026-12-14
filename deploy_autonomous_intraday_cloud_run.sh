@@ -208,13 +208,13 @@ upsert_scheduler_job \
   "Indian Market intraday worker, every 5 minutes from 10:00 to 14:55 Asia/Kolkata"
 upsert_scheduler_job \
   "intraday-worker-1500-1530" \
-  "0-25/5 15 * * 1-5" \
-  "Indian Market intraday worker, every 5 minutes from 15:00 to 15:25 Asia/Kolkata"
+  "0-30/5 15 * * 1-5" \
+  "Indian Market intraday worker, every 5 minutes from 15:00 to 15:30 Asia/Kolkata"
 
 echo
 echo "Cloud Run service deployed: $SERVICE_URL"
 echo "Cloud Scheduler jobs configured in timezone Asia/Kolkata:"
-echo "  Every 5 minutes from 09:15 through 15:25 on weekdays (75 slots/session)."
+echo "  Every 5 minutes from 09:15 through 15:30 on weekdays (76 slots/session)."
 echo "NSE holiday/session guards run inside the worker; weekends and holidays do not fetch/predict."
 echo "Check Cloud Run logs for google_drive_preflight, cloud_run_worker_api_started,"
 echo "minute_tick_started, intraday_prediction_completed, and drive_flush_completed."

@@ -29,13 +29,13 @@ def expected_minutes(
 ) -> list[str]:
     """Return expected five-minute capture slots through the latest completed slot.
 
-    A regular session has 75 scheduled slots: 09:15 through 15:25 IST.
+    A regular session has 76 scheduled snapshot slots: 09:15 through 15:30 IST.
     For a live session, do not mark future slots as missing; evaluate only slots
     whose scheduled minute has completed. Before the open, return no slots so the
     caller can select the latest completed session.
     """
     start = datetime.combine(session_date, time(9, 15), tzinfo=IST)
-    end = datetime.combine(session_date, time(15, 25), tzinfo=IST)
+    end = datetime.combine(session_date, time(15, 30), tzinfo=IST)
     if as_of is not None:
         stamp = pd.Timestamp(as_of)
         stamp = stamp.tz_localize(IST) if stamp.tzinfo is None else stamp.tz_convert(IST)
@@ -53,6 +53,14 @@ def expected_minutes(
         (start + timedelta(minutes=offset * CAPTURE_INTERVAL_MINUTES)).strftime("%Y%m%d_%H%M")
         for offset in range(count)
     ]
+
+
+def expected_prediction_minutes(
+    session_date: date, *, as_of: datetime | pd.Timestamp | None = None
+) -> list[str]:
+    """Return expected five-minute prediction decision slots (09:15 through 15:25 IST)."""
+    close_key = datetime.combine(session_date, time(15, 30), tzinfo=IST).strftime("%Y%m%d_%H%M")
+    return [key for key in expected_minutes(session_date, as_of=as_of) if key < close_key]
 
 
 def _find_folder(store: Any, parts: list[str]) -> str | None:
@@ -610,7 +618,7 @@ def run_audit(session_date: date, *, sync_drive: bool = True) -> tuple[dict[str,
     prediction_folder_id = _find_folder(store, prediction_day_parts)
     prediction_files = _list_children(store, prediction_folder_id) if prediction_folder_id else []
     prediction_report = build_prediction_audit(
-        expected_minutes(session_date, as_of=as_of),
+        expected_prediction_minutes(session_date, as_of=as_of),
         prediction_files,
         load_manifest,
         session_date=session_date,

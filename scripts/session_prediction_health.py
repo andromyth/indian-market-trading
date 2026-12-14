@@ -83,32 +83,38 @@ def _latest_slot(files: list[dict[str, Any]], prefix: str) -> dict[str, Any] | N
     return max(matches, key=lambda f: str(f.get("name") or ""))
 
 
-def _expected_slots(current: datetime) -> int:
+def _expected_slots(current: datetime, end_hour: int = 15, end_minute: int = 30) -> int:
     open_dt = current.replace(hour=9, minute=15, second=0, microsecond=0)
     if current < open_dt:
         return 0
-    close_dt = current.replace(hour=15, minute=25, second=0, microsecond=0)
+    close_dt = current.replace(hour=end_hour, minute=end_minute, second=0, microsecond=0)
     end = min(current, close_dt)
     return int((end - open_dt).total_seconds() // 300) + 1
 
 
-def _slot_stamps(current: datetime) -> list[str]:
+def _slot_stamps(current: datetime, end_hour: int = 15, end_minute: int = 30) -> list[str]:
     """Every five-minute slot label (HHMM) expected so far today."""
     open_dt = current.replace(hour=9, minute=15, second=0, microsecond=0)
     if current < open_dt:
         return []
-    close_dt = current.replace(hour=15, minute=25, second=0, microsecond=0)
+    close_dt = current.replace(hour=end_hour, minute=end_minute, second=0, microsecond=0)
     end = min(current, close_dt)
     count = int((end - open_dt).total_seconds() // 300) + 1
     return [(open_dt + timedelta(minutes=5 * index)).strftime("%H%M") for index in range(count)]
 
 
-def _missing_slot_labels(files: list[dict[str, Any]], stamp: str, current: datetime) -> list[str]:
+def _missing_slot_labels(
+    files: list[dict[str, Any]],
+    stamp: str,
+    current: datetime,
+    end_hour: int = 15,
+    end_minute: int = 30,
+) -> list[str]:
     """Slot labels with no manifest yet, so recovery can target exact minutes."""
     present = {str(item.get("name") or "") for item in files}
     return [
         slot
-        for slot in _slot_stamps(current)
+        for slot in _slot_stamps(current, end_hour=end_hour, end_minute=end_minute)
         if f"manifest_{stamp}_{slot}.json" not in present
     ]
 
@@ -159,12 +165,15 @@ def prediction_report(service, store, current: datetime) -> dict[str, Any]:
     latest = _latest_slot(manifests, f"manifest_{stamp}_")
     payload = _read_json(service, latest["id"]) if latest else {}
     payload = payload or {}
+    expected = _expected_slots(current, end_hour=15, end_minute=25)
     return {
         "prediction_folder_present": True,
         "prediction_slot_count": len(manifests),
-        "prediction_expected_slots": _expected_slots(current),
-        "prediction_missing_slots": max(0, _expected_slots(current) - len(manifests)),
-        "prediction_missing_slot_labels": _missing_slot_labels(manifests, stamp, current),
+        "prediction_expected_slots": expected,
+        "prediction_missing_slots": max(0, expected - len(manifests)),
+        "prediction_missing_slot_labels": _missing_slot_labels(
+            manifests, stamp, current, end_hour=15, end_minute=25
+        ),
         "prediction_parquet_count": len(parquets),
         "prediction_latest_manifest": latest.get("name") if latest else None,
         "prediction_cycle_minute_ist": payload.get("cycle_minute_ist"),

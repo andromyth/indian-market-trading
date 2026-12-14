@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, time as dt_time
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -31,6 +31,7 @@ LIVE_HISTORY_ROOT = "production_data/nse_official/intraday_5m_live"
 MAX_CAPTURE_AGE_SECONDS = 12 * 60
 MAX_MINUTE_MANIFEST_CANDIDATES = 100
 RECOVER_SKIP_MINUTES_ENV = "ALL_NSE_RECOVER_SKIP_MINUTES"
+SESSION_CLOSE_TIME = dt_time(15, 30)
 # Each selected symbol costs one list + one download Drive call; fetch history
 # concurrently so the fixed 500-symbol roster stays inside the compiler time cap.
 HISTORY_DOWNLOAD_WORKERS = max(1, int(os.getenv("ALL_NSE_COMPILER_HISTORY_WORKERS", "12") or 12))
@@ -489,6 +490,9 @@ def _latest_capture(store, now: pd.Timestamp | None = None) -> tuple[dict, pd.Da
         if minute.date() != current.date() or age_seconds < 0 or age_seconds > MAX_CAPTURE_AGE_SECONDS:
             skipped.append(f"{item.get('name')}: stale_or_future age_seconds={round(age_seconds, 1)}")
             continue
+        if minute.time() >= SESSION_CLOSE_TIME:
+            skipped.append(f"{item.get('name')}: close snapshot has no forward target")
+            continue
         fresh_slots += 1
         if _prediction_already_stored(store, minute):
             skipped.append(f"{item.get('name')}: prediction already STORED")
@@ -632,6 +636,9 @@ def _recovery_capture(
             continue
         if minute.strftime("%Y-%m-%d") != target.strftime("%Y-%m-%d"):
             skipped.append(f"{item.get('name')}: cycle date mismatch")
+            continue
+        if minute.time() >= SESSION_CLOSE_TIME:
+            skipped.append(f"{item.get('name')}: close snapshot has no forward target")
             continue
         status = str(manifest.get("status") or "").upper()
         if status != "STORED" or manifest.get("snapshot_persisted") is not True:

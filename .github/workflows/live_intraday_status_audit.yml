@@ -86,7 +86,7 @@ jobs:
           day = now.date()
           # Before today's open, audit the last completed session. During the
           # session, audit only completed five-minute capture slots from today.
-          # After close, all 75 scheduled slots are eligible for strict validation.
+          # After close, all 76 scheduled snapshot slots (09:15-15:30 IST) are eligible for strict validation.
           if is_nse_trading_day(day) and now.time() < time(9, 15):
               day -= timedelta(days=1)
           while not is_nse_trading_day(day):

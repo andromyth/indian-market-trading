@@ -177,7 +177,7 @@ jobs:
           base=now.replace(second=0,microsecond=0)
           minute=((base.minute//5)+1)*5
           target=base.replace(minute=0)+timedelta(hours=1) if minute>=60 else base.replace(minute=minute)
-          if target.time()>=clock_time(15,30):
+          if target.time()>clock_time(15,30):
               raise SystemExit("Next five-minute anchor is outside NSE cash session.")
           delay=max(0,(target-now).total_seconds())
           print("WAITING_FOR_CAPTURE_ANCHOR="+target.isoformat())
@@ -186,7 +186,7 @@ jobs:
           hhmm=tick.hour*100+tick.minute
           job=("intraday-worker-0915-0959" if 915<=hhmm<=959 else
                "intraday-worker-1000-1459" if 1000<=hhmm<=1459 else
-               "intraday-worker-1500-1530" if 1500<=hhmm<=1525 else None)
+               "intraday-worker-1500-1530" if 1500<=hhmm<=1530 else None)
           if not job:
               raise SystemExit("No existing current-session scheduler job matches "+tick.isoformat())
           before=subprocess.run(["gcloud","scheduler","jobs","describe",job,"--project",project,"--location",region,"--format=json"],check=True,capture_output=True,text=True)

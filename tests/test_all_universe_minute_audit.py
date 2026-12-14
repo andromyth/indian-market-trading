@@ -9,6 +9,7 @@ from audit_all_universe_minute_snapshots import (
     build_audit_report,
     build_prediction_audit,
     expected_minutes,
+    expected_prediction_minutes,
 )
 
 
@@ -68,7 +69,7 @@ def _prediction_snapshot_link(session_date, key):
 
 
 def _prediction_files(session_date):
-    keys = expected_minutes(session_date)
+    keys = expected_prediction_minutes(session_date)
     files = []
     manifests = {}
     for key in keys:
@@ -102,13 +103,17 @@ def _prediction_files(session_date):
 
 def test_expected_minutes_cover_open_through_last_five_minute_slot():
     keys = expected_minutes(date(2026, 10, 16))
-    assert len(keys) == 75
+    assert len(keys) == 76
     assert keys[0] == "20261016_0915"
-    assert keys[-1] == "20261016_1525"
+    assert keys[-1] == "20261016_1530"
     assert all(
         (int(key[9:11]) * 60 + int(key[11:13]) - 555) % 5 == 0
         for key in keys
     )
+    pred_keys = expected_prediction_minutes(date(2026, 10, 16))
+    assert len(pred_keys) == 75
+    assert pred_keys[0] == "20261016_0915"
+    assert pred_keys[-1] == "20261016_1525"
 
 
 def test_audit_records_all_stored_slots_without_a_universe_verdict():
@@ -118,14 +123,14 @@ def test_audit_records_all_stored_slots_without_a_universe_verdict():
         session_date, files, lambda file_id: manifests[file_id],
         snapshot_loader=lambda file_id: snapshots[file_id],
     )
-    assert report["expected_minutes"] == 75
-    assert report["snapshot_files_present"] == 75
-    assert report["minute_manifests_present"] == 75
+    assert report["expected_minutes"] == 76
+    assert report["snapshot_files_present"] == 76
+    assert report["minute_manifests_present"] == 76
     assert report["observed_quote_coverage_pct"] == 100.0
     assert report["audit_status"] == "RECORDED"
     assert "quality_gate_pass" not in report
     assert "capture_quality_gate_pass" not in report
-    assert len(rows) == 75
+    assert len(rows) == 76
 
 
 def test_one_incomplete_symbol_is_reported_but_does_not_fail_the_slot_or_day():

@@ -14,7 +14,7 @@ import argparse
 import json
 import os
 import time as time_module
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -55,7 +55,7 @@ def all_nse_capture_slot(
 ) -> pd.Timestamp | None:
     """Return the five-minute anchor this tick belongs to, or None.
 
-    Slots are 09:15, 09:20, ..., 15:25 Asia/Kolkata. A tick is associated with
+    Slots are 09:15, 09:20, ..., 15:30 Asia/Kolkata. A tick is associated with
     the anchor of the bucket it falls into, and only when it arrives no later
     than ``grace_minutes`` after that anchor. The anchor (not the arrival minute)
     is what the snapshot is stored under, so a slightly late tick still fills
@@ -65,7 +65,7 @@ def all_nse_capture_slot(
     stamp = pd.Timestamp(value)
     stamp = stamp.tz_localize(IST) if stamp.tzinfo is None else stamp.tz_convert(IST)
     local = stamp.to_pydatetime()
-    if not is_nse_trading_day(local.date()) or not (OPEN <= local.time() < CLOSE):
+    if not is_nse_trading_day(local.date()) or local.time() < OPEN:
         return None
     elapsed_minutes = local.hour * 60 + local.minute - (OPEN.hour * 60 + OPEN.minute)
     if elapsed_minutes < 0:
@@ -78,6 +78,8 @@ def all_nse_capture_slot(
     anchor = pd.Timestamp.combine(
         local.date(), OPEN
     ).tz_localize(IST) + pd.Timedelta(minutes=anchor_offset)
+    if anchor.time() > CLOSE:
+        return None
     return anchor
 
 
@@ -1468,6 +1470,10 @@ class AutonomousIntradayWorker:
                     snapshot["prediction_schedule_status"] = "NOT_FIVE_MINUTE_SLOT"
                     continue
 
+                if prediction_slot.time() >= CLOSE:
+                    snapshot["prediction_schedule_status"] = "SESSION_CLOSE_SNAPSHOT_ONLY"
+                    continue
+
                 # Session-close predictions run only on 5-minute anchors after the
                 # 15-minute opening range completes (09:35..15:25 IST -> 15:30 close).
                 if len(completed) < 3:
@@ -1749,9 +1755,12 @@ class AutonomousIntradayWorker:
                 self.last_tick_key = None
 
         self._ensure_paths(now)
+        session_tick_end = (
+            datetime.combine(now_dt.date(), CLOSE) + timedelta(minutes=2)
+        ).time()
         market_open = (
             is_nse_trading_day(now_dt.date())
-            and OPEN <= now_dt.time() < CLOSE
+            and OPEN <= now_dt.time() < session_tick_end
         )
         if not market_open:
             local_ledger_has_rows = (
@@ -1829,12 +1838,18 @@ class AutonomousIntradayWorker:
         finally:
             self._tick_now_override = None
 
+        capture_slot = all_nse_capture_slot(now, ALL_NSE_CAPTURE_GRACE_MINUTES)
         # Save the compact prediction + contemporaneous actual-price snapshot on
         # every scheduled worker tick. The larger bars and append-only daily
         # ledger remain batched to control Drive writes.
         if self.last_minute_snapshot_rows:
             try:
-                snapshot_result = self._persist_minute_snapshot(now, result)
+                snapshot_time = (
+                    capture_slot
+                    if capture_slot is not None and now_dt.time() >= CLOSE
+                    else now
+                )
+                snapshot_result = self._persist_minute_snapshot(snapshot_time, result)
                 result["minute_snapshot"] = snapshot_result
                 if snapshot_result.get("status") != "OK":
                     result["status"] = "PERSISTENCE_ERROR"
@@ -1850,7 +1865,6 @@ class AutonomousIntradayWorker:
         # official NSE equity universe only on five-minute session anchors.
         # All quote-observation timestamps remain the actual collection times.
         # A tick that arrives a few minutes late still fills its anchor slot.
-        capture_slot = all_nse_capture_slot(now, ALL_NSE_CAPTURE_GRACE_MINUTES)
         if capture_slot is not None:
             try:
                 if ALL_NSE_CAPTURE_WORKERS > 1:
@@ -1926,7 +1940,12 @@ class AutonomousIntradayWorker:
         # batch to Drive in this same request instead of relying on a later request
         # that may be routed to a cold instance with no local ledger.
         final_minute_start = time(CLOSE.hour, max(0, CLOSE.minute - 1))
-        final_session_tick = final_minute_start <= now_dt.time() < CLOSE
+        session_tick_end = (
+            datetime.combine(now_dt.date(), CLOSE) + timedelta(minutes=2)
+        ).time()
+        final_session_tick = final_minute_start <= now_dt.time() < session_tick_end
+        if now_dt.time() >= CLOSE:
+            result["close_bar_finalize"] = self._finalize_session_close_bars(now)
         should_flush = (
             self.cycle_count % self.flush_every == 0
             or result["status"] in {"ERROR", "PARTIAL", "PERSISTENCE_ERROR"}
