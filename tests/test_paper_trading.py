@@ -1234,6 +1234,10 @@ def test_render_paper_trading_displays_intraday_slot_prediction_table(tmp_path, 
 
     class _ColumnConfig:
         @staticmethod
+        def TextColumn(*args, **kwargs):
+            return ("TextColumn", args, kwargs)
+
+        @staticmethod
         def NumberColumn(*args, **kwargs):
             return ("NumberColumn", args, kwargs)
 
