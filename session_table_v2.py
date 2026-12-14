@@ -38,10 +38,16 @@ class Policy:
     note: str = ""
 
     @staticmethod
-    def from_bundle(bundle: dict) -> "Policy":
+    def from_bundle(bundle: dict, minutes_ahead: int | None = None) -> "Policy":
         thr = bundle.get("thresholds") or {}
+        if "by_horizon" in thr:
+            from pretrain_pipeline import HORIZON_HEADS
+
+            steps = minutes_ahead / 5 if minutes_ahead is not None else 0
+            bucket = next((lo for lo, hi in HORIZON_HEADS if lo <= steps <= hi), None)
+            thr = thr["by_horizon"].get(bucket, {})
         gate_ok = str(bundle.get("gate")) == "PASS"
-        ok = gate_ok and thr.get("buy_p") is not None
+        ok = gate_ok and thr.get("buy_p") is not None and thr.get("sell_p") is not None
         return Policy(thr.get("buy_p"), thr.get("sell_p"), thr.get("min_edge"), ok,
                       "" if ok else ("GATE_FAIL" if not gate_ok else "NO_THRESHOLD"))
 
@@ -55,6 +61,46 @@ def signal_for(p: float, er: float, policy: Policy) -> str:
     if p <= policy.sell_p and er < -edge:
         return "SELL"
     return "HOLD"
+
+
+def horizon_signal(
+    bundle: dict, p: float, er: float, minutes_ahead: int, *, execution_allowed: bool,
+) -> dict[str, Any]:
+    """Describe the forecast direction and independently verify executable edge."""
+    from paper_trading import evaluate_friction_entry_filter
+
+    calibration = bundle.get("calibration") or {}
+    neutral = float(calibration.get("advisory_neutral_p", 0.5))
+    advisory_p = p
+    advisory = "HOLD"
+    if np.isfinite(p) and np.isfinite(er):
+        up_odds = p * (1 - neutral)
+        down_odds = (1 - p) * neutral
+        advisory_p = up_odds / (up_odds + down_odds)
+        if p > neutral and er > 0:
+            advisory = "BUY"
+        elif p < neutral and er < 0:
+            advisory = "SELL"
+    policy = Policy.from_bundle(bundle, minutes_ahead)
+    proposed = signal_for(p, er, policy)
+    side = proposed if proposed != "HOLD" else advisory
+    friction = evaluate_friction_entry_filter(er, side=side) if side != "HOLD" else None
+    gate = policy.note or "PROBABILITY_THRESHOLD"
+    if not execution_allowed:
+        gate = "GATE_FAIL"
+    elif not policy.note and friction is not None and (
+        not friction["passed"] or friction["net_expected_return"] <= 0
+    ):
+        gate = "INSUFFICIENT_EDGE_FOR_COST"
+    elif proposed != "HOLD" and friction is not None:
+        gate = "PASS"
+    return {
+        "signal": proposed if gate == "PASS" else "HOLD",
+        "advisory_signal": advisory,
+        "advisory_probability_up": advisory_p,
+        "execution_gate": gate,
+        "net_expected_return": friction["net_expected_return"] if friction is not None else None,
+    }
 
 
 def grid_slots(session_day: Any) -> list[pd.Timestamp]:

@@ -40,13 +40,14 @@ def latest_completed_bar_status(
     frame: pd.DataFrame | None,
     now: Any = None,
     *,
+    bar_minutes: int = 1,
     max_age_seconds: int = MAX_LIVE_BAR_AGE_SECONDS,
     require_current_session: bool = True,
 ) -> dict[str, Any]:
     """Check that the latest completed bar is from today and sufficiently fresh.
 
-    Naive timestamps are interpreted as India Standard Time. The timestamp at
-    the current minute is excluded because that candle may still be forming.
+    Naive timestamps are interpreted as India Standard Time. The index holds
+    opening timestamps, and a bar is complete at its opening time plus its interval.
     """
     now_ts = pd.Timestamp.now(tz=IST) if now is None else pd.Timestamp(now)
     now_ts = now_ts.tz_localize(IST) if now_ts.tzinfo is None else now_ts.tz_convert(IST)
@@ -67,16 +68,22 @@ def latest_completed_bar_status(
             "reason": f"Cannot normalize benchmark timestamps: {type(exc).__name__}: {exc}",
         }
 
-    completed = idx[idx < now_ts.floor("min")]
+    if bar_minutes <= 0:
+        raise ValueError("bar_minutes must be positive")
+    duration = pd.Timedelta(minutes=bar_minutes)
+    completed = idx[idx + duration <= now_ts]
     if completed.empty:
         return {"ok": False, "status": "WAITING_FOR_BAR", "reason": "No completed benchmark candle is available."}
 
     latest = pd.Timestamp(completed.max())
+    # Allow one full interval for the current bar to form. Preserve the
+    # existing age report and freshness window for one-minute consumers.
     age_seconds = max(0.0, float((now_ts - latest).total_seconds()))
+    max_start_age = max_age_seconds + int(duration.total_seconds()) - 60
     base = {
         "latest_candle_ist": latest.isoformat(),
         "age_seconds": age_seconds,
-        "max_age_seconds": int(max_age_seconds),
+        "max_age_seconds": int(max_start_age),
     }
 
     if require_current_session and latest.date() != now_ts.date():
@@ -86,12 +93,12 @@ def latest_completed_bar_status(
             "status": "STALE_SESSION",
             "reason": f"Benchmark candle is from {latest.date()}, not the current session {now_ts.date()}.",
         }
-    if age_seconds > max_age_seconds:
+    if age_seconds > max_start_age:
         return {
             **base,
             "ok": False,
             "status": "STALE",
-            "reason": f"Latest benchmark candle is {age_seconds / 60:.1f} minutes old; maximum allowed is {max_age_seconds / 60:.1f} minutes.",
+            "reason": f"Latest benchmark candle is {age_seconds / 60:.1f} minutes old; maximum allowed is {max_start_age / 60:.1f} minutes.",
         }
 
     return {**base, "ok": True, "status": "PASS", "reason": None}

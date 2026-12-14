@@ -296,7 +296,32 @@ def _select_rows(X: pd.DataFrame | np.ndarray, mask: np.ndarray) -> pd.DataFrame
     return X.loc[mask] if hasattr(X, "loc") else X[mask]
 
 
+HORIZON_HEADS = ((1, 3), (4, 12), (13, 75))
+
+
 def fit_models(X: pd.DataFrame, y: np.ndarray, fr: np.ndarray, w: np.ndarray, seed: int,
+               zt: np.ndarray | None = None, scale_col: str = "exp_move_to_close") -> dict:
+    if scale_col != "exp_move_h" or "k_steps" not in X:
+        return _fit_model_pair(X, y, fr, w, seed, zt, scale_col)
+
+    steps = X["k_steps"].to_numpy()
+    heads = {}
+    for lo, hi in HORIZON_HEADS:
+        mask = (steps >= lo) & (steps <= hi)
+        if not mask.any():
+            continue
+        if np.unique(y[mask]).size < 2 or (zt is not None and not np.isfinite(zt[mask]).any()):
+            raise ValueError(f"Cannot train horizon {lo * 5}–{hi * 5}m with degenerate targets")
+        heads[lo] = _fit_model_pair(
+            X.loc[mask], y[mask], fr[mask], w[mask], seed,
+            zt[mask] if zt is not None else None, scale_col,
+        )
+    if not heads:
+        raise ValueError("No valid horizon training rows")
+    return {"horizon_heads": heads}
+
+
+def _fit_model_pair(X: pd.DataFrame, y: np.ndarray, fr: np.ndarray, w: np.ndarray, seed: int,
                zt: np.ndarray | None = None, scale_col: str = "exp_move_to_close") -> dict:
     """Fit the classifier pair and the return pair. With ``zt`` (z-score target) the regressors learn the standardised
     move and serving multiplies by ``exp_move_to_close``; without it they learn the raw return as before."""
@@ -398,6 +423,16 @@ def apply_shrink(spec: dict | None, z_hat: np.ndarray, k_steps: np.ndarray | Non
 
 def predict_components(m: dict, X: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """(classifier probability, expected return, z_hat). z_hat is NaN unless the model is a z-score model."""
+    if "horizon_heads" in m:
+        steps = X["k_steps"].to_numpy()
+        p, er, z = (np.full(len(X), np.nan) for _ in range(3))
+        for lo, hi in HORIZON_HEADS:
+            mask = (steps >= lo) & (steps <= hi)
+            if mask.any() and lo in m["horizon_heads"]:
+                p[mask], er[mask], z[mask] = predict_components(m["horizon_heads"][lo], X.loc[mask])
+        z = apply_shrink(m.get("return_shrink"), z, steps)
+        scale = X["exp_move_h"].to_numpy(float)
+        return p, np.where(np.isfinite(z), z * scale, er), z
     b = m["blend"]
     cw, rw = b["classifier_hgb_weight"], b["regressor_hgb_weight"]
     p = cw * m["classifier_hgb"].predict_proba(X)[:, 1] + (1 - cw) * m["classifier_logistic"].predict_proba(X)[:, 1]
@@ -674,13 +709,40 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
     # Probability calibration on out-of-fold predictions only. The weighted, class-balanced models are
     # overconfident; thresholds and the served `probability_up` must both be on the calibrated scale.
     cal = fit_calibration(oof["p"].to_numpy(), oof["y"].to_numpy(), "platt" if zmode else "isotonic")   # repo spec format
+    if hm_arr is not None:
+        # Keep outcome probabilities calibrated. The advisory signal is
+        # centered on the calibrated response to neutral classifier and return inputs.
+        neutral = apply_stacker(stacker, np.array([0.5]), np.array([0.0]))
+        cal["advisory_neutral_p"] = float(calibrate(neutral, cal)[0])
     oof["p"] = calibrate(oof["p"].to_numpy(), cal)
 
     long_only = getattr(a, "long_only", False)
     ue = getattr(a, "use_edge", True)
-    thr = choose_threshold(oof["p"].to_numpy(), oof["er"].to_numpy(), oof["fr"].to_numpy(),
-                           oof["sid"].to_numpy(), a.cost, a.min_trades_cv, a.min_trade_sessions_cv,
-                           ue, long_only)
+    cost = a.cost
+    if hm_arr is not None:
+        from paper_trading import estimate_round_trip_friction_bps
+
+        cost = max(cost, estimate_round_trip_friction_bps("INTRADAY", 20_000.0)["break_even_return"])
+        ue = True
+    groups = HORIZON_HEADS if hm_arr is not None else ((1, 75),)
+    cv_steps = oof["ks"].to_numpy() if hm_arr is not None else np.ones(len(oof))
+    thr = {}
+    for lo, hi in groups:
+        f = oof.loc[(cv_steps >= lo) & (cv_steps <= hi)]
+        result = choose_threshold(
+            f["p"].to_numpy(), f["er"].to_numpy(), f["fr"].to_numpy(),
+            f["sid"].to_numpy(), cost, a.min_trades_cv, a.min_trade_sessions_cv, ue, long_only,
+        )
+        if result is not None:
+            thr[lo] = result
+
+    def apply_thresholds(p, er, fr, steps):
+        net = np.full(len(p), np.nan)
+        for lo, hi in groups:
+            if lo in thr:
+                mask = (steps >= lo) & (steps <= hi)
+                net[mask] = signal_net(p[mask], er[mask], fr[mask], thr[lo]["t_buy"], cost, ue, long_only)
+        return net
 
     # Frozen chain on the untouched holdout: models fit on CV sessions only.
     cv_tr_idx = sample_idx(np.flatnonzero(cv_mask))
@@ -711,23 +773,26 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
            "holdout_return_ic": session_ic(erh, fh, sh),
            "holdout_sign_agreement": float(np.mean(np.sign(ph - 0.5) == np.sign(erh))),
            "holdout_p_range": [float(np.min(ph)), float(np.max(ph))],
-           "cost_assumed": a.cost, "cv_threshold": thr}
+           "cost_assumed": cost, "cv_threshold": thr if hm_arr is not None else thr.get(1)}
     gate = {"auc_lower_gt_0.5": bool(np.isfinite(res["holdout_auc"]["lower"]) and res["holdout_auc"]["lower"] > 0.5)}
     net = np.full(len(ph), np.nan)
-    if thr is None:
+    if not thr:
         res["holdout_trading"] = None
         gate.update({"net_expectancy_lower_gt_0": False, "min_trades": False, "trade_sessions": False, "cv_fold_stability": False})
     else:
-        net = signal_net(ph, erh, fh, thr["t_buy"], a.cost, ue, long_only)
+        holdout_steps = ks_arr[ho_idx] if hm_arr is not None else np.ones(len(ph))
+        net = apply_thresholds(ph, erh, fh, holdout_steps)
         st = _cluster_stat(net, sh)
         taken = ~np.isnan(net)
         res["holdout_trading"] = {**st, "mean_net_bps": st["mean"] * 1e4, "lower_net_bps": st["lower"] * 1e4, "se_bps": st["se"] * 1e4,
                                   "coverage": float(taken.mean()),
-                                  "gross_hit_rate": float(((net[taken] + a.cost) > 0).mean()) if taken.any() else None}
+                                  "gross_hit_rate": float(((net[taken] + cost) > 0).mean()) if taken.any() else None}
         pos = []
         for k in sorted(oof["fold"].unique()):
-            f = oof[oof["fold"] == k]
-            s_ = _cluster_stat(signal_net(f["p"].to_numpy(), f["er"].to_numpy(), f["fr"].to_numpy(), thr["t_buy"], a.cost, ue, long_only), f["sid"].to_numpy())
+            f = oof["fold"].to_numpy() == k
+            fold_net = apply_thresholds(oof["p"].to_numpy()[f], oof["er"].to_numpy()[f],
+                                        oof["fr"].to_numpy()[f], cv_steps[f])
+            s_ = _cluster_stat(fold_net, oof["sid"].to_numpy()[f])
             pos.append(bool(np.isfinite(s_["mean"]) and s_["mean"] > 0))
         res["cv_folds_positive"] = f"{sum(pos)}/{len(pos)}"
         gate["net_expectancy_lower_gt_0"] = bool(np.isfinite(st["lower"]) and st["lower"] > 0)
@@ -736,10 +801,29 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
         gate["cv_fold_stability"] = (sum(pos) / len(pos)) >= 0.6
     # Keep the default symmetric search. Use the serving adapter's unreachable
     # SELL threshold for BUY-only candidates (None would disable both sides).
-    buy = thr["t_buy"] if thr else None
-    sell = round(1 - buy, 3) if thr and not long_only else None
-    thresholds = {"buy_p": buy, "sell_p": -0.01 if thr and long_only else sell,
-                  "min_edge": a.cost if ue else None}
+    # The legacy session-close policy has no way to express per-horizon
+    # thresholds. Leave its scalar thresholds inactive for these bundles.
+    buy = thr[1]["t_buy"] if thr and hm_arr is None else None
+    sell = round(1 - buy, 3) if buy is not None and not long_only else None
+    thresholds = {"buy_p": buy, "sell_p": -0.01 if buy is not None and long_only else sell,
+                  "min_edge": cost if ue else None}
+    if hm_arr is not None:
+        thresholds["by_horizon"] = {}
+        res["holdout_trading_by_horizon"] = {}
+        for lo, hi in HORIZON_HEADS:
+            if lo not in thr:
+                continue
+            mask = (ks_arr[ho_idx] >= lo) & (ks_arr[ho_idx] <= hi)
+            stats = _cluster_stat(net[mask], sh[mask])
+            passed = bool(stats["lower"] > 0 and stats["n"] >= a.min_trades_holdout
+                          and stats["sessions"] >= a.min_trade_sessions_holdout)
+            res["holdout_trading_by_horizon"][lo] = {**stats, "passed": passed}
+            t = thr[lo]["t_buy"]
+            if passed:
+                thresholds["by_horizon"][lo] = {
+                    "buy_p": t, "sell_p": -0.01 if long_only else 1 - t, "min_edge": cost,
+                }
+        gate["approved_horizon"] = bool(thresholds["by_horizon"])
     res["by_side"] = {}
     for side, threshold in (("BUY", buy), ("SELL", sell)):
         values = net[(ph >= 0.5) if side == "BUY" else (ph < 0.5)]

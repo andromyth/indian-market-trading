@@ -704,6 +704,9 @@ def extract_prediction_history_from_slots(
                     "horizon_min": h_num,
                     "target_ts": tgt,
                     "signal": fpred.get("signal"),
+                    "advisory_signal": fpred.get("advisory_signal"),
+                    "execution_gate": fpred.get("execution_gate"),
+                    "net_expected_return": fpred.get("net_expected_return"),
                     "probability_up": fpred.get("probability_up_session_close")
                     if fpred.get("probability_up_session_close") is not None
                     else fpred.get("probability_up"),

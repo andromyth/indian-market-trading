@@ -138,7 +138,7 @@ def analyze_directional_context(
 
     context_label, context_score = combined_signal(
         tech_score_value=0.0 if not np.isfinite(technical) else technical,
-        news_score=0.0 if not np.isfinite(news["score"]) else news["score"],
+        news_score=news["score"] if all_news else None,
         market_score=0.0 if not np.isfinite(market_score) else market_score,
         event_risk=event_risk,
         tech_weight=0.45,

@@ -218,7 +218,7 @@ def serving_policy(champion: dict, session_dates: list[str], ledger: pd.DataFram
     for h, st in champion["horizons"].items():
         if lag > max_lag_sessions:
             mode, why = "HOLD", f"STALE: model is {lag} sessions behind the data"
-        elif not st["active"]:
+        elif not st["active"] or st.get("verdict") != "PASS":
             mode, why = "HOLD", f"gate not active (pass_streak={st['pass_streak']}, last verdict {st['verdict']})"
         else:
             ls = live_status(ledger, h)

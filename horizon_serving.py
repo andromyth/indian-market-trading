@@ -47,6 +47,7 @@ def load_horizon_bundle_from_drive(
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
     """Load the first verified ``horizon_model=True`` champion bundle from Google Drive."""
     import daily_cycle as D
+    from nse_trading_calendar import is_nse_trading_day
 
     last_err = "no horizon champion configured"
     for prefix in prefixes:
@@ -63,6 +64,15 @@ def load_horizon_bundle_from_drive(
         if not deploy.get("horizon_model"):
             last_err = f"{prefix}: bundle is to-close only (horizon_model=False)"
             continue
+        try:
+            today = pd.Timestamp.now(tz=IST).normalize()
+            trained = pd.Timestamp(champ["trained_through"], tz=IST)
+            pending = pd.date_range(trained + pd.Timedelta(days=1), today - pd.Timedelta(days=1))
+            dates = [d.date().isoformat() for d in pending if is_nse_trading_day(d.date())]
+            policy = D.serving_policy(champ, dates, D.read_ledger(store))
+            champ = {**champ, "horizon_serving_mode": policy["horizons"]["close"]["mode"]}
+        except Exception:
+            champ = {**champ, "horizon_serving_mode": "HOLD"}
         return champ, deploy, "OK"
     return None, None, last_err
 
@@ -235,7 +245,11 @@ def forecast_slots_with_horizon_bundle(
         if pd.notna(first_open) and float(first_open) > 0:
             open_px_val = float(first_open)
 
-    policy = T.Policy.from_bundle(deploy_bundle)
+    close_policy_meta = ((champion_meta or {}).get("horizons") or {}).get("close") or {}
+    execution_allowed = (
+        (champion_meta or {}).get("horizon_serving_mode") == "LIVE"
+        and bool(close_policy_meta.get("active")) and close_policy_meta.get("verdict") == "PASS"
+    )
     scorer: T.BundleScorer | None = None
     curve: pd.DataFrame | None = None
     origin: pd.Timestamp | None = None
@@ -287,18 +301,20 @@ def forecast_slots_with_horizon_bundle(
             exp_ret = float(c["exp_return"])
             target_px = float(c["target_price"])
             mins_ahead = int(c["minutes_ahead"])
-            sig = T.signal_for(p_up, exp_ret, policy)
-            status_label = f"FORECAST +{mins_ahead}m · {origin:%H:%M}" + (f" · {policy.note}" if policy.note else "")
+            decision = T.horizon_signal(deploy_bundle, p_up, exp_ret, mins_ahead,
+                                        execution_allowed=execution_allowed)
+            status_label = f"FORECAST +{mins_ahead}m · {origin:%H:%M}"
             item["forecast_prediction"] = {
                 "prediction_status": "MODEL_FORECAST",
                 "status_label": status_label,
-                "signal": sig,
+                **decision,
                 "probability_up": p_up,
                 "expected_return": exp_ret,
                 "predicted_price": target_px,
                 "projected_slot_price": target_px,
                 "reference_price": float(price_now),
-                "horizon_minutes": int(item.get("horizon_minutes") or T.horizon_minutes(slot_ts)),
+                "horizon_minutes": mins_ahead,
+                "return_basis": "forecast_origin",
                 "minutes_ahead": mins_ahead,
                 "horizon": f"h{mins_ahead}",
                 "issued_at": origin.isoformat(),
@@ -328,9 +344,11 @@ def forecast_slots_with_horizon_bundle(
             p_up = float(res["p"])
             exp_ret = float(res["er"])
             limited = (not is_open_slot) and (res.get("ready", 1.0) < 0.70)
-            sig = "HOLD" if limited else T.signal_for(p_up, exp_ret, policy)
+            minutes_to_close = T.horizon_minutes(slot_ts)
+            decision = T.horizon_signal(deploy_bundle, p_up, exp_ret, minutes_to_close,
+                                        execution_allowed=execution_allowed and not limited and not is_open_slot)
             base_tag = "OPEN_PRIOR" if is_open_slot else ("REPLAYED_DATA_LIMITED" if limited else "REPLAYED")
-            status_label = base_tag + (f" · {policy.note}" if policy.note and not is_open_slot else "")
+            status_label = base_tag
             close_ts = pd.Timestamp(
                 year=slot_ts.year, month=slot_ts.month, day=slot_ts.day,
                 hour=15, minute=30, tz=IST,
@@ -338,13 +356,14 @@ def forecast_slots_with_horizon_bundle(
             item["forecast_prediction"] = {
                 "prediction_status": "MODEL_FORECAST",
                 "status_label": status_label,
-                "signal": sig,
+                **decision,
                 "probability_up": p_up,
                 "expected_return": exp_ret,
                 "predicted_price": float(base_px) * (1.0 + exp_ret),
                 "reference_price": float(base_px),
                 "horizon_minutes": int(item.get("horizon_minutes") or T.horizon_minutes(slot_ts)),
                 "horizon": "session_close",
+                "return_basis": "slot_price",
                 "issued_at": slot_ts.isoformat(),
                 "forecast_origin_ist": slot_ts.isoformat(),
                 "target_ts": close_ts.isoformat(),

@@ -124,7 +124,7 @@ def backtest(
         tech = technical_score(df.iloc[: i + 1], fast=fast, slow=slow, rsi_period=rsi_period)
         # Backtest intentionally has no look-ahead news input. Current implementation
         # validates the price/risk engine; live news is shown separately in the dashboard.
-        label, score = combined_signal(tech, 0.0, mkt_score, event_risk=0.0)
+        label, score = combined_signal(tech, None, mkt_score, event_risk=0.0)
 
         if position is None and label == "BUY":
             if style == "Intraday" and _session_key(next_row.name) != _session_key(date):
@@ -332,13 +332,13 @@ def run_intraday_session_backtest(
         bars = _to_ist_bars(raw)
         if bars.empty or len(bars) < 55:
             continue
-        bars = add_indicators(bars, fast=20, slow=50, rsi_period=14)
+        bars = add_indicators(bars, fast=20, slow=50, rsi_period=14, intraday=True)
         norm_frames[sym] = bars
         all_dates.update(bars.index.date)
 
     mkt_bars = _to_ist_bars(market_df)
     if not mkt_bars.empty and len(mkt_bars) >= 55:
-        mkt_bars = add_indicators(mkt_bars, fast=20, slow=50, rsi_period=14)
+        mkt_bars = add_indicators(mkt_bars, fast=20, slow=50, rsi_period=14, intraday=True)
     else:
         mkt_bars = pd.DataFrame()
 
@@ -361,7 +361,7 @@ def run_intraday_session_backtest(
         if not mkt_bars.empty:
             mkt_slice = mkt_bars.loc[mkt_bars.index <= dec_ts]
             if len(mkt_slice) >= 55:
-                mkt_score = market_regime_score(mkt_slice, fast=20, slow=50)
+                mkt_score = market_regime_score(mkt_slice, fast=20, slow=50, intraday=True)
 
         candidates: list[dict] = []
         session_has_bars = False
@@ -377,7 +377,7 @@ def run_intraday_session_backtest(
 
             last_dec = dec_bars.iloc[-1]
             tech = technical_score(dec_bars, fast=20, slow=50, rsi_period=14)
-            label, score = combined_signal(tech, 0.0, mkt_score, event_risk=0.0)
+            label, score = combined_signal(tech, None, mkt_score, event_risk=0.0)
 
             if label_gated:
                 if label == "BUY":

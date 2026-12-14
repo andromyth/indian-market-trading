@@ -15,6 +15,8 @@ SLOT_TABLE_COLUMNS = (
     "Slot (IST)",
     "Horizon (min)",
     "Signal",
+    "Advisory",
+    "Execution gate",
     "P(up)",
     "Exp. return (%)",
     "Target close",
@@ -79,7 +81,9 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
         elif not pred and slot.get("carried_prediction"):
             pred = slot["carried_prediction"]
             carried_from = str(slot.get("carried_from_label") or "").strip() or "latest"
-        if forecast_from or carried_from:
+        if forecast_from and pred.get("return_basis") == "forecast_origin":
+            horizon = pd.to_numeric(pred.get("minutes_ahead"), errors="coerce")
+        elif forecast_from or carried_from:
             # Future/projected rows use the slot's own remaining horizon.
             horizon = np.nan
         else:
@@ -107,7 +111,7 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
 
         if forecast_from:
             fc_price = pred_fc_price
-            if pd.notna(fc_price) and float(fc_price) > 0:
+            if pred.get("return_basis") != "forecast_origin" and pd.notna(fc_price) and float(fc_price) > 0:
                 carried_target_close = float(fc_price)
                 base_price = (
                     float(actual_price)
@@ -188,6 +192,8 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
             "Slot (IST)": slot.get("slot_label", "—"),
             "Horizon (min)": float(horizon) if pd.notna(horizon) else np.nan,
             "Signal": str(pred.get("signal") or "—"),
+            "Advisory": str(pred.get("advisory_signal") or "—"),
+            "Execution gate": str(pred.get("execution_gate") or "—"),
             "P(up)": float(prob) * 100.0 if pd.notna(prob) else np.nan,
             # Pre-formatted strings: a formatted NumberColumn renders null as
             # the literal "None" in the current Streamlit grid.
@@ -205,6 +211,8 @@ LIVE_ACTION_TABLE_COLUMNS = (
     "Horizon",
     "Target (IST)",
     "Signal",
+    "Advisory",
+    "Execution gate",
     "P(up)",
     "Exp. return (%)",
     "Predicted (₹)",
@@ -242,6 +250,8 @@ def build_live_action_rows(
                 "Horizon": str(r.get("horizon") or "—"),
                 "Target (IST)": str(r.get("target_ts_ist") or "—"),
                 "Signal": str(r.get("signal") or "—"),
+                "Advisory": r.get("advisory_signal") if pd.notna(r.get("advisory_signal")) else "—",
+                "Execution gate": r.get("execution_gate") if pd.notna(r.get("execution_gate")) else "—",
                 "P(up)": float(prob) * 100.0 if pd.notna(prob) else np.nan,
                 "Exp. return (%)": f"{float(exp_ret) * 100.0:+.2f}%" if pd.notna(exp_ret) else "—",
                 "Predicted (₹)": f"₹{float(pred_px):,.2f}" if pd.notna(pred_px) else "—",

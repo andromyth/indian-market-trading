@@ -188,6 +188,10 @@ def test_batch_vs_live_golden_row_regression():
     assert np.isclose(p_batch, pred_live["probability_up"], atol=1e-12)
     assert pred_live["horizon_minutes"] == 15
     assert pred_live["prediction_horizon"] == "15m"
+    assert pred_live["model_role"] == "market_only_fallback"
+    assert pred_live["target"] == "target_15m"
+    assert np.isnan(pred_live["probability_up_30m"])
+    assert np.isnan(pred_live["probability_down_30m"])
 
     # Also verify 137-feature direct pipeline vs predict() parity with allow_stale_model=True.
     full_row = golden_live.copy()
@@ -201,6 +205,7 @@ def test_batch_vs_live_golden_row_regression():
         allow_stale_model=True,
     )[0]
     assert np.isclose(p_137_direct, pred_137_live["probability_up"], atol=1e-12)
+    assert pred_137_live["probability_up_30m"] == pred_137_live["probability_up"]
 
 
 def test_predict_enforces_freshness_coverage_and_degenerate_guards(monkeypatch):

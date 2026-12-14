@@ -170,7 +170,8 @@ def promote(
         for extra_key in ("forecast_gate", "holdout_zscore_r2"):
             if extra_key in result:
                 horizon[extra_key] = result.get(extra_key)
-    for extra_key in ("holdout_auc_by_horizon", "holdout_calibration_by_horizon", "holdout_return_ic"):
+    for extra_key in ("holdout_auc_by_horizon", "holdout_calibration_by_horizon",
+                      "holdout_trading_by_horizon", "holdout_return_ic"):
         if extra_key in result:
             horizon[extra_key] = result.get(extra_key)
 
