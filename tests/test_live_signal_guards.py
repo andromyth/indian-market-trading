@@ -34,6 +34,15 @@ def test_live_bar_guard_rejects_old_bar():
     assert result["status"] == "STALE"
 
 
+def test_five_minute_open_stamped_bar_waits_until_its_end():
+    start = pd.Timestamp("2026-10-12 12:45:00", tz="Asia/Kolkata")
+    frame = pd.DataFrame({"close": [858.0]}, index=[start])
+    forming = latest_completed_bar_status(frame, start + pd.Timedelta(minutes=4, seconds=59), bar_minutes=5)
+    closed = latest_completed_bar_status(frame, start + pd.Timedelta(minutes=5), bar_minutes=5)
+    assert forming["status"] == "WAITING_FOR_BAR"
+    assert closed["status"] == "PASS"
+
+
 def test_live_bar_guard_rejects_previous_session_even_if_clock_is_wrong():
     now = pd.Timestamp("2026-10-12 12:47:30", tz="Asia/Kolkata")
     frame = pd.DataFrame(

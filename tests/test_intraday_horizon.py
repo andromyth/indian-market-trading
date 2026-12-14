@@ -22,6 +22,34 @@ import slot_curve  # noqa: E402
 from synth_intraday import make_synth  # noqa: E402
 
 
+def test_horizon_heads_learn_opposite_directions_for_the_same_anchor():
+    impulse = np.tile(np.linspace(-1, 1, 40), 3)
+    steps = np.repeat([1, 4, 75], 40)
+    target = impulse * np.repeat([1, -1, -1], 40)
+    X = pd.DataFrame({"impulse": impulse, "k_steps": steps, "exp_move_h": 0.01})
+    model = P.fit_models(X, (target > 0).astype(int), target * 0.01, np.ones(len(X)),
+                         seed=1, zt=target, scale_col="exp_move_h")
+    anchor = pd.DataFrame({"impulse": [1] * 3, "k_steps": [75, 1, 4], "exp_move_h": [0.01] * 3})
+    _, expected, _ = P.predict_components(model, anchor)
+    assert np.sign(expected).tolist() == [-1, 1, -1]
+
+
+def test_horizon_advice_and_execution_use_independent_gates():
+    model = {"gate": "PASS", "calibration": {"advisory_neutral_p": 0.47},
+             "thresholds": {"by_horizon": {1: {"buy_p": 0.60, "sell_p": 0.40, "min_edge": 0.0011}}}}
+    neutral = T.horizon_signal(model, 0.47, 0.0, 15, execution_allowed=True)
+    sub_cost = T.horizon_signal(model, 0.65, 0.002, 15, execution_allowed=True)
+    approved = T.horizon_signal(model, 0.65, 0.005, 15, execution_allowed=True)
+    blocked = T.horizon_signal(model, 0.65, 0.005, 15, execution_allowed=False)
+    no_policy = T.horizon_signal(model, 0.65, 0.005, 20, execution_allowed=True)
+    assert neutral["advisory_probability_up"] == 0.5
+    assert (sub_cost["advisory_signal"], sub_cost["signal"], sub_cost["execution_gate"]) == (
+        "BUY", "HOLD", "INSUFFICIENT_EDGE_FOR_COST")
+    assert approved["signal"] == "BUY"
+    assert blocked["execution_gate"] == "GATE_FAIL"
+    assert no_policy["signal"] == "HOLD"
+
+
 def test_horizon_labels_match_raw_bars_including_open_rows():
     bars, mkt = make_synth(n_sessions=30, n_symbols=2, seed=4)
     ub, _ = P.unify_bars(bars, None, stamp="close")

@@ -8,8 +8,8 @@ own historical 5-minute OHLCV sessions (reusing ``features_5m``) to produce:
 
 1. Direct slot forecasts for elapsed slots that already have observed prices.
 2. Coherent direct multi-horizon forecasts for future 5-minute slots through
-   15:30 IST, predicting the forward intraday price curve, the implied remaining
-   return to the predicted 15:30 close, and directional probability P(up)
+   15:30 IST, predicting each price, cumulative return, and P(up) from the same
+   forecast origin and target,
    conditioned on the latest observed intraday state and each target slot's
    time-of-day / remaining horizon.
 """
@@ -20,9 +20,9 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.linear_model import Ridge
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -214,8 +214,6 @@ def _build_multihorizon_training_table(
                 sqrt_step = float(np.sqrt(step_min))
                 y_path = float(np.clip(np.log(p_j / p_i), -TARGET_LOG_RETURN_CLIP, TARGET_LOG_RETURN_CLIP))
                 y_path_rate = float(np.clip(y_path / sqrt_step, -0.03, 0.03))
-                y_up_from_slot = 1.0 if close_end > p_j else 0.0
-                y_up_to_close = 1.0 if close_end > p_i else 0.0
                 records.append({
                     **feat_dict,
                     "horizon_step_minutes": step_min,
@@ -225,9 +223,6 @@ def _build_multihorizon_training_table(
                     "target_tod_cos": cos_j,
                     "_y_path": y_path,
                     "_y_path_rate": y_path_rate,
-                    "_y_up_from_slot": y_up_from_slot,
-                    "_y_up_to_close": y_up_to_close,
-                    "_is_close_target": j == n_bars - 1,
                     "_session_day": day,
                 })
 
@@ -260,35 +255,9 @@ def _fit_regressor_pair(X: pd.DataFrame, y: np.ndarray) -> tuple[Any, Any]:
     return hgb, ridge
 
 
-def _fit_classifier_pair(X: pd.DataFrame, y: np.ndarray) -> tuple[Any, Any]:
-    hgb = HistGradientBoostingClassifier(
-        max_iter=85,
-        learning_rate=0.05,
-        max_leaf_nodes=24,
-        min_samples_leaf=20,
-        l2_regularization=3.0,
-        random_state=42,
-    )
-    logistic = Pipeline([
-        ("imputer", SimpleImputer(strategy="median")),
-        ("scaler", StandardScaler()),
-        ("model", LogisticRegression(max_iter=1000, C=1.0, solver="saga")),
-    ])
-    hgb.fit(X, y)
-    logistic.fit(X, y)
-    return hgb, logistic
-
-
 def _predict_regressor_pair(pair: tuple[Any, Any], X: pd.DataFrame) -> np.ndarray:
     hgb, ridge = pair
     return 0.55 * np.asarray(hgb.predict(X), dtype=float) + 0.45 * np.asarray(ridge.predict(X), dtype=float)
-
-
-def _predict_classifier_pair(pair: tuple[Any, Any], X: pd.DataFrame) -> np.ndarray:
-    hgb, logistic = pair
-    p_hgb = np.asarray(hgb.predict_proba(X)[:, 1], dtype=float)
-    p_log = np.asarray(logistic.predict_proba(X)[:, 1], dtype=float)
-    return np.clip(0.55 * p_hgb + 0.45 * p_log, 0.01, 0.99)
 
 
 def _signal_from_prediction(
@@ -309,6 +278,7 @@ def forecast_unpredicted_slots(
     slots: list[dict[str, Any]] | None,
     *,
     market_df: pd.DataFrame | None = None,
+    now_ist: Any = None,
     buy_threshold: float = BUY_PROB_THRESHOLD,
     sell_threshold: float = SELL_PROB_THRESHOLD,
 ) -> dict[str, Any]:
@@ -321,7 +291,12 @@ def forecast_unpredicted_slots(
     if not slots:
         return {"status": "NO_SLOTS", "forecast_count": 0}
 
-    merged_5m = merge_slot_actuals_into_5m_history(history_5m, slots)
+    from horizon_serving import ensure_close_stamped_5m
+
+    cut = pd.Timestamp.now(tz=IST) if now_ist is None else pd.Timestamp(now_ist)
+    cut = cut.tz_localize(IST) if cut.tzinfo is None else cut.tz_convert(IST)
+    merged_5m = merge_slot_actuals_into_5m_history(ensure_close_stamped_5m(history_5m), slots)
+    merged_5m = merged_5m.loc[merged_5m.index <= cut]
     if merged_5m.empty:
         return {"status": "INSUFFICIENT_HISTORY", "forecast_count": 0}
 
@@ -343,7 +318,8 @@ def forecast_unpredicted_slots(
 
     mkt = None
     if market_df is not None and not market_df.empty:
-        norm_mkt = normalize_5m_ohlcv(market_df)
+        norm_mkt = ensure_close_stamped_5m(market_df)
+        norm_mkt = norm_mkt.loc[norm_mkt.index <= cut]
         if not norm_mkt.empty:
             mkt = market_features_5m(norm_mkt)
 
@@ -368,21 +344,14 @@ def forecast_unpredicted_slots(
     #    so short horizons stay naturally scaled while preserving full non-linearity.
     path_pair = _fit_regressor_pair(X_train, train_df["_y_path_rate"].to_numpy(dtype=float))
 
-    # 2. Intraday slot classifier: predicts P(Close[15:30] > Close[s]) for s < 15:30.
-    slot_mask = train_df["target_minutes_to_close"].to_numpy(dtype=float) > 0
-    y_up_slot = train_df.loc[slot_mask, "_y_up_from_slot"].to_numpy(dtype=int)
-    if int(slot_mask.sum()) < 50 or len(np.unique(y_up_slot)) < 2:
-        return {"status": "DEGENERATE_TARGETS", "forecast_count": 0}
-    slot_clf_pair = _fit_classifier_pair(X_train.loc[slot_mask], y_up_slot)
+    # The fallback estimates one origin-to-target log move. Under a symmetric
+    # residual model, the implied probability and price use that same move.
+    from scipy.special import ndtr
 
-    # 3. Close classifier: predicts P(Close[15:30] > Close[t_i]) for lagging
-    #    direct rows and the final 15:30 close slot.
-    close_mask = train_df["_is_close_target"].to_numpy(dtype=bool)
-    y_up_close = train_df.loc[close_mask, "_y_up_to_close"].to_numpy(dtype=int)
-    if int(close_mask.sum()) >= 50 and len(np.unique(y_up_close)) >= 2:
-        close_clf_pair = _fit_classifier_pair(X_train.loc[close_mask], y_up_close)
-    else:
-        close_clf_pair = slot_clf_pair
+    residual = train_df["_y_path_rate"].to_numpy(float) - _predict_regressor_pair(path_pair, X_train)
+    residual_scale = float(np.std(residual, ddof=1))
+    if not np.isfinite(residual_scale) or residual_scale <= 0:
+        return {"status": "DEGENERATE_TARGETS", "forecast_count": 0}
 
     today_bars = merged_5m.loc[merged_5m.index.date == session_date]
     if today_bars.empty:
@@ -415,20 +384,6 @@ def forecast_unpredicted_slots(
             for col in usable_cols
         }
 
-    # First evaluate the anchor's predicted 15:30 close so every future slot's
-    # remaining return is coherent with its own projected spot price.
-    close_ts = anchor_ts.normalize() + pd.Timedelta(hours=15, minutes=30)
-    anchor_close_df = pd.DataFrame([_make_row(anchor_ts, close_ts)], columns=usable_cols)
-    anchor_close_sqrt = float(anchor_close_df["sqrt_horizon_step_minutes"].iloc[0])
-    anchor_close_log = float(
-        np.clip(
-            _predict_regressor_pair(path_pair, anchor_close_df)[0] * anchor_close_sqrt,
-            -TARGET_LOG_RETURN_CLIP,
-            TARGET_LOG_RETURN_CLIP,
-        )
-    )
-    anchor_target_close = anchor_price * float(np.exp(anchor_close_log))
-
     inference_rows: list[dict[str, Any]] = []
     meta_rows: list[dict[str, Any]] = []
     for item in target_slots:
@@ -441,22 +396,21 @@ def forecast_unpredicted_slots(
             state_ts = slot_ts
             state_price = float(actual_val)
             target_ts = slot_ts.normalize() + pd.Timedelta(hours=15, minutes=30)
-            mtc_slot, _, _ = _tod_features(slot_ts)
             is_direct_lagging = True
         else:
             state_ts = anchor_ts
             state_price = anchor_price
             target_ts = slot_ts
-            mtc_slot, _, _ = _tod_features(slot_ts)
             is_direct_lagging = False
 
-        if state_ts not in base_features.index:
+        if state_ts not in base_features.index or target_ts <= state_ts:
             continue
         inference_rows.append(_make_row(state_ts, target_ts))
         meta_rows.append({
             "slot_item": item,
             "state_price": state_price,
-            "mtc_slot": mtc_slot,
+            "origin": state_ts,
+            "target": target_ts,
             "is_direct_lagging": is_direct_lagging,
             "source_label": slot_ts.strftime("%H:%M IST") if is_direct_lagging else anchor_label,
         })
@@ -465,48 +419,36 @@ def forecast_unpredicted_slots(
         return {"status": "NO_INFERENCE_ROWS", "forecast_count": 0}
 
     X_pred = pd.DataFrame(inference_rows, columns=usable_cols)
-    pred_path_log = _predict_regressor_pair(path_pair, X_pred) * X_pred["sqrt_horizon_step_minutes"].to_numpy(dtype=float)
-    pred_slot_prob = _predict_classifier_pair(slot_clf_pair, X_pred)
-    pred_close_prob = _predict_classifier_pair(close_clf_pair, X_pred)
+    path_rate = _predict_regressor_pair(path_pair, X_pred)
+    pred_path_log = path_rate * X_pred["sqrt_horizon_step_minutes"].to_numpy(dtype=float)
+    probabilities = np.clip(ndtr(path_rate / residual_scale), 0.01, 0.99)
 
     forecast_count = 0
     for idx, meta in enumerate(meta_rows):
         item = meta["slot_item"]
         state_price = meta["state_price"]
-        mtc_slot = meta["mtc_slot"]
         path_ret = float(np.expm1(np.clip(pred_path_log[idx], -TARGET_LOG_RETURN_CLIP, TARGET_LOG_RETURN_CLIP)))
-
-        if meta["is_direct_lagging"]:
-            target_close = state_price * (1.0 + path_ret)
-            projected_spot = state_price
-            exp_ret = path_ret
-            p_up = float(pred_close_prob[idx])
-        elif mtc_slot <= 0:
-            target_close = state_price * (1.0 + path_ret)
-            projected_spot = target_close
-            exp_ret = 0.0
-            p_up = float(pred_close_prob[idx])
-        else:
-            projected_spot = state_price * (1.0 + path_ret)
-            target_close = anchor_target_close
-            exp_ret = (target_close / projected_spot) - 1.0 if projected_spot > 0 else 0.0
-            p_up = float(pred_slot_prob[idx])
-
-        signal = _signal_from_prediction(
-            p_up,
-            exp_ret if (mtc_slot > 0 or meta["is_direct_lagging"]) else path_ret,
-            buy_threshold=buy_threshold,
-            sell_threshold=sell_threshold,
-        )
+        p_up = float(probabilities[idx])
+        target_price = state_price * (1.0 + path_ret)
+        minutes = int((meta["target"] - meta["origin"]).total_seconds() // 60)
+        lagging = meta["is_direct_lagging"]
+        advisory = _signal_from_prediction(p_up, path_ret, buy_threshold, sell_threshold)
         item["forecast_prediction"] = {
             "prediction_status": "MODEL_FORECAST",
-            "signal": signal,
+            "signal": "HOLD",
+            "advisory_signal": advisory,
+            "execution_gate": "GATE_FAIL",
             "probability_up": p_up,
-            "expected_return": exp_ret,
-            "predicted_price": target_close,
-            "projected_slot_price": projected_spot,
+            "expected_return": path_ret,
+            "predicted_price": target_price,
+            "projected_slot_price": state_price if lagging else target_price,
             "reference_price": state_price,
-            "horizon_minutes": int(round(mtc_slot)),
+            "horizon_minutes": minutes,
+            "minutes_ahead": minutes,
+            "horizon": "session_close" if lagging else f"h{minutes}",
+            "issued_at": meta["origin"].isoformat(),
+            "target_ts": meta["target"].isoformat(),
+            "return_basis": "slot_price" if lagging else "forecast_origin",
             "model_family": "direct_multihorizon_5m_hgb_ridge",
         }
         item["forecast_from_label"] = meta["source_label"]

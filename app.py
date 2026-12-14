@@ -59,6 +59,7 @@ from intraday_slot_forecast import (
     normalize_5m_ohlcv,
 )
 from horizon_serving import (
+    ensure_close_stamped_5m,
     forecast_slots_with_horizon_bundle,
     load_horizon_bundle_from_drive,
 )
@@ -889,7 +890,7 @@ def _cached_symbol_5m_archive(canonical_symbol: str) -> pd.DataFrame:
     if not drive_df.empty:
         parts.append(drive_df)
     try:
-        recent_df = normalize_5m_ohlcv(get_historical(f"{sym}.NS", period="60d", interval="5m"))
+        recent_df = ensure_close_stamped_5m(get_historical(f"{sym}.NS", period="60d", interval="5m"))
         if not recent_df.empty:
             parts.append(recent_df)
     except Exception:
@@ -916,7 +917,7 @@ def _cached_nifty_5m_archive() -> pd.DataFrame:
     if not drive_df.empty:
         parts.append(drive_df)
     try:
-        recent_df = normalize_5m_ohlcv(get_historical("^NSEI", period="60d", interval="5m"))
+        recent_df = ensure_close_stamped_5m(get_historical("^NSEI", period="60d", interval="5m"))
         if not recent_df.empty:
             parts.append(recent_df)
     except Exception:
@@ -932,7 +933,7 @@ def _cached_live_5m_recent(ticker: str, refresh_revision: int = 0) -> pd.DataFra
     """Fetch fresh 5-minute intraday bars (short 60s TTL) so today's bars stay current."""
     del refresh_revision
     try:
-        return normalize_5m_ohlcv(
+        return ensure_close_stamped_5m(
             get_historical(ticker, period="5d", interval="5m", force_refresh=True)
         )
     except Exception:
@@ -1328,6 +1329,7 @@ def _cached_all_nse_session_close_predictions(
                 symbol_5m,
                 slots,
                 market_df=nifty_5m if not nifty_5m.empty else None,
+                now_ist=now_ist,
             )
             if horizon_bundle is None:
                 fallback_meta["horizon_bundle_reason"] = hz_reason
@@ -1873,6 +1875,7 @@ def _cached_live_market_context(benchmark_symbol: str) -> pd.DataFrame:
         return latest_completed_bar_status(
             frame,
             now,
+            bar_minutes=int(frame.attrs.get("bar_interval_minutes", 1)),
             max_age_seconds=5 * 60,
             require_current_session=True,
         )
@@ -2307,12 +2310,13 @@ def _auto_watch_intraday(symbol: str) -> dict:
 
     # Never call a delayed archive a live feed. A completed candle older than
     # five minutes is stale during regular trading hours and cannot issue a signal.
-    completed = frame.loc[frame.index < now.floor("min")].copy()
+    duration = pd.Timedelta(minutes=int(raw.attrs.get("bar_interval_minutes", 1)))
+    completed = frame.loc[frame.index + duration <= now].copy()
     if completed.empty:
         return {"status": "WAITING_FOR_BAR", "reason": "Waiting for first completed one-minute candle."}
     latest_ts = pd.Timestamp(completed.index[-1])
     age_seconds = max(0.0, (now - latest_ts).total_seconds())
-    if age_seconds > 5 * 60:
+    if age_seconds > 4 * 60 + duration.total_seconds():
         return {
             "status": "STALE",
             "reason": f"Latest candle is {age_seconds / 60:.1f} minutes old.",
@@ -2336,6 +2340,7 @@ def _auto_watch_intraday(symbol: str) -> dict:
         market_freshness = latest_completed_bar_status(
             market_frame,
             now,
+            bar_minutes=int(market_frame.attrs.get("bar_interval_minutes", 1)),
             max_age_seconds=5 * 60,
             require_current_session=True,
         )
@@ -2492,7 +2497,8 @@ def _cached_paper_trading_snapshot(
         frame = frame.sort_index()
         frame = frame[~frame.index.duplicated(keep="last")]
         now = pd.Timestamp.now(tz="Asia/Kolkata")
-        completed = frame.loc[frame.index < now.floor("min")].copy()
+        bar_minutes = int(raw.attrs.get("bar_interval_minutes", 1))
+        completed = frame.loc[frame.index + pd.Timedelta(minutes=bar_minutes) <= now].copy()
         if completed.empty:
             return {
                 "symbol": root,
@@ -2513,6 +2519,7 @@ def _cached_paper_trading_snapshot(
         price_guard = latest_completed_bar_status(
             completed,
             now,
+            bar_minutes=bar_minutes,
             max_age_seconds=5 * 60,
             require_current_session=True,
         )
@@ -2560,6 +2567,7 @@ def _cached_paper_trading_snapshot(
         market_guard = latest_completed_bar_status(
             market_frame,
             now,
+            bar_minutes=int(market_frame.attrs.get("bar_interval_minutes", 1)),
             max_age_seconds=5 * 60,
             require_current_session=True,
         )
@@ -3652,7 +3660,7 @@ if analysis_view == "Historical Replay":
                         mkt_hist = benchmark_df[benchmark_df.index <= decision_ts] if not benchmark_df.empty else benchmark_df
                         t_score = delivery_parts["t_score"]
                         m_score = delivery_parts["m_score"]
-                        n_score = news_metrics(all_hist_news)["score"] if all_hist_news else 0.0
+                        n_score = news_metrics(all_hist_news)["score"] if all_hist_news else None
                         ev_risk = event_risk_score(hist_news, hist_ann)
                         label, combined = combined_signal(t_score, n_score, m_score, ev_risk, tech_weight, news_weight, market_weight)
                         entry_info = _entry_exit_metrics(hist_daily, decision_ts, "Delivery", int(replay_horizon))
@@ -4376,7 +4384,7 @@ for rec in live_records:
         continue
 
     label, combined = combined_signal(
-        t_score, live_news_score, m_score, event_risk,
+        t_score, live_news_score if matched_news or announcements else None, m_score, event_risk,
         tech_weight, news_weight, market_weight,
     )
     last = df.iloc[-1]

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from intraday_slot_forecast import IST, forecast_unpredicted_slots
 from slot_table import build_slot_table_rows
@@ -78,7 +79,7 @@ def test_forecast_unpredicted_slots_produces_distinct_nonlinear_future_predictio
             }
         slots.append(item)
 
-    result = forecast_unpredicted_slots(hist, slots)
+    result = forecast_unpredicted_slots(hist, slots, now_ist=close_ts - pd.Timedelta(minutes=85))
     assert result["status"] == "OK"
     assert result["forecast_count"] == 19
     assert result["anchor_label"] == "14:05 IST"
@@ -99,7 +100,12 @@ def test_forecast_unpredicted_slots_produces_distinct_nonlinear_future_predictio
     assert forecast_rows.iloc[0]["Status"] == "FORECAST · 14:00 IST"
     assert forecast_rows.iloc[1]["Status"] == "FORECAST · 14:05 IST"
     assert forecast_rows.iloc[2]["Status"] == "FORECAST · 14:05 IST"
-    assert forecast_rows.iloc[-1]["Exp. return (%)"] == "+0.00%"
+    for slot in future_slots:
+        prediction = slot["forecast_prediction"]
+        p_up, ret = prediction["probability_up"], prediction["expected_return"]
+        assert (p_up - 0.5) * ret >= 0
+        assert prediction["signal"] == "HOLD"
+        assert prediction["predicted_price"] == pytest.approx(prediction["reference_price"] * (1 + ret))
 
     chart = build_slot_trajectory_chart(slots)
     assert chart is not None

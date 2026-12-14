@@ -162,7 +162,9 @@ def run_batch_intraday_audit(
                 symbol = item["symbol"]
                 full_df = data[symbol]
                 ml = preds[idx]
-                horizon_min = int(ml.get("horizon_minutes") or 30)
+                if not ml.get("horizon_minutes") or not ml.get("target"):
+                    continue
+                horizon_min = int(ml["horizon_minutes"])
                 entry = _entry_exit_metrics(item["price_df"], ts, "Intraday", horizon_min)
                 outcome = actual_outcome(full_df, ts, ml["signal"], "Intraday", horizon_min, entry)
                 actual_binary = _actual_binary(outcome)
@@ -183,7 +185,11 @@ def run_batch_intraday_audit(
                     "timestamp": ts,
                     "symbol": symbol,
                     "prediction": ml["signal"],
-                    "probability_up_30m": probability,
+                    "probability_up": probability,
+                    "probability_up_30m": ml.get("probability_up_30m", np.nan),
+                    "horizon_minutes": horizon_min,
+                    "model_role": ml["model_role"],
+                    "target": ml["target"],
                     "model_probability_confidence": ml["confidence"],
                     "data_readiness": readiness,
                     # A prediction-vs-actual result is valid whenever the future

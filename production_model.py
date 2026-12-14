@@ -527,6 +527,8 @@ def build_feature_rows(items: list[dict[str, Any]]) -> pd.DataFrame:
     matched_news, announcements, event_risk, and optional fo dict.
     """
     rows: list[dict[str, Any]] = []
+    session_rows: list[dict[str, Any]] = []
+    session_features = bool(_load_market_only_manifest().get("session_reset_features"))
     for item in items:
         price_df = _normalize_price_frame(item["price_df"])
         if price_df.empty:
@@ -537,6 +539,18 @@ def build_feature_rows(items: list[dict[str, Any]]) -> pd.DataFrame:
         row["relative_ret_1"] = pf["ret_1"] - mf["market_ret_1"] if np.isfinite(pf["ret_1"]) and np.isfinite(mf["market_ret_1"]) else np.nan
         row["relative_ret_6"] = pf["ret_6"] - mf["market_ret_6"] if np.isfinite(pf["ret_6"]) and np.isfinite(mf["market_ret_6"]) else np.nan
         row["relative_ret_12"] = pf["ret_12"] - mf["market_ret_12"] if np.isfinite(pf["ret_12"]) and np.isfinite(mf["market_ret_12"]) else np.nan
+        if session_features:
+            session_day = price_df.index[-1].date()
+            stock_today = price_df.loc[price_df.index.date == session_day]
+            market = _normalize_price_frame(item.get("market_df"))
+            last_stock_bar = price_df.index[-1]
+            market_today = market.loc[(market.index.date == session_day) & (market.index <= last_stock_bar)] if not market.empty else market
+            if not market_today.empty and last_stock_bar - market_today.index[-1] > pd.Timedelta(minutes=5):
+                market_today = market_today.iloc[:0]
+            session_row = {**_price_features(stock_today), **_market_features(market_today)}
+            for bars in (1, 6, 12):
+                session_row[f"relative_ret_{bars}"] = session_row[f"ret_{bars}"] - session_row[f"market_ret_{bars}"]
+            session_rows.append(session_row)
         row["fundamentals_available"] = 0.0
         row["price_market_ready"] = float(all(np.isfinite(row.get(k, np.nan)) for k in ["close","volume","nifty_close"]))
 
@@ -610,6 +624,8 @@ def build_feature_rows(items: list[dict[str, Any]]) -> pd.DataFrame:
         row["_decision_ts"] = str(price_df.index[-1]) if hasattr(price_df.index[-1], "__str__") else ""
         rows.append(row)
 
+    if not rows:
+        return pd.DataFrame(columns=["_symbol", "_decision_ts", *FEATURES])
     _cross_sectional(rows)
     frame = pd.DataFrame(rows)
     # Production training included a second suffixed feature surface. The
@@ -620,7 +636,11 @@ def build_feature_rows(items: list[dict[str, Any]]) -> pd.DataFrame:
         frame[base] = frame[src] if src in frame.columns else np.nan
     for c in FEATURES:
         if c not in frame.columns: frame[c] = np.nan
-    return frame[["_symbol","_decision_ts"] + FEATURES]
+    frame = frame[["_symbol","_decision_ts"] + FEATURES]
+    if session_rows:
+        _cross_sectional(session_rows)
+        frame = pd.concat([frame, pd.DataFrame(session_rows).add_prefix("session_")], axis=1)
+    return frame
 
 
 def audit_input_frame(feature_df: pd.DataFrame) -> dict[str, Any]:
@@ -706,9 +726,9 @@ def predict(
                 "expected_return": np.nan,
                 "signal": "HOLD",
                 "reason": "OPTIONAL_BLOCKS_ABSENT_NO_FALLBACK",
-                "horizon_minutes": 15,
-                "prediction_horizon": "15m",
-                "signal_horizon_end": str(decision_ts + pd.Timedelta(minutes=15)),
+                "horizon_minutes": None,
+                "prediction_horizon": None,
+                "signal_horizon_end": None,
                 "signal_price_reference": _safe_float(row.get("close", np.nan)),
                 "confidence": "LOW",
                 "feature_count": len(FEATURES),
@@ -718,7 +738,7 @@ def predict(
                 "model_role": "none_optional_blocks_absent",
                 "model_age_days": None,
                 "model_family": _MANIFEST.get("model_family"),
-                "target": _MANIFEST.get("target"),
+                "target": None,
                 "positive_class": 1,
                 "positive_class_meaning": "UP",
             })
@@ -731,7 +751,9 @@ def predict(
         clf = bundle["clf"]
         reg = bundle["reg"]
         model_role = str(active_manifest.get("model_role", "market_only_fallback"))
-        horizon_minutes = int(active_manifest.get("horizon_minutes") or 15)
+        horizon_minutes = int(active_manifest["horizon_minutes"])
+        if horizon_minutes <= 0 or not active_manifest.get("target"):
+            raise ValueError("Market-only fallback must declare its forecast horizon and target")
         positive_meaning = f"UP: future {horizon_minutes}-minute return > 0"
         positive_class = 1
     else:
@@ -745,7 +767,11 @@ def predict(
         positive_meaning = contract["positive_class_meaning"]
         positive_class = contract["positive_class"]
 
-    missing = [c for c in active_features if c not in feature_df.columns]
+    if use_fallback and active_manifest.get("session_reset_features"):
+        model_frame = feature_df.filter(regex="^session_").rename(columns=lambda col: col.removeprefix("session_"))
+    else:
+        model_frame = feature_df
+    missing = [c for c in active_features if c not in model_frame.columns]
     if missing:
         raise ValueError(f"Production feature contract missing columns: {missing}")
 
@@ -759,7 +785,7 @@ def predict(
         raise RuntimeError(str(freshness["reason"]))
 
     coverages = [
-        feature_coverage_fraction(feature_df.iloc[[i]], active_features)
+        feature_coverage_fraction(model_frame.iloc[[i]], active_features)
         for i in range(len(feature_df))
     ]
     low_cov = [
@@ -773,7 +799,7 @@ def predict(
             f"Live feature coverage below required {min_feature_coverage:.0%} for {model_role}: {sample}"
         )
 
-    X = feature_df[active_features].copy()
+    X = model_frame[active_features].copy()
     probs = np.clip(clf.predict_proba(X)[:, 1], 0.0, 1.0)
     if check_degenerate:
         deg = check_degenerate_probabilities(
@@ -804,8 +830,8 @@ def predict(
             "probability_up": p,
             "probability_down": float(1.0 - p),
             "probability_up_15m": p if horizon_minutes == 15 else np.nan,
-            "probability_up_30m": p,
-            "probability_down_30m": float(1.0 - p),
+            "probability_up_30m": p if horizon_minutes == 30 else np.nan,
+            "probability_down_30m": float(1.0 - p) if horizon_minutes == 30 else np.nan,
             "expected_return": exp_ret,
             "signal": signal,
             "horizon_minutes": horizon_minutes,

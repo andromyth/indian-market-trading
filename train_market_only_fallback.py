@@ -127,12 +127,16 @@ def _atr_pct_series(df: pd.DataFrame, period: int = 14) -> pd.Series:
     return atr / c.replace(0, np.nan)
 
 
-def compute_market_features_batch(market_df: pd.DataFrame) -> pd.DataFrame:
+def compute_market_features_batch(market_df: pd.DataFrame, *, session_reset: bool = False) -> pd.DataFrame:
     m = market_df.copy().sort_index()
     if m.index.tz is None:
         m.index = m.index.tz_localize(IST)
     else:
         m.index = m.index.tz_convert(IST)
+    if session_reset and not m.empty:
+        return pd.concat(
+            [compute_market_features_batch(day) for _, day in m.groupby(m.index.normalize(), sort=False)]
+        )
     c = pd.to_numeric(m["Close"], errors="coerce")
     out = pd.DataFrame(index=m.index)
     for n in (1, 3, 6, 12):
@@ -147,12 +151,18 @@ def compute_symbol_features_batch(
     market_feats: pd.DataFrame,
     *,
     horizon_bars: int = 3,
+    session_reset: bool = False,
 ) -> pd.DataFrame:
     df = price_df.copy().sort_index()
     if df.index.tz is None:
         df.index = df.index.tz_localize(IST)
     else:
         df.index = df.index.tz_convert(IST)
+    if session_reset and not df.empty:
+        return pd.concat(
+            [compute_symbol_features_batch(symbol, day, market_feats, horizon_bars=horizon_bars)
+             for _, day in df.groupby(df.index.normalize(), sort=False)]
+        )
 
     c = pd.to_numeric(df["Close"], errors="coerce")
     h = pd.to_numeric(df["High"], errors="coerce")
@@ -185,11 +195,13 @@ def compute_symbol_features_batch(
     out["relative_ret_12"] = out["ret_12"] - out["market_ret_12"]
 
     # Same-session 15-minute (3 x 5m bars) forward return target without overnight carry.
-    session_date = pd.Series(out.index.date, index=out.index)
-    future_close = c.shift(-horizon_bars)
-    future_date = session_date.shift(-horizon_bars)
-    same_session = future_date == session_date
+    future_ts = out.index + pd.Timedelta(minutes=5 * horizon_bars)
+    future_close = c.reindex(future_ts).to_numpy()
+    same_session = future_ts.normalize() == out.index.normalize()
     fut_ret = np.where(same_session & (c > 0), future_close / c - 1.0, np.nan)
+    next_open = o.reindex(out.index + pd.Timedelta(minutes=5)).to_numpy()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out["next_open_return_15m"] = np.where(same_session & (next_open > 0), future_close / next_open - 1, np.nan)
     out["future_return_15m"] = fut_ret
     out["target_15m"] = np.where(np.isfinite(fut_ret), (fut_ret > 0).astype(float), np.nan)
     return out
@@ -218,13 +230,21 @@ def train_and_export(
     interval: str = "5m",
     out_dir: Path = MODEL_DIR,
 ) -> dict[str, Any]:
+    if interval != "5m":
+        raise ValueError("The 15-minute fallback requires 5-minute input bars")
     universe = symbols or list(DEFAULT_SYMBOLS)
     tickers = [sym if sym.endswith(".NS") else f"{sym}.NS" for sym in universe]
+    cutoff = pd.Timestamp.now(tz=IST)
     downloaded = _download_5m_batch(["^NSEI"] + tickers, period=period, interval=interval)
+    for key, frame in downloaded.items():
+        index = frame.index.tz_localize(IST) if frame.index.tz is None else frame.index.tz_convert(IST)
+        bars = frame.copy()
+        bars.index = index + pd.Timedelta(minutes=5)
+        downloaded[key] = bars.loc[bars.index <= cutoff]
     market_df = downloaded.get("^NSEI", pd.DataFrame())
     if market_df.empty:
         raise RuntimeError("Failed to download ^NSEI 5m history for market-only training")
-    market_feats = compute_market_features_batch(market_df)
+    market_feats = compute_market_features_batch(market_df, session_reset=True)
 
     frames = []
     used_symbols = []
@@ -232,20 +252,22 @@ def train_and_export(
         df = downloaded.get(ticker, pd.DataFrame())
         if df.empty or len(df) < 100:
             continue
-        frames.append(compute_symbol_features_batch(sym, df, market_feats, horizon_bars=3))
+        frames.append(compute_symbol_features_batch(sym, df, market_feats, horizon_bars=3, session_reset=True))
         used_symbols.append(sym)
 
     if len(frames) < 5:
         raise RuntimeError(f"Insufficient symbols downloaded ({len(frames)}); cannot train market-only fallback")
 
     panel = add_cross_sectional_features(pd.concat(frames, ignore_index=True))
-    panel = panel.dropna(subset=["target_15m", "future_return_15m", "ma50_ratio", "market_rsi14"]).copy()
+    panel = panel.dropna(subset=["target_15m", "future_return_15m", "market_rsi14"]).copy()
     panel = panel.sort_values(["decision_ts", "symbol"]).reset_index(drop=True)
 
     # Chronological 80/20 split with a 3-bar purge gap.
     cut_ts = panel["decision_ts"].quantile(0.80)
     train_df = panel[panel["decision_ts"] < cut_ts].copy()
     test_df = panel[panel["decision_ts"] >= cut_ts + pd.Timedelta(minutes=15)].copy()
+    if train_df["target_15m"].nunique() < 2 or test_df["target_15m"].nunique() < 2:
+        raise RuntimeError("Fallback validation requires both classes in train and chronological holdout")
 
     X_train = train_df[MARKET_ONLY_FEATURES]
     y_train = train_df["target_15m"].astype(int)
@@ -253,7 +275,6 @@ def train_and_export(
 
     X_test = test_df[MARKET_ONLY_FEATURES]
     y_test = test_df["target_15m"].astype(int)
-    r_test = test_df["future_return_15m"].astype(float)
 
     clf = Pipeline([
         ("imputer", SimpleImputer(strategy="median", keep_empty_features=True).set_output(transform="pandas")),
@@ -285,6 +306,26 @@ def train_and_export(
         "holdout_prob_p95": round(float(np.quantile(probs, 0.95)), 6),
         "holdout_exp_return_mean": round(float(np.mean(exp_ret)), 6),
     }
+    from paper_trading import estimate_round_trip_friction_bps
+    from pretrain_pipeline import _cluster_stat, session_auc, signal_net
+
+    cost = estimate_round_trip_friction_bps("INTRADAY", 20_000.0)["break_even_return"]
+    sessions = pd.factorize(test_df["decision_ts"].dt.normalize())[0]
+    auc = session_auc(probs, y_test.to_numpy(), sessions, min_rows=30)
+    net = signal_net(probs, exp_ret, test_df["next_open_return_15m"].to_numpy(),
+                     0.55, cost, use_edge=True)
+    pnl = _cluster_stat(net, sessions)
+    if not (auc["lower"] > 0.5 and pnl["n"] >= 20 and pnl["lower"] > 0):
+        raise RuntimeError(
+            f"Fallback failed chronological validation: session AUC lower={auc['lower']:.4f}, "
+            f"cost-cleared trades={pnl['n']}, net return lower={pnl['lower']:.4%}"
+        )
+    validation_metrics.update({
+        "session_auc_lower": auc["lower"],
+        "next_open_holdout_trades": pnl["n"],
+        "next_open_net_return_lower": pnl["lower"],
+        "round_trip_cost": cost,
+    })
 
     # Refit the validated pipeline on the full recent 60d panel so the shipped
     # artifact's training_end_exclusive reflects the latest observed bar.
@@ -314,6 +355,7 @@ def train_and_export(
         "horizon_minutes": 15,
         "prediction_horizon": "15m",
         "bar_interval_minutes": 5,
+        "session_reset_features": True,
         "feature_count": len(MARKET_ONLY_FEATURES),
         "features": MARKET_ONLY_FEATURES,
         "scaler_named_columns": True,

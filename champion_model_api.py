@@ -239,9 +239,17 @@ def signal_min_edge() -> float | None:
     """Expected-return margin (fraction) a signal must also clear, or None for probability-only signals.
     Only honoured if the capture's _signal is patched (INTEGRATION.md); otherwise train with --no-edge-rule."""
     try:
-        return serving_policy()["horizons"]["close"]["thresholds"].get("min_edge")
+        policy = serving_policy()["horizons"]["close"]
+        trained_edge = (policy.get("thresholds") or {}).get("min_edge")
+        if policy["mode"] != "LIVE":
+            return trained_edge
+
+        from paper_trading import estimate_round_trip_friction_bps
+
+        cost = estimate_round_trip_friction_bps("INTRADAY", 20_000.0)["break_even_return"]
+        return max(cost, float(trained_edge or 0.0))
     except Exception:                                        # noqa: BLE001
-        return None
+        return float("inf")
 
 
 def _norm(df: pd.DataFrame | None) -> pd.DataFrame:

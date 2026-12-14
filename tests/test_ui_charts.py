@@ -298,6 +298,10 @@ def test_render_slot_predictions_table_handles_all_states(monkeypatch):
 
     class _ColumnConfig:
         @staticmethod
+        def TextColumn(*args, **kwargs):
+            return ("TextColumn", args, kwargs)
+
+        @staticmethod
         def NumberColumn(*args, **kwargs):
             return ("NumberColumn", args, kwargs)
 
@@ -401,6 +405,10 @@ def test_slot_head_and_grid_render_independently(monkeypatch):
     events: list[tuple[str, object]] = []
 
     class _ColumnConfig:
+        @staticmethod
+        def TextColumn(*args, **kwargs):
+            return ("TextColumn", args, kwargs)
+
         @staticmethod
         def NumberColumn(*args, **kwargs):
             return ("NumberColumn", args, kwargs)

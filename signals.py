@@ -145,11 +145,22 @@ def add_indicators(
     slow: int = 50,
     rsi_period: int = 14,
     atr_period: int = 14,
+    *,
+    intraday: bool | None = None,
 ) -> pd.DataFrame:
     """Add causal indicators. Current-row indicators use current/past data only."""
     df = normalize_ohlcv_frame(df)
     if df.empty:
         return df
+    if isinstance(df.index, pd.DatetimeIndex):
+        index = df.index if df.index.tz is None else df.index.tz_convert("Asia/Kolkata")
+        sessions = index.normalize()
+        intraday = sessions.has_duplicates if intraday is None else intraday
+        if intraday and sessions.nunique() > 1:
+            return pd.concat(
+                [add_indicators(day, fast, slow, rsi_period, atr_period, intraday=False)
+                 for _, day in df.groupby(sessions, sort=False)]
+            )
 
     df[f"SMA{fast}"] = df["Close"].rolling(fast, min_periods=fast).mean()
     df[f"SMA{slow}"] = df["Close"].rolling(slow, min_periods=slow).mean()
@@ -187,11 +198,14 @@ def add_indicators(
     return df
 
 
-def market_regime_score(market_df: pd.DataFrame, fast: int = 20, slow: int = 50) -> float:
+def market_regime_score(market_df: pd.DataFrame, fast: int = 20, slow: int = 50, *,
+                        intraday: bool | None = None) -> float:
     """Score broad-market regime from -1 to +1, using the latest completed bar."""
     if market_df is None or market_df.empty:
         return 0.0
-    m = add_indicators(market_df, fast=fast, slow=slow)
+    m = add_indicators(market_df, fast=fast, slow=slow, intraday=intraday)
+    if m.empty:
+        return 0.0
     last = m.iloc[-1]
     needed = [f"SMA{slow}", f"RSI14", "MACD_hist"]
     if any(pd.isna(last.get(c)) for c in needed):
@@ -560,8 +574,8 @@ def sentiment_score(news_items: list[dict]) -> float:
 
 def combined_signal(
     tech_score_value: float,
-    news_score: float,
-    market_score: float = 0.0,
+    news_score: float | None,
+    market_score: float | None = 0.0,
     event_risk: float = 0.0,
     tech_weight: float = 0.55,
     news_weight: float = 0.25,
@@ -571,12 +585,11 @@ def combined_signal(
 
     event_risk reduces confidence; it is not automatically directional.
     """
-    denom = max(1e-9, tech_weight + news_weight + market_weight)
-    combined = (
-        tech_weight * tech_score_value
-        + news_weight * news_score
-        + market_weight * market_score
-    ) / denom
+    evidence = [(score, weight) for score, weight in
+                ((tech_score_value, tech_weight), (news_score, news_weight), (market_score, market_weight))
+                if score is not None and math.isfinite(score)]
+    denom = max(1e-9, sum(weight for _, weight in evidence))
+    combined = sum(score * weight for score, weight in evidence) / denom
     # High event risk dampens conviction rather than inventing a direction.
     combined *= (1.0 - 0.35 * max(0.0, min(1.0, event_risk)))
     if combined >= 0.25:

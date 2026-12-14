@@ -51,7 +51,7 @@ def curve_from_features(bundle: dict, base_row: pd.Series | dict, price_now: flo
     p_cls, _, z_hat = P.predict_components(bundle, X)
     scale = X[bundle.get("scale_col", "exp_move_h")].to_numpy(float)
     lg = P._logit(p_cls)
-    if smooth and left > 2:
+    if smooth and left > 2 and "horizon_heads" not in bundle:
         lg, z_hat = _smooth(lg, left - 1), _smooth(z_hat, left - 1)
     p = 1.0 / (1.0 + np.exp(-lg))
     p = P.apply_stacker(bundle.get("stacker"), p, z_hat)
