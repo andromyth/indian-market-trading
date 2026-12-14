@@ -23,6 +23,7 @@ def test_discover_session_folders_filters_non_dates_and_open_today(monkeypatch):
         ],
         "m12": [
             {"id": "d11", "name": "11", "mimeType": FOLDER_MIME},
+            {"id": "d11_dup", "name": "11", "mimeType": FOLDER_MIME},
             {"id": "d12", "name": "12", "mimeType": FOLDER_MIME},  # Saturday
             {"id": "d14", "name": "14", "mimeType": FOLDER_MIME},
         ],

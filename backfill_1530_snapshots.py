@@ -79,7 +79,7 @@ def discover_session_folders(
     if not root_id:
         return []
 
-    sessions: list[tuple[date, str]] = []
+    sessions_by_date: dict[date, str] = {}
     for year_item in _list_children(store, root_id):
         if year_item.get("mimeType") != FOLDER_MIME:
             continue
@@ -110,10 +110,9 @@ def discover_session_folders(
                     continue
                 if not _is_completed_session(session_date, now):
                     continue
-                sessions.append((session_date, str(day_item["id"])))
+                sessions_by_date.setdefault(session_date, str(day_item["id"]))
 
-    sessions.sort(key=lambda item: item[0])
-    return sessions
+    return sorted(sessions_by_date.items(), key=lambda item: item[0])
 
 
 def session_needs_1530_backfill(
@@ -321,10 +320,12 @@ def run_1530_backfill(
             archive_history = _load_full_archive_histories(
                 store, selected_roster, work_root, max_minute
             )
-        session_history = _merge_live_day_bars(
-            store, archive_history, session_date, selected_roster, work_root
-        )
-        frame = build_archive_snapshot_frame(session_history, minute, selected_roster)
+        frame = build_archive_snapshot_frame(archive_history, minute, selected_roster)
+        if len(frame) < len(selected_roster):
+            session_history = _merge_live_day_bars(
+                store, archive_history, session_date, selected_roster, work_root
+            )
+            frame = build_archive_snapshot_frame(session_history, minute, selected_roster)
         if frame.empty:
             skipped.append({
                 "session_date": session_date.isoformat(),
@@ -376,6 +377,11 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="Optional cache directory for downloaded archive histories",
     )
+    parser.add_argument(
+        "--output-json",
+        default="",
+        help="Optional path to write the clean JSON report",
+    )
     args = parser.parse_args(argv)
 
     start_date = date.fromisoformat(args.start_date.strip()) if args.start_date.strip() else None
@@ -390,7 +396,12 @@ def main(argv: list[str] | None = None) -> int:
         end_date=end_date,
         history_work_dir=work_dir,
     )
-    print(json.dumps(report, indent=2, sort_keys=True, default=str))
+    rendered = json.dumps(report, indent=2, sort_keys=True, default=str)
+    if args.output_json.strip():
+        out_path = Path(args.output_json.strip())
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+    print(rendered)
     return 0
 
 

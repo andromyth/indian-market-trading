@@ -64,7 +64,7 @@ jobs:
           END_DATE: ${{ inputs.end_date }}
         run: |
           set -euo pipefail
-          args=(--work-dir /tmp/backfill_1530_cache)
+          args=(--work-dir /tmp/backfill_1530_cache --output-json /tmp/backfill_1530_report.json)
           if [ "$DRY_RUN" = "true" ]; then
             args+=(--dry-run)
           fi
@@ -74,11 +74,11 @@ jobs:
           if [ -n "$END_DATE" ]; then
             args+=(--end-date "$END_DATE")
           fi
-          python -u backfill_1530_snapshots.py "${args[@]}" | tee /tmp/backfill_1530.json
+          python -u backfill_1530_snapshots.py "${args[@]}"
           python - <<'PY'
           import json
           from pathlib import Path
-          report = json.loads(Path("/tmp/backfill_1530.json").read_text(encoding="utf-8"))
+          report = json.loads(Path("/tmp/backfill_1530_report.json").read_text(encoding="utf-8"))
           summary = {
               "status": report.get("status"),
               "sessions_scanned": report.get("sessions_scanned"),
