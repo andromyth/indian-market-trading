@@ -5,11 +5,13 @@ Open with ``streamlit run app.py`` (auto-discovered under pages/) or
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import inspect
 import io
 import json
 import os
+import threading
 from typing import Any
 
 import pandas as pd
@@ -78,6 +80,22 @@ def _folder_id(store: GoogleDriveStore, parts: list[str]) -> str | None:
     return parent
 
 
+_CHAMPION_BYTES_LOCK = threading.Lock()
+_CHAMPION_BYTES_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+
+
+def _drive_call_safe(store: GoogleDriveStore, fn):
+    try:
+        return fn()
+    except Exception as exc:
+        detail = f"{type(exc).__name__}: {exc}".upper()
+        if any(m in detail for m in ("SSL", "RESET", "BROKEN PIPE", "EOF", "TIMEOUT")):
+            if hasattr(store, "reset_thread_service"):
+                store.reset_thread_service()
+            return fn()
+        raise
+
+
 def _children(store: GoogleDriveStore, parent: str) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     page_token = None
@@ -92,16 +110,32 @@ def _children(store: GoogleDriveStore, parent: str) -> list[dict[str, Any]]:
         }
         if page_token:
             params["pageToken"] = page_token
-        response = store.service.files().list(**params).execute()
+        response = _drive_call_safe(store, lambda p=params: store.service.files().list(**p).execute())
         items.extend(response.get("files") or [])
         page_token = response.get("nextPageToken")
         if not page_token:
             return items
 
 
-def _read_bytes(store: GoogleDriveStore, file_id: str) -> bytes:
-    raw = store.service.files().get_media(fileId=file_id).execute()
-    return raw.read() if hasattr(raw, "read") else bytes(raw)
+def _read_bytes(store: GoogleDriveStore, file_id: str, modified_time: str = "") -> bytes:
+    key = (str(file_id), str(modified_time))
+    with _CHAMPION_BYTES_LOCK:
+        cached = _CHAMPION_BYTES_CACHE.get(key)
+        if cached is not None:
+            _CHAMPION_BYTES_CACHE.move_to_end(key)
+            return cached
+
+    def _download() -> bytes:
+        raw = store.service.files().get_media(fileId=file_id).execute()
+        return raw.read() if hasattr(raw, "read") else bytes(raw)
+
+    data = _drive_call_safe(store, _download)
+    with _CHAMPION_BYTES_LOCK:
+        _CHAMPION_BYTES_CACHE[key] = data
+        _CHAMPION_BYTES_CACHE.move_to_end(key)
+        while len(_CHAMPION_BYTES_CACHE) > 256:
+            _CHAMPION_BYTES_CACHE.popitem(last=False)
+    return data
 
 
 def _read_parquet_projected(raw_bytes: bytes, columns: tuple[str, ...]) -> pd.DataFrame:
@@ -140,19 +174,14 @@ def _cached_latest_session_listing(refresh_revision: int = 0) -> list[dict[str, 
     return sorted(files, key=lambda f: f["name"], reverse=True)
 
 
-@st.cache_data(ttl=1800, max_entries=96, show_spinner=False, **_CHAMPION_BG_CACHE_KWARGS)
-def _cached_slot_parquet_bytes(
+def _read_slot_frame_raw(
+    store: GoogleDriveStore,
     file_id: str,
     modified_time: str,
     file_name: str,
     columns: tuple[str, ...] = _CHAMPION_PARQUET_COLUMNS,
 ) -> pd.DataFrame:
-    """Cache individual slot prediction parquet keyed by Drive ``(file_id, modifiedTime)``."""
-    del modified_time
-    store = _store_or_none()
-    if store is None:
-        return pd.DataFrame()
-    raw_bytes = _read_bytes(store, file_id)
+    raw_bytes = _read_bytes(store, file_id, modified_time)
     frame = _read_parquet_projected(raw_bytes, columns)
     if frame.empty or "symbol" not in frame.columns:
         return pd.DataFrame()
@@ -162,6 +191,20 @@ def _cached_slot_parquet_bytes(
     )
     frame["slot"] = file_name[len("predictions_"):-len(".parquet")]
     return frame
+
+
+@st.cache_data(ttl=1800, max_entries=96, show_spinner=False, **_CHAMPION_BG_CACHE_KWARGS)
+def _cached_slot_parquet_bytes(
+    file_id: str,
+    modified_time: str,
+    file_name: str,
+    columns: tuple[str, ...] = _CHAMPION_PARQUET_COLUMNS,
+) -> pd.DataFrame:
+    """Cache individual slot prediction parquet keyed by Drive ``(file_id, modifiedTime)``."""
+    store = _store_or_none()
+    if store is None:
+        return pd.DataFrame()
+    return _read_slot_frame_raw(store, file_id, modified_time, file_name, columns)
 
 
 def _latest_session_folder(store: GoogleDriveStore) -> str | None:
@@ -182,31 +225,34 @@ def _load_predictions(slots: int, refresh_revision: int = 0) -> pd.DataFrame:
     listing = _cached_latest_session_listing(refresh_revision=refresh_revision)
     if not listing:
         return pd.DataFrame()
+    store = _store_or_none()
+    if store is None:
+        return pd.DataFrame()
     roster = set(authoritative_roster())
     selected = listing[: max(1, int(slots))]
 
-    def _fetch(item: dict[str, Any]) -> pd.DataFrame | None:
+    # Warm Drive byte cache concurrently using isolated per-thread sockets
+    # without calling st.cache_data inside worker threads.
+    if len(selected) > 2:
+        def _warm(item: dict[str, Any]) -> None:
+            try:
+                _read_bytes(store, item["id"], item.get("modifiedTime", ""))
+            except Exception:
+                pass
+
+        with ThreadPoolExecutor(max_workers=min(4, len(selected))) as pool:
+            list(pool.map(_warm, selected))
+
+    frames: list[pd.DataFrame] = []
+    for item in selected:
         try:
             frame = _cached_slot_parquet_bytes(
                 item["id"], item.get("modifiedTime", ""), item["name"], _CHAMPION_PARQUET_COLUMNS
             )
-            if frame.empty:
-                return None
-            return frame.loc[frame["symbol"].isin(roster)].copy()
+            if not frame.empty:
+                frames.append(frame.loc[frame["symbol"].isin(roster)].copy())
         except Exception:
-            return None
-
-    frames: list[pd.DataFrame] = []
-    if len(selected) <= 2:
-        for item in selected:
-            res = _fetch(item)
-            if res is not None and not res.empty:
-                frames.append(res)
-    else:
-        with ThreadPoolExecutor(max_workers=min(4, len(selected))) as pool:
-            for res in pool.map(_fetch, selected):
-                if res is not None and not res.empty:
-                    frames.append(res)
+            continue
 
     if not frames:
         return pd.DataFrame()

@@ -487,6 +487,20 @@ def build_locked_horizon_series(
             locked["plot_ts_naive"] = ist_naive_series(locked["plot_ts"])
 
     actual_df = _normalize_actual_bars_frame(actual_bars)
+    if not actual_df.empty:
+        # Keep intraday charts focused on active session day(s) instead of
+        # bridging overnight/weekend gaps with straight lines across days.
+        if not locked.empty and locked["plot_ts"].notna().any():
+            active_days = set(locked["plot_ts"].dropna().dt.tz_convert(IST_TZ).dt.date.tolist())
+            day_mask = actual_df["plot_ts"].dt.tz_convert(IST_TZ).dt.date.isin(active_days)
+            if day_mask.any():
+                actual_df = actual_df.loc[day_mask].copy()
+        else:
+            latest_day = actual_df["plot_ts"].dt.tz_convert(IST_TZ).dt.date.max()
+            actual_df = actual_df.loc[
+                actual_df["plot_ts"].dt.tz_convert(IST_TZ).dt.date == latest_day
+            ].copy()
+
     if locked.empty and actual_df.empty:
         return pd.DataFrame(
             columns=[

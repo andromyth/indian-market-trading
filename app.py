@@ -9,6 +9,7 @@ global Refresh button) re-runs the whole script.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import html
 import inspect
@@ -17,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 from datetime import timedelta
 
 import pandas as pd
@@ -171,14 +173,8 @@ from market_watchlist import (
 _CACHE_DATA_SUPPORTS_REFRESH_MODE = (
     "refresh_mode" in inspect.signature(st.cache_data).parameters
 )
-_FRAGMENT_SUPPORTS_PARALLEL = (
-    "parallel" in inspect.signature(st.fragment).parameters
-)
 _BG_CACHE_KWARGS: dict[str, object] = (
     {"refresh_mode": "background"} if _CACHE_DATA_SUPPORTS_REFRESH_MODE else {}
-)
-_PARALLEL_FRAGMENT_KWARGS: dict[str, object] = (
-    {"parallel": True} if _FRAGMENT_SUPPORTS_PARALLEL else {}
 )
 
 _SNAPSHOT_QUOTE_COLUMNS: tuple[str, ...] = (
@@ -256,6 +252,21 @@ _SLOT_PREDICTION_COLUMNS: tuple[str, ...] = (
 )
 
 
+_DRIVE_BYTES_LOCK = threading.Lock()
+_DRIVE_BYTES_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+_DRIVE_RETRYABLE_MARKERS = (
+    "SSL",
+    "RECORD_LAYER_FAILURE",
+    "EOF",
+    "RESET",
+    "BROKEN PIPE",
+    "CONNECTION ABORTED",
+    "TIMEOUT",
+    "TIMED OUT",
+    "INCOMPLETEREAD",
+)
+
+
 @st.cache_resource(ttl=300)
 def _drive_store_resource():
     from persistent_store import GoogleDriveStore
@@ -263,49 +274,87 @@ def _drive_store_resource():
     return GoogleDriveStore()
 
 
+def _drive_execute(fn):
+    """Execute a Drive request with thread-local socket reset retry on TLS/socket errors."""
+    store = _drive_store_resource()
+    try:
+        return fn(store)
+    except Exception as exc:
+        detail = f"{type(exc).__name__}: {exc}".upper()
+        if any(marker in detail for marker in _DRIVE_RETRYABLE_MARKERS):
+            if hasattr(store, "reset_thread_service"):
+                store.reset_thread_service()
+            return fn(store)
+        raise
+
+
+def _download_drive_bytes_raw(file_id: str, modified_time: str = "") -> bytes:
+    """Thread-safe immutable Drive file byte cache without calling Streamlit inside workers."""
+    key = (str(file_id), str(modified_time))
+    with _DRIVE_BYTES_LOCK:
+        cached = _DRIVE_BYTES_CACHE.get(key)
+        if cached is not None:
+            _DRIVE_BYTES_CACHE.move_to_end(key)
+            return cached
+
+    def _fetch(store) -> bytes:
+        raw = store.service.files().get_media(fileId=file_id).execute()
+        return raw.read() if hasattr(raw, "read") else bytes(raw)
+
+    payload = _drive_execute(_fetch)
+    with _DRIVE_BYTES_LOCK:
+        _DRIVE_BYTES_CACHE[key] = payload
+        _DRIVE_BYTES_CACHE.move_to_end(key)
+        while len(_DRIVE_BYTES_CACHE) > 512:
+            _DRIVE_BYTES_CACHE.popitem(last=False)
+    return payload
+
+
 @st.cache_data(ttl=120, max_entries=128, show_spinner=False, **_BG_CACHE_KWARGS)
 def _cached_drive_folder_id(parts: tuple[str, ...]) -> str | None:
-    store = _drive_store_resource()
-    parent = store.root_id
-    for part in parts:
-        hit = store._find_child(parent, part, "application/vnd.google-apps.folder")
-        if not hit:
-            return None
-        parent = hit["id"]
-    return parent
+    def _resolve(store) -> str | None:
+        parent = store.root_id
+        for part in parts:
+            hit = store._find_child(parent, part, "application/vnd.google-apps.folder")
+            if not hit:
+                return None
+            parent = hit["id"]
+        return parent
+
+    return _drive_execute(_resolve)
 
 
 @st.cache_data(ttl=45, max_entries=64, show_spinner=False, **_BG_CACHE_KWARGS)
 def _cached_drive_children(parent_id: str, refresh_revision: int = 0) -> list[dict]:
     del refresh_revision
-    store = _drive_store_resource()
-    items: list[dict] = []
-    page_token = None
-    while True:
-        params = {
-            "q": f"'{parent_id}' in parents and trashed = false",
-            "spaces": "drive",
-            "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,size)",
-            "pageSize": 1000,
-            "includeItemsFromAllDrives": True,
-            "supportsAllDrives": True,
-        }
-        if page_token:
-            params["pageToken"] = page_token
-        response = store.service.files().list(**params).execute()
-        items.extend(response.get("files") or [])
-        page_token = response.get("nextPageToken")
-        if not page_token:
-            return items
+
+    def _list(store) -> list[dict]:
+        items: list[dict] = []
+        page_token = None
+        while True:
+            params = {
+                "q": f"'{parent_id}' in parents and trashed = false",
+                "spaces": "drive",
+                "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,size)",
+                "pageSize": 1000,
+                "includeItemsFromAllDrives": True,
+                "supportsAllDrives": True,
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            response = store.service.files().list(**params).execute()
+            items.extend(response.get("files") or [])
+            page_token = response.get("nextPageToken")
+            if not page_token:
+                return items
+
+    return _drive_execute(_list)
 
 
 @st.cache_data(ttl=1800, max_entries=512, show_spinner=False, **_BG_CACHE_KWARGS)
 def _cached_drive_file_bytes(file_id: str, modified_time: str = "") -> bytes:
     """Download an immutable Drive file revision keyed by ``(file_id, modified_time)``."""
-    del modified_time
-    store = _drive_store_resource()
-    raw = store.service.files().get_media(fileId=file_id).execute()
-    return raw.read() if hasattr(raw, "read") else bytes(raw)
+    return _download_drive_bytes_raw(file_id, modified_time)
 
 
 @st.cache_data(ttl=1800, max_entries=512, show_spinner=False, **_BG_CACHE_KWARGS)
@@ -315,7 +364,7 @@ def _cached_drive_parquet_columns(
     columns: tuple[str, ...] | None = None,
 ) -> pd.DataFrame:
     """Download & project required parquet columns once per ``(file_id, modified_time)``."""
-    payload = _cached_drive_file_bytes(file_id, modified_time)
+    payload = _download_drive_bytes_raw(file_id, modified_time)
     if not payload:
         return pd.DataFrame()
     buf = io.BytesIO(payload)
@@ -538,7 +587,7 @@ def _cached_latest_all_nse_5m_snapshot(
                 m_id = str(item.get("id") or "")
                 m_mod = str(item.get("modifiedTime") or "")
                 try:
-                    cap_manifest = json.loads(_cached_drive_file_bytes(m_id, m_mod).decode("utf-8"))
+                    cap_manifest = json.loads(_download_drive_bytes_raw(m_id, m_mod).decode("utf-8"))
                 except Exception:
                     return ("", None, None)
                 minute_key = str(item["name"])[9:22]
@@ -547,7 +596,7 @@ def _cached_latest_all_nse_5m_snapshot(
                 if pred_mf and pred_mf.get("id"):
                     try:
                         pred_status = json.loads(
-                            _cached_drive_file_bytes(
+                            _download_drive_bytes_raw(
                                 str(pred_mf["id"]), str(pred_mf.get("modifiedTime") or "")
                             ).decode("utf-8")
                         ).get("status")
@@ -1041,26 +1090,32 @@ def _cached_all_nse_session_close_predictions(
         now_ist, session_day=session_date
     )
 
-    prediction_folder = _cached_drive_folder_id((
-        "production_data", "all_nse_minute_predictions",
-        f"{session_date:%Y}", f"{session_date:%m}", f"{session_date:%d}",
-    ))
-    prediction_files: dict[str, Any] = {}
-    if prediction_folder:
-        prediction_files = {
-            item.get("name"): item for item in _cached_drive_children(prediction_folder, refresh_revision)
-        }
+    try:
+        prediction_folder = _cached_drive_folder_id((
+            "production_data", "all_nse_minute_predictions",
+            f"{session_date:%Y}", f"{session_date:%m}", f"{session_date:%d}",
+        ))
+        prediction_files: dict[str, Any] = {}
+        if prediction_folder:
+            prediction_files = {
+                item.get("name"): item for item in _cached_drive_children(prediction_folder, refresh_revision)
+            }
 
-    quote_folder = _cached_drive_folder_id((
-        "production_data", "all_universe_minute_snapshots",
-        f"{session_date:%Y}", f"{session_date:%m}", f"{session_date:%d}",
-    ))
-    quote_files: dict[str, Any] = {}
-    if quote_folder:
-        quote_files = {
-            item.get("name"): item
-            for item in _cached_drive_children(quote_folder, refresh_revision)
-            if str(item.get("name") or "").startswith("snapshot_")
+        quote_folder = _cached_drive_folder_id((
+            "production_data", "all_universe_minute_snapshots",
+            f"{session_date:%Y}", f"{session_date:%m}", f"{session_date:%d}",
+        ))
+        quote_files: dict[str, Any] = {}
+        if quote_folder:
+            quote_files = {
+                item.get("name"): item
+                for item in _cached_drive_children(quote_folder, refresh_revision)
+                if str(item.get("name") or "").startswith("snapshot_")
+            }
+    except Exception as exc:
+        return {
+            "status": "ERROR",
+            "reason": f"{type(exc).__name__}: {str(exc)[:240]}",
         }
 
     canonical = str(selected_symbol or "").strip().upper()
@@ -1072,8 +1127,8 @@ def _cached_all_nse_session_close_predictions(
         slot_times.append(cur_slot)
         cur_slot += pd.Timedelta(minutes=5)
 
-    # Pre-warm Drive parquet & manifest caches concurrently across the window
-    # (cached per (file_id, modifiedTime), so subsequent symbols hit 0 network I/O).
+    # Pre-warm Drive raw byte cache concurrently across the window using isolated
+    # per-thread TLS clients (no st.cache_* calls inside worker threads).
     fetch_jobs: list[tuple[str, dict[str, Any]]] = []
     for stime in slot_times:
         mkey = stime.strftime("%Y%m%d_%H%M")
@@ -1089,16 +1144,11 @@ def _cached_all_nse_session_close_predictions(
 
     if len(fetch_jobs) > 2:
         def _warm_drive_item(job: tuple[str, dict[str, Any]]) -> None:
-            kind, meta = job
+            _kind, meta = job
             fid = str(meta["id"])
             mod = str(meta.get("modifiedTime") or "")
             try:
-                if kind == "manifest":
-                    _cached_drive_file_bytes(fid, mod)
-                elif kind == "pred":
-                    _cached_drive_parquet_columns(fid, mod, _SLOT_PREDICTION_COLUMNS)
-                else:
-                    _cached_drive_parquet_columns(fid, mod, ("symbol", "actual_observed_price"))
+                _download_drive_bytes_raw(fid, mod)
             except Exception:
                 pass
 
@@ -2769,6 +2819,8 @@ if interface_mode == "Live Test":
             st.session_state["trading_refresh_revision"] = (
                 int(st.session_state.get("trading_refresh_revision", 0)) + 1
             )
+            with _DRIVE_BYTES_LOCK:
+                _DRIVE_BYTES_CACHE.clear()
             for cache_owner in (
                 _today_stock_watchlist,
                 _cached_drive_children,
@@ -2906,7 +2958,7 @@ if interface_mode == "Live Test":
                 ].copy()
             return rows_5m
 
-        @st.fragment(run_every=_live_refresh_every(300, poll_active), key="desk_5m_summary", **_PARALLEL_FRAGMENT_KWARGS)
+        @st.fragment(run_every=_live_refresh_every(300, poll_active), key="desk_5m_summary")
         def _render_5m_summary():
             stored_view = _load_5m_snapshot()
             if stored_view.get("status") != "OK":
@@ -2931,7 +2983,7 @@ if interface_mode == "Live Test":
             with st.expander("Technical slot & manifest metadata", expanded=False):
                 st.json({"capture": capture_manifest, "prediction": prediction_manifest})
 
-        @st.fragment(run_every=_live_refresh_every(60, poll_active), key="desk_5m_table", **_PARALLEL_FRAGMENT_KWARGS)
+        @st.fragment(run_every=_live_refresh_every(60, poll_active), key="desk_5m_table")
         def _render_5m_table():
             h1, h2 = st.columns([4.2, 1.0])
             h1.markdown("#### Full-NSE 5-Minute Screener")
@@ -3241,7 +3293,7 @@ if interface_mode == "Live Test":
         summary_every = _live_refresh_every(300, intraday_poll)
         table_every = _live_refresh_every(60, intraday_poll)
 
-        @st.fragment(run_every=summary_every, key="intraday_live_summary", **_PARALLEL_FRAGMENT_KWARGS)
+        @st.fragment(run_every=summary_every, key="intraday_live_summary")
         def _render_intraday_live_summary():
             summary_now = pd.Timestamp.now(tz="Asia/Kolkata")
             snapshot = _cached_latest_all_nse_5m_snapshot(refresh_revision)
@@ -3382,7 +3434,7 @@ if interface_mode == "Live Test":
                 except Exception:
                     pass
 
-        @st.fragment(run_every=table_every, key="intraday_views_panel", **_PARALLEL_FRAGMENT_KWARGS)
+        @st.fragment(run_every=table_every, key="intraday_views_panel")
         def _render_intraday_views():
             intraday_view = (
                 st.segmented_control(
@@ -3445,6 +3497,10 @@ if interface_mode == "Live Test":
                 if hz_chart is not None:
                     st.markdown(f"#### {selected_root} · Locked Horizon Chart ({chosen_horizon}, Asia/Kolkata)")
                     st.altair_chart(hz_chart, width="stretch")
+
+                st.divider()
+                _render_slot_predictions_head(slot_predictions, selected_root)
+                _render_slot_predictions_grid(slot_predictions, selected_root)
 
             elif intraday_view == "Session-Close Slots":
                 _render_slot_predictions_head(slot_predictions, selected_root)

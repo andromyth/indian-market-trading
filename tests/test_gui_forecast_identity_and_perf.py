@@ -467,3 +467,109 @@ def test_streamlit_apptest_live_desk_and_champion_page():
     ui_charts_text = (REPO_ROOT / "ui_charts.py").read_text(encoding="utf-8")
     assert '[data-testid="stMainBlockContainer"]' in ui_charts_text
     assert "padding-top: 4.5rem;" in ui_charts_text
+
+    # Default Intraday view keeps 09:15..15:30 5m session slots visible alongside Live Action & Horizon Chart.
+    app_text = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
+    live_section = app_text.split('if intraday_view == "Live Action & Horizon Chart":', 1)[1].split(
+        'elif intraday_view == "Session-Close Slots":', 1
+    )[0]
+    assert "_render_slot_predictions_head(slot_predictions, selected_root)" in live_section
+    assert "_render_slot_predictions_grid(slot_predictions, selected_root)" in live_section
+
+
+def test_drive_store_thread_local_sockets_and_ssl_recovery(monkeypatch):
+    """Concurrent threads must never share one httplib2 Drive client; SSL errors reset & retry."""
+    from concurrent.futures import ThreadPoolExecutor
+    import ssl
+    import threading
+    import app as app_mod
+
+    build_calls: list[int] = []
+    build_lock = threading.Lock()
+
+    class _FakeFiles:
+        def __init__(self, client_id: int):
+            self.client_id = client_id
+            self.calls = 0
+
+        def get_media(self, fileId: str):
+            self.calls += 1
+            cid = self.client_id
+            call_num = self.calls
+
+            class _Exec:
+                def execute(self_exec):
+                    if cid == 1 and call_num == 1:
+                        raise ssl.SSLError("[SSL: RECORD_LAYER_FAILURE] record layer failure")
+                    return f"bytes-{cid}-{fileId}".encode("utf-8")
+
+            return _Exec()
+
+    class _FakeService:
+        def __init__(self, client_id: int):
+            self.client_id = client_id
+            self._files = _FakeFiles(client_id)
+
+        def files(self):
+            return self._files
+
+    def _fake_build(*args, **kwargs):
+        with build_lock:
+            idx = len(build_calls) + 1
+            build_calls.append(idx)
+            return _FakeService(idx)
+
+    store = persistent_store.GoogleDriveStore.__new__(persistent_store.GoogleDriveStore)
+    store.cfg = {"configured": True, "root_folder_id": "root"}
+    store._thread_local = threading.local()
+    store._folder_cache_lock = threading.Lock()
+    store._cred_lock = threading.Lock()
+    store._folder_id_cache = {}
+    store._build = _fake_build
+    store.credentials = object()
+    store.root_id = "root"
+
+    # 1. Each thread gets its own isolated Drive service object.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        service_ids = list(pool.map(lambda _: id(store.service), range(8)))
+    assert len(set(service_ids)) >= 2
+
+    # 2. _download_drive_bytes_raw resets the broken thread-local socket on SSLError and retries cleanly.
+    store.reset_thread_service()
+    build_calls.clear()
+    with app_mod._DRIVE_BYTES_LOCK:
+        app_mod._DRIVE_BYTES_CACHE.clear()
+    monkeypatch.setattr(app_mod, "_drive_store_resource", lambda: store)
+    payload = app_mod._download_drive_bytes_raw("file-abc", "2026-12-14T07:00:00Z")
+    assert payload == b"bytes-2-file-abc"
+    assert len(build_calls) == 2
+
+
+def test_locked_horizon_series_scopes_multiday_bars_to_active_session():
+    """Multi-day 5m bars must scope to active session day instead of bridging nights."""
+    preds = pd.DataFrame(
+        [
+            {
+                "symbol": "SBIN",
+                "issued_at": "2026-12-14 09:15:00+05:30",
+                "horizon": "h5",
+                "target_ts": "2026-12-14 09:20:00+05:30",
+                "predicted_price": 825.0,
+            }
+        ]
+    )
+    bars = pd.DataFrame(
+        {"close": [810.0, 822.0, 824.5]},
+        index=pd.to_datetime(
+            [
+                "2026-12-11 15:25:00+05:30",
+                "2026-12-14 09:15:00+05:30",
+                "2026-12-14 09:20:00+05:30",
+            ]
+        ),
+    )
+    series = forecast_identity.build_locked_horizon_series(
+        preds, symbol="SBIN", horizon="h5", actual_bars=bars
+    )
+    dates = {ts.strftime("%Y-%m-%d") for ts in series["plot_ts"]}
+    assert dates == {"2026-12-14"}
