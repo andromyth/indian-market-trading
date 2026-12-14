@@ -462,3 +462,8 @@ def test_streamlit_apptest_live_desk_and_champion_page():
     assert list(champ_at.exception) == []
     champ_toggle_keys = {t.key for t in champ_at.toggle if t.key}
     assert "champion_live_polling_enabled" in champ_toggle_keys
+
+    # Ensure top hero banner has sufficient header clearance above fixed stHeader.
+    ui_charts_text = (REPO_ROOT / "ui_charts.py").read_text(encoding="utf-8")
+    assert '[data-testid="stMainBlockContainer"]' in ui_charts_text
+    assert "padding-top: 4.5rem;" in ui_charts_text

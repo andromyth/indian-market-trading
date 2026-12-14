@@ -24,12 +24,13 @@ def inject_terminal_theme_css() -> None:
     st.markdown(
         """
         <style>
+        [data-testid="stMainBlockContainer"],
         .block-container {
             max-width: 1480px;
-            padding-top: 1.0rem;
+            padding-top: 4.5rem;
             padding-bottom: 2.25rem;
         }
-        /* Hide noisy Streamlit top deploy badge / menu clutter while keeping clean navigation */
+        /* Keep the fixed Streamlit header bar unobtrusive and non-overlapping above hero cards */
         [data-testid="stStatusWidget"] { opacity: 0.75; }
         section[data-testid="stSidebar"] {
             background: #ffffff;
