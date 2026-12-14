@@ -504,3 +504,37 @@ def test_full_report_on_synthetic_ledger(tmp_path):
         "net_positive_after_40bps", "flip_rate_close_within_budget", "coverage_ok",
     }
     assert (out / "flip_matrix.parquet").stat().st_size > 0
+
+def test_missing_close_exclusions_survive_empty_holdout(tmp_path):
+    day = pd.Timestamp("2026-12-03", tz="Asia/Kolkata")
+    ledger, closes = _close_ledger("A", day, [.55, .56])
+    partial = A.symbol_partials(ledger, closes, holdout_sessions=["2026-12-04"])
+    assert partial["lead"].empty and partial["equity"].empty
+    assert partial["quality"]["labelled"] == 2
+
+    dates = pd.bdate_range("2026-12-04", "2026-12-11").strftime("%Y-%m-%d").tolist()
+    archive = tmp_path / "symbol=A"
+    archive.mkdir()
+    frames = [pd.date_range(day + pd.Timedelta(minutes=560), periods=75, freq="5min")]
+    for date in dates:
+        frames.append(pd.date_range(date + " 09:20", periods=74, freq="5min", tz="Asia/Kolkata"))
+    bars = pd.DataFrame(dict(Open=100., High=102., Low=99., Close=101., Volume=10.),
+                        index=frames[0].append(frames[1:]))
+    path = archive / "A.parquet"
+    bars.to_parquet(path)
+    from backtest_5m_hydrate import audit_symbol
+
+    audit = audit_symbol(path, 500, 68)
+    assert audit["session_dates"] == ["2026-12-03"]
+    assert audit["partial_sessions_excluded"] == dates
+    hydration = {"archive_root": str(tmp_path), "session_dates": audit["session_dates"],
+                 "partial_sessions_excluded": dates + ["2026-12-02", "2026-12-03"]}
+    (tmp_path / "hydration.json").write_text(json.dumps(hydration))
+    (tmp_path / "ledger.json").write_text("{}")
+    (tmp_path / "ledger").mkdir()
+    ledger.to_parquet(tmp_path / "ledger" / "symbol=A.parquet")
+    result = A.analyse(tmp_path, holdout_sessions=1)
+    coverage = result["summary"]["robustness"]["close_label_coverage"]["holdout"]
+    assert coverage["zero_coverage_sessions"] == coverage["excluded_missing_close_sessions"] == dates
+    assert coverage["zero_coverage_session_count"] == 6
+    assert coverage["close_rows"] == coverage["valid_close_rows"] == 2

@@ -190,7 +190,11 @@ def merge_symbol_history(
     ]
     if not frames:
         return pd.DataFrame(columns=OHLCV, index=pd.DatetimeIndex([], tz=IST, name="Datetime"))
-    merged = pd.concat(frames).sort_index()
+    # Parquet may restore pytz IST while provider bars use ZoneInfo. Mixing
+    # the two produces an object index and can lose the new closes as NaT.
+    frames = [frame.tz_localize(IST) if frame.index.tz is None else frame.tz_convert(IST)
+              for frame in frames]
+    merged = pd.concat(frames)
     merged = merged.loc[~merged.index.duplicated(keep="last")]
     return merged[OHLCV].sort_index()
 
@@ -210,6 +214,15 @@ def _download_manifest_json(store: Any, local_root: Path) -> dict[str, Any]:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def _repair_lookback(end: datetime, manifest: dict[str, Any]) -> int:
+    """Keep missed sessions in the provider scan after an interruption."""
+    last = pd.to_datetime(manifest.get("range_end_ist"), errors="coerce")
+    if pd.isna(last):
+        return RECENT_SESSION_LOOKBACK_DAYS
+    last = last.tz_localize(IST) if last.tzinfo is None else last.tz_convert(IST)
+    return min(30, max(RECENT_SESSION_LOOKBACK_DAYS, (end.date() - last.date()).days))
 
 
 def _recent_incomplete_session_dates(
@@ -775,7 +788,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--initial-calendar-days", type=int, default=1000)
     parser.add_argument("--minimum-usable-sessions", type=int, default=200)
     parser.add_argument("--minimum-bars-per-session", type=int, default=50)
-    parser.add_argument("--recent-session-lookback-days", type=int, default=RECENT_SESSION_LOOKBACK_DAYS)
+    parser.add_argument("--recent-session-lookback-days", type=int, default=None)
     parser.add_argument("--pause-seconds", type=float, default=0.25)
     parser.add_argument("--minimum-symbol-coverage", type=float, default=0.90)
     parser.add_argument("--max-symbols", type=int, default=0)
@@ -791,7 +804,7 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("--minimum-usable-sessions must be 200 through --sessions")
     if args.minimum_bars_per_session < MIN_SESSION_BARS:
         raise ValueError(f"--minimum-bars-per-session must be at least {MIN_SESSION_BARS}")
-    if args.recent_session_lookback_days < 1 or args.recent_session_lookback_days > 30:
+    if args.recent_session_lookback_days is not None and not 1 <= args.recent_session_lookback_days <= 30:
         raise ValueError("--recent-session-lookback-days must be between 1 and 30")
     if not 0.5 <= args.minimum_symbol_coverage <= 1.0:
         raise ValueError("--minimum-symbol-coverage must be between 0.5 and 1.0")
@@ -882,13 +895,19 @@ def main(argv: list[str] | None = None) -> int:
         # session is included when the shared worker resumes after the close.
         end = now.replace(hour=15, minute=30, second=0, microsecond=0)
     initial_start = _align_to_monday(end - timedelta(days=int(args.initial_calendar_days)))
-    force_refetch_after = end - timedelta(days=int(args.recent_session_lookback_days))
     local_root = Path(args.work_root)
     local_root.mkdir(parents=True, exist_ok=True)
     store = GoogleDriveStore()
+    prior_manifest = {}
     if not replace_history:
         prior_manifest = _download_manifest_json(store, local_root)
         replace_history = str(prior_manifest.get("history_schema") or "") != HISTORY_SCHEMA
+    if args.recent_session_lookback_days is None:
+        args.recent_session_lookback_days = _repair_lookback(end, prior_manifest)
+    # The gap scan includes the entire first day, even its 15:30 checkpoint.
+    force_refetch_after = (end - timedelta(days=args.recent_session_lookback_days)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
     if explicit_replace_history:
         # A deliberate rebuild must not leave stale batch-completion metadata
         # behind, even though symbol-level freshness is now the only skip gate.
@@ -1051,7 +1070,7 @@ def main(argv: list[str] | None = None) -> int:
             existing = existing_by_symbol[symbol]
             fetched = fetched_by_symbol.get(symbol, pd.DataFrame())
             if not fetched.empty:
-                cutoff = pd.Timestamp.now(tz=IST).floor("5min")
+                cutoff = min(pd.Timestamp(end), pd.Timestamp.now(tz=IST).floor("5min"))
                 fetched = fetched.loc[fetched.index <= cutoff].sort_index()
             # Replacement runs let freshly fetched provider bars win so corrected
             # date definitions overwrite legacy rows. Normal runs preserve the
