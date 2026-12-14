@@ -80,7 +80,7 @@ def test_symbol_scope_is_restricted():
 
 def test_fno_requires_real_data():
     ok, reason = FullMultiModelRegistry.eligible(
-        _record("FNO_ONLY"),
+        _record("FNO_ONLY", horizon="1d"),
         "SBIN",
         "1d",
         pd.DataFrame([{"a": 1.0, "b": 2.0}]),
