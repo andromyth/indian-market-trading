@@ -24,6 +24,7 @@ import logging
 import os
 import random
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,7 +54,12 @@ def _is_retryable_drive_error(exc: Exception) -> bool:
         "INCOMPLETEREAD", "NETWORK IS UNREACHABLE",
     ))
 
-def _drive_execute_with_retry(operation: str, request_factory: Any, max_attempts: int = 4) -> Any:
+def _drive_execute_with_retry(
+    operation: str,
+    request_factory: Any,
+    max_attempts: int = 4,
+    on_retry: Any = None,
+) -> Any:
     """Execute an idempotent Drive request with bounded transport retries."""
     for attempt in range(1, max_attempts + 1):
         try:
@@ -65,6 +71,11 @@ def _drive_execute_with_retry(operation: str, request_factory: Any, max_attempts
                     operation, attempt, max_attempts, type(exc).__name__,
                 )
                 raise
+            if callable(on_retry):
+                try:
+                    on_retry()
+                except Exception:
+                    pass
             delay = min(2 ** (attempt - 1), 8) + random.uniform(0, 0.5)
             _DRIVE_LOGGER.warning(
                 "google_drive_retry operation=%s attempt=%s/%s delay_seconds=%.2f error=%s",
@@ -719,6 +730,10 @@ class GoogleDriveStore:
         cfg = gdrive_config()
         self.cfg = cfg
         self._write_service = None
+        self._explicit_service = None
+        self._thread_local = threading.local()
+        self._folder_cache_lock = threading.Lock()
+        self._cred_lock = threading.Lock()
         self._folder_id_cache: dict[tuple[str, str], str] = {}
         if not cfg.get("configured"):
             raise RuntimeError(cfg.get("reason", "Google Drive is not configured"))
@@ -727,13 +742,8 @@ class GoogleDriveStore:
             from googleapiclient.http import MediaFileUpload
         except Exception as exc:
             raise RuntimeError("Google Drive dependencies are not installed") from exc
+        self._build = build
         self.credentials = _drive_credentials(cfg)
-        self.service = build(
-            "drive",
-            "v3",
-            credentials=self.credentials,
-            cache_discovery=False,
-        )
 
         configured_root = str(
             cfg.get("root_folder_id", "")
@@ -752,26 +762,78 @@ class GoogleDriveStore:
 
         self.MediaFileUpload = MediaFileUpload
 
+    def _tls(self) -> threading.local:
+        tl = getattr(self, "_thread_local", None)
+        if tl is None:
+            tl = threading.local()
+            self._thread_local = tl
+        return tl
+
+    @property
+    def service(self):
+        """Return an isolated Drive service (httplib2 socket) per OS thread, or an injected fake."""
+        explicit = getattr(self, "_explicit_service", None)
+        if explicit is not None:
+            return explicit
+        tl = self._tls()
+        svc = getattr(tl, "service", None)
+        if svc is None:
+            lock = getattr(self, "_cred_lock", None)
+            if lock is not None:
+                with lock:
+                    creds = self.credentials
+            else:
+                creds = self.credentials
+            svc = self._build(
+                "drive",
+                "v3",
+                credentials=creds,
+                cache_discovery=False,
+            )
+            tl.service = svc
+        return svc
+
+    @service.setter
+    def service(self, value) -> None:
+        self._explicit_service = value
+        self._tls().service = value
+
+    def reset_thread_service(self) -> None:
+        """Discard the calling thread's TLS/httplib2 client after a socket error."""
+        tl = self._tls()
+        tl.service = None
+        tl.write_service = None
+
     @staticmethod
     def _q(value: str) -> str:
         return value.replace("\\", "\\\\").replace("'", "\\'")
 
     def _get_write_service(self):
-        if self._write_service is not None:
-            return self._write_service
+        explicit_write = getattr(self, "_write_service", None)
+        if explicit_write is not None:
+            return explicit_write
+        tl = self._tls()
+        write_svc = getattr(tl, "write_service", None)
+        if write_svc is not None:
+            return write_svc
         oauth_info = self.cfg.get("oauth_write_token_info")
-        if self.cfg.get("auth_method") == "oauth":
-            self._write_service = self.service
-            return self._write_service
-        if not oauth_info:
-            self._write_service = self.service
-            return self._write_service
-        from googleapiclient.discovery import build
+        if self.cfg.get("auth_method") == "oauth" or not oauth_info:
+            write_svc = self.service
+            tl.write_service = write_svc
+            return write_svc
         try:
-            credentials = _drive_credentials({
-                "auth_method": "oauth",
-                "oauth_token_info": oauth_info,
-            })
+            lock = getattr(self, "_cred_lock", None)
+            if lock is not None:
+                with lock:
+                    credentials = _drive_credentials({
+                        "auth_method": "oauth",
+                        "oauth_token_info": oauth_info,
+                    })
+            else:
+                credentials = _drive_credentials({
+                    "auth_method": "oauth",
+                    "oauth_token_info": oauth_info,
+                })
         except Exception as exc:
             raise RuntimeError(
                 "Google Drive can read via the service account, but the OAuth user "
@@ -779,13 +841,14 @@ class GoogleDriveStore:
                 "Google Drive and replace the GOOGLE_OAUTH_TOKEN_JSON GitHub secret. "
                 f"Authentication detail: {type(exc).__name__}"
             ) from exc
-        self._write_service = build(
+        write_svc = self._build(
             "drive",
             "v3",
             credentials=credentials,
             cache_discovery=False,
         )
-        return self._write_service
+        tl.write_service = write_svc
+        return write_svc
 
     def _find_child(
         self,
@@ -794,13 +857,12 @@ class GoogleDriveStore:
         mime_type: str | None = None,
         service=None,
     ) -> dict | None:
-        svc = service or self.service
         q = f"name = '{self._q(name)}' and '{parent_id}' in parents and trashed = false"
         if mime_type:
             q += f" and mimeType = '{mime_type}'"
         resp = _drive_execute_with_retry(
             "metadata_list",
-            lambda: svc.files().list(
+            lambda: (service or self.service).files().list(
                 q=q,
                 spaces="drive",
                 fields="files(id,name,mimeType)",
@@ -808,6 +870,7 @@ class GoogleDriveStore:
                 includeItemsFromAllDrives=True,
                 supportsAllDrives=True,
             ).execute(),
+            on_retry=(None if service is not None else self.reset_thread_service),
         )
         files = resp.get("files", [])
         return files[0] if files else None
