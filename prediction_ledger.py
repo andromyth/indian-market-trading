@@ -11,6 +11,7 @@ import importlib
 import json
 import math
 import os
+import threading
 from dataclasses import asdict, dataclass, field
 from datetime import time
 from pathlib import Path
@@ -18,6 +19,12 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+
+from forecast_identity import (
+    dedupe_exact_prediction_identity as _dedupe_exact_prediction_identity,
+    normalize_ist_series as _normalize_ist_series,
+    normalize_prediction_frame as _normalize_prediction_frame,
+)
 
 try:
     import generated_alpha_policy
@@ -35,6 +42,60 @@ MIN_FEATURE_COVERAGE = 0.70
 LOCAL_DIR = Path(__file__).resolve().parent / "data" / "prediction_ledger"
 LOCAL_LEDGER = LOCAL_DIR / "prediction_ledger.jsonl"
 REMOTE_LEDGER = "production_data/predictions/prediction_ledger.jsonl"
+
+_LEDGER_LOCKS_GUARD = threading.Lock()
+_LEDGER_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _ledger_lock(path: Path) -> threading.Lock:
+    key = str(Path(path).resolve())
+    with _LEDGER_LOCKS_GUARD:
+        lock = _LEDGER_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _LEDGER_LOCKS[key] = lock
+        return lock
+
+
+def ledger_file_cache_key(path: str | Path) -> tuple[str, int, int]:
+    """Return lightweight ``(resolved_path, st_mtime_ns, st_size)`` cache token."""
+    p = Path(path)
+    try:
+        st = p.stat()
+        return (str(p.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (str(p), 0, 0)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with tmp_path.open("w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with tmp_path.open("wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
+
+def _safe_json_load(value: Any, fallback: Any) -> Any:
+    if isinstance(value, type(fallback)):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return fallback
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return fallback
 
 
 
@@ -170,7 +231,10 @@ class PredictionRecord:
         self.horizon_min = int(self.horizon_min)
 
         norm_decision = normalize_ist_timestamp(self.decision_timestamp)
-        target_ts = compute_target_timestamp(norm_decision, self.horizon_min)
+        if self.target_timestamp is not None and str(self.target_timestamp).strip():
+            target_ts = normalize_ist_timestamp(self.target_timestamp)
+        else:
+            target_ts = compute_target_timestamp(norm_decision, self.horizon_min)
         self.decision_timestamp = norm_decision.isoformat()
         self.target_timestamp = target_ts.isoformat()
 
@@ -248,16 +312,26 @@ def append_record(
     validated = PredictionRecord(**raw_dict)
     row_dict = validated.to_dict()
 
-    if path.suffix.lower() == ".jsonl":
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row_dict) + "\n")
-    else:
-        csv_row = dict(row_dict)
-        csv_row["event_flags"] = json.dumps(csv_row.get("event_flags", []))
-        csv_row["expert_votes"] = json.dumps(csv_row.get("expert_votes", {}))
-        df_row = pd.DataFrame([csv_row])
-        write_header = not path.exists() or path.stat().st_size == 0
-        df_row.to_csv(path, mode="a", header=write_header, index=False)
+    with _ledger_lock(path):
+        if path.suffix.lower() == ".jsonl":
+            payload = (json.dumps(row_dict, default=str) + "\n").encode("utf-8")
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666)
+            try:
+                os.write(fd, payload)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        else:
+            csv_row = dict(row_dict)
+            csv_row["event_flags"] = json.dumps(csv_row.get("event_flags", []))
+            csv_row["expert_votes"] = json.dumps(csv_row.get("expert_votes", {}))
+            df_row = pd.DataFrame([csv_row])
+            write_header = not path.exists() or path.stat().st_size == 0
+            csv_text = df_row.to_csv(header=write_header, index=False)
+            with path.open("a", encoding="utf-8", newline="") as fh:
+                fh.write(csv_text)
+                fh.flush()
+                os.fsync(fh.fileno())
 
     return validated
 
@@ -277,34 +351,59 @@ def load_records(
     path = Path(ledger_path)
     if not path.exists():
         return pd.DataFrame()
+    try:
+        if path.stat().st_size == 0:
+            return pd.DataFrame()
+    except OSError:
+        return pd.DataFrame()
 
     if path.suffix.lower() == ".jsonl":
         rows: list[dict[str, Any]] = []
         with path.open("r", encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
-                if line:
-                    rows.append(json.loads(line))
+                if not line:
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError:
+                    # Skip truncated / in-progress trailing writes safely.
+                    continue
+                if isinstance(parsed, dict):
+                    rows.append(parsed)
         df = pd.DataFrame(rows)
     else:
-        df = pd.read_csv(path)
-        for json_col, default_val in [("event_flags", "[]"), ("expert_votes", "{}")]:
+        try:
+            df = pd.read_csv(path)
+        except pd.errors.EmptyDataError:
+            return pd.DataFrame()
+        for json_col, default_val in [("event_flags", []), ("expert_votes", {})]:
             if json_col in df.columns:
-                df[json_col] = df[json_col].fillna(default_val).apply(
-                    lambda x: json.loads(x) if isinstance(x, str) else x
+                df[json_col] = df[json_col].apply(
+                    lambda x, d=default_val: _safe_json_load(x, list(d) if isinstance(d, list) else dict(d))
                 )
 
     if df.empty:
         return df
 
     df["symbol"] = df["symbol"].astype(str).str.strip().str.upper()
-    df["horizon_min"] = pd.to_numeric(df["horizon_min"], errors="coerce").fillna(5).astype(int)
-    df["decision_timestamp"] = pd.to_datetime(df["decision_timestamp"], utc=True).dt.tz_convert(IST_TZ)
+    df["horizon_min"] = pd.to_numeric(df.get("horizon_min", 5), errors="coerce").fillna(5).astype(int)
+    df["decision_timestamp"] = _normalize_ist_series(df["decision_timestamp"])
+    df = df.dropna(subset=["decision_timestamp"]).copy()
+    if df.empty:
+        return df
 
-    if "target_timestamp" not in df.columns or df["target_timestamp"].isna().any():
+    if "target_timestamp" not in df.columns:
         df["target_timestamp"] = df["decision_timestamp"] + pd.to_timedelta(df["horizon_min"], unit="m")
     else:
-        df["target_timestamp"] = pd.to_datetime(df["target_timestamp"], utc=True).dt.tz_convert(IST_TZ)
+        parsed_target = _normalize_ist_series(df["target_timestamp"])
+        missing_target = parsed_target.isna() & df["decision_timestamp"].notna()
+        if missing_target.any():
+            parsed_target.loc[missing_target] = (
+                df.loc[missing_target, "decision_timestamp"]
+                + pd.to_timedelta(df.loc[missing_target, "horizon_min"], unit="m")
+            )
+        df["target_timestamp"] = _normalize_ist_series(parsed_target)
 
     if "reference_close" not in df.columns:
         df["reference_close"] = float("nan")
@@ -344,6 +443,27 @@ def load_records(
     return df.sort_values(["decision_timestamp", "symbol", "horizon_min"]).reset_index(drop=True)
 
 
+def load_canonical_records(
+    ledger_path: str | Path,
+    *,
+    include_out_of_session: bool = False,
+    min_feature_coverage: float = 0.0,
+) -> pd.DataFrame:
+    """Load records normalized to composite ``(symbol, issued_at, horizon, target_ts)`` in IST.
+
+    Preserves append-only forecast history across distinct ``issued_at`` and
+    ``horizon`` entries targeting the same ``target_ts``.
+    """
+    raw = load_records(
+        ledger_path,
+        include_out_of_session=include_out_of_session,
+        min_feature_coverage=min_feature_coverage,
+    )
+    if not isinstance(raw, pd.DataFrame) or raw.empty:
+        return _normalize_prediction_frame(pd.DataFrame())
+    return _dedupe_exact_prediction_identity(raw)
+
+
 def load_validation_records() -> list[dict[str, Any]]:
     """Load persisted Delivery validation rows, restoring the Drive copy when needed.
 
@@ -357,8 +477,7 @@ def load_validation_records() -> list[dict[str, Any]]:
     if not local_validation.exists() or local_validation.stat().st_size == 0:
         payload = _drive_file_bytes(remote_validation)
         if payload:
-            local_validation.parent.mkdir(parents=True, exist_ok=True)
-            local_validation.write_bytes(payload)
+            _atomic_write_bytes(local_validation, payload)
 
     if not local_validation.exists():
         return []
@@ -544,7 +663,7 @@ def _restore_remote_prediction_ledger() -> None:
         return
     payload = _drive_file_bytes(REMOTE_LEDGER)
     if payload:
-        LOCAL_LEDGER.write_bytes(payload)
+        _atomic_write_bytes(LOCAL_LEDGER, payload)
 
 
 def _load_delivery_prediction_records() -> list[dict[str, Any]]:
@@ -642,9 +761,18 @@ def append_predictions(
         existing_fingerprints.add(fingerprint)
 
     if rows_to_append:
-        with LOCAL_LEDGER.open("a", encoding="utf-8") as handle:
-            for row in rows_to_append:
-                handle.write(json.dumps(row, default=str, separators=(",", ":")) + "\n")
+        payload = "".join(
+            json.dumps(row, default=str, separators=(",", ":")) + "\n"
+            for row in rows_to_append
+        ).encode("utf-8")
+        with _ledger_lock(LOCAL_LEDGER):
+            LOCAL_LEDGER.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(LOCAL_LEDGER), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666)
+            try:
+                os.write(fd, payload)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
     synced = False
     sync_error = None

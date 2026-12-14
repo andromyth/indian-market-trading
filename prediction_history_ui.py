@@ -243,10 +243,6 @@ def _price_path(
     }
 
 
-@st.cache_data(
-    ttl=3600,
-    show_spinner=False,
-)
 @st.cache_resource(ttl=3600)
 def _drive_store():
     from persistent_store import GoogleDriveStore
@@ -706,18 +702,6 @@ def _stock_history_from_drive(
     start: pd.Timestamp,
     end: pd.Timestamp,
 ) -> pd.DataFrame:
-    return _historical_symbol_bulk_history(
-        symbol,
-        start,
-        end,
-    )
-
-
-def _stock_history_from_drive(
-    symbol: str,
-    start: pd.Timestamp,
-    end: pd.Timestamp,
-) -> pd.DataFrame:
     """Return a filtered view of cached compact official NSE history."""
     frame = _compact_symbol_history(
         _root(symbol)
@@ -734,10 +718,7 @@ def _stock_history_from_drive(
         & (frame["date"] <= end_day)
     ].copy()
 
-@st.cache_data(
-    ttl=3600,
-    show_spinner=False,
-)
+
 @st.cache_data(
     ttl=3600,
     show_spinner=False,

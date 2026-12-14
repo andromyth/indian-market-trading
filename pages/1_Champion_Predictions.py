@@ -5,15 +5,19 @@ Open with ``streamlit run app.py`` (auto-discovered under pages/) or
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import inspect
 import io
 import json
 import os
 from typing import Any
 
 import pandas as pd
+import pyarrow.parquet as pq
 import requests
 import streamlit as st
 
+from forecast_identity import dedupe_exact_prediction_identity
 from market_session_guard import CLOSE, OPEN, is_nse_trading_day
 from persistent_store import GoogleDriveStore
 from prediction_universe import authoritative_roster
@@ -26,9 +30,33 @@ PROMOTE_WORKFLOW = "promote_to_close_champion.yml"
 PREDICTION_ROOT = ["production_data", "all_nse_minute_predictions"]
 CHAMPION_ROOT = "production_data/all_nse_champion"
 FOLDER_MIME = "application/vnd.google-apps.folder"
+_CHAMPION_PARQUET_COLUMNS = (
+    "symbol",
+    "signal",
+    "prediction_status",
+    "probability_up_session_close",
+    "expected_return_session_close",
+    "predicted_price_session_close",
+    "predicted_price_session_close_calibrated",
+    "data_readiness_score",
+    "horizon_minutes",
+    "minutes_to_close",
+    "prediction_horizon",
+    "model_target",
+    "snapshot_minute_ist",
+    "target_timestamp",
+    "actual_market_value",
+    "reference_price",
+    "model_version",
+)
+
+_CACHE_DATA_SUPPORTS_REFRESH_MODE = "refresh_mode" in inspect.signature(st.cache_data).parameters
+_CHAMPION_BG_CACHE_KWARGS: dict[str, Any] = (
+    {"refresh_mode": "background"} if _CACHE_DATA_SUPPORTS_REFRESH_MODE else {}
+)
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_resource(ttl=300)
 def _drive_store() -> GoogleDriveStore:
     return GoogleDriveStore()
 
@@ -57,7 +85,7 @@ def _children(store: GoogleDriveStore, parent: str) -> list[dict[str, Any]]:
         params = {
             "q": f"'{parent}' in parents and trashed = false",
             "spaces": "drive",
-            "fields": "nextPageToken,files(id,name,mimeType,modifiedTime)",
+            "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,size)",
             "pageSize": 1000,
             "includeItemsFromAllDrives": True,
             "supportsAllDrives": True,
@@ -76,53 +104,114 @@ def _read_bytes(store: GoogleDriveStore, file_id: str) -> bytes:
     return raw.read() if hasattr(raw, "read") else bytes(raw)
 
 
+def _read_parquet_projected(raw_bytes: bytes, columns: tuple[str, ...]) -> pd.DataFrame:
+    buf = io.BytesIO(raw_bytes)
+    try:
+        available = set(pq.read_schema(buf).names)
+        selected = [c for c in columns if c in available]
+        buf.seek(0)
+        return pd.read_parquet(buf, columns=selected or None)
+    except Exception:
+        buf.seek(0)
+        return pd.read_parquet(buf)
+
+
+@st.cache_data(ttl=60, show_spinner=False, **_CHAMPION_BG_CACHE_KWARGS)
+def _cached_latest_session_listing(refresh_revision: int = 0) -> list[dict[str, Any]]:
+    del refresh_revision
+    store = _store_or_none()
+    if store is None:
+        return []
+    session_folder = _latest_session_folder(store)
+    if not session_folder:
+        return []
+    files = [
+        {
+            "id": str(f.get("id") or ""),
+            "name": str(f.get("name") or ""),
+            "modifiedTime": str(f.get("modifiedTime") or ""),
+            "size": str(f.get("size") or ""),
+        }
+        for f in _children(store, session_folder)
+        if str(f.get("name") or "").startswith("predictions_")
+        and str(f.get("name") or "").endswith(".parquet")
+        and f.get("id")
+    ]
+    return sorted(files, key=lambda f: f["name"], reverse=True)
+
+
+@st.cache_data(ttl=1800, max_entries=96, show_spinner=False, **_CHAMPION_BG_CACHE_KWARGS)
+def _cached_slot_parquet_bytes(
+    file_id: str,
+    modified_time: str,
+    file_name: str,
+    columns: tuple[str, ...] = _CHAMPION_PARQUET_COLUMNS,
+) -> pd.DataFrame:
+    """Cache individual slot prediction parquet keyed by Drive ``(file_id, modifiedTime)``."""
+    del modified_time
+    store = _store_or_none()
+    if store is None:
+        return pd.DataFrame()
+    raw_bytes = _read_bytes(store, file_id)
+    frame = _read_parquet_projected(raw_bytes, columns)
+    if frame.empty or "symbol" not in frame.columns:
+        return pd.DataFrame()
+    frame = frame.copy()
+    frame["symbol"] = (
+        frame["symbol"].astype(str).str.strip().str.upper().str.replace(".NS", "", regex=False)
+    )
+    frame["slot"] = file_name[len("predictions_"):-len(".parquet")]
+    return frame
+
+
 def _latest_session_folder(store: GoogleDriveStore) -> str | None:
     root = _folder_id(store, PREDICTION_ROOT)
     if not root:
         return None
-    for depth in range(3):
+    for _depth in range(3):
         folders = [f for f in _children(store, root) if f.get("mimeType") == FOLDER_MIME]
         folders = [f for f in folders if str(f.get("name") or "").isdigit()]
         if not folders:
             return None
-        parent = sorted(folders, key=lambda f: str(f.get("name")))[-1]["id"]
-        root = parent
+        root = sorted(folders, key=lambda f: str(f.get("name")))[-1]["id"]
     return root
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=120, show_spinner=False, **_CHAMPION_BG_CACHE_KWARGS)
 def _load_predictions(slots: int, refresh_revision: int = 0) -> pd.DataFrame:
-    del refresh_revision
-    store = _store_or_none()
-    if store is None:
-        return pd.DataFrame()
-    session_folder = _latest_session_folder(store)
-    if not session_folder:
+    listing = _cached_latest_session_listing(refresh_revision=refresh_revision)
+    if not listing:
         return pd.DataFrame()
     roster = set(authoritative_roster())
-    files = [
-        f for f in _children(store, session_folder)
-        if str(f.get("name") or "").startswith("predictions_")
-        and str(f.get("name") or "").endswith(".parquet")
-    ]
-    files = sorted(files, key=lambda f: str(f.get("name")), reverse=True)[: max(1, int(slots))]
-    frames: list[pd.DataFrame] = []
-    for item in files:
-        name = str(item.get("name") or "")
+    selected = listing[: max(1, int(slots))]
+
+    def _fetch(item: dict[str, Any]) -> pd.DataFrame | None:
         try:
-            frame = pd.read_parquet(io.BytesIO(_read_bytes(store, item["id"])))
+            frame = _cached_slot_parquet_bytes(
+                item["id"], item.get("modifiedTime", ""), item["name"], _CHAMPION_PARQUET_COLUMNS
+            )
+            if frame.empty:
+                return None
+            return frame.loc[frame["symbol"].isin(roster)].copy()
         except Exception:
-            continue
-        if frame.empty or "symbol" not in frame.columns:
-            continue
-        frame["symbol"] = frame["symbol"].astype(str).str.strip().str.upper().str.replace(".NS", "", regex=False)
-        frame = frame.loc[frame["symbol"].isin(roster)].copy()
-        frame["slot"] = name[len("predictions_"):-len(".parquet")]
-        frames.append(frame)
+            return None
+
+    frames: list[pd.DataFrame] = []
+    if len(selected) <= 2:
+        for item in selected:
+            res = _fetch(item)
+            if res is not None and not res.empty:
+                frames.append(res)
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(selected))) as pool:
+            for res in pool.map(_fetch, selected):
+                if res is not None and not res.empty:
+                    frames.append(res)
+
     if not frames:
         return pd.DataFrame()
     combined = pd.concat(frames, ignore_index=True, sort=False)
-    combined = combined.drop_duplicates(["slot", "symbol"], keep="last")
+    combined = dedupe_exact_prediction_identity(combined)
     for column in ("expected_return_session_close", "probability_up_session_close", "data_readiness_score"):
         if column in combined:
             combined[column] = pd.to_numeric(combined[column], errors="coerce")
@@ -198,9 +287,10 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-refresh_col, slots_col = st.columns([1, 3])
+refresh_col, slots_col, live_col = st.columns([1, 2.2, 1.2])
 with refresh_col:
     if st.button("↻ Refresh", key="champion_prediction_refresh", type="primary", use_container_width=True):
+        _cached_latest_session_listing.clear()
         _load_predictions.clear()
         _load_champion.clear()
         # Both cached Drive reads feed the results fragment below; clearing them
@@ -208,6 +298,13 @@ with refresh_col:
         st.rerun()
 with slots_col:
     slots = st.slider("5-minute slots", 1, 24, 6)
+with live_col:
+    _champion_live_polling = st.toggle(
+        "Live auto-refresh",
+        value=True,
+        key="champion_live_polling_enabled",
+        help="Pause or resume automatic 60-second polling during market hours.",
+    )
 
 with st.expander("Admin: Retrain & Promote", expanded=False):
     op_col1, op_col2 = st.columns([1, 1])
@@ -248,9 +345,14 @@ _now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
 _market_open = is_nse_trading_day(_now_ist.date()) and OPEN <= _now_ist.time() < CLOSE
 
 
-@st.fragment(run_every="60s" if _market_open else None, key="champion_results")
+@st.fragment(
+    run_every="60s" if (_market_open and _champion_live_polling) else None,
+    key="champion_results",
+)
 def _render_champion_results(slots: int) -> None:
     """Render champion metrics, screener and charts as one sectional view."""
+    from forecast_identity import build_live_action_table
+
     champion = _load_champion()
     if champion:
         c1, c2, c3, c4 = st.columns(4)
@@ -268,8 +370,22 @@ def _render_champion_results(slots: int) -> None:
         st.info("No to-close prediction rows available in Drive yet.")
         return  # Sectional stop: nothing is rendered after this section.
 
-    latest_slot = sorted(predictions["slot"].astype(str).unique())[-1]
-    latest = predictions.loc[predictions["slot"] == latest_slot].copy()
+    available_horizons = sorted(predictions["horizon"].dropna().astype(str).unique().tolist()) if "horizon" in predictions else ["session_close"]
+    selected_horizon = available_horizons[0]
+    if len(available_horizons) > 1:
+        selected_horizon = (
+            st.segmented_control(
+                "Horizon",
+                available_horizons,
+                default=selected_horizon,
+                key="champion_horizon_select",
+            )
+            or selected_horizon
+        )
+
+    horizon_df = predictions.loc[predictions["horizon"] == selected_horizon].copy() if "horizon" in predictions else predictions.copy()
+    latest = build_live_action_table(horizon_df)
+    latest_slot = str(horizon_df["slot"].astype(str).max()) if "slot" in horizon_df and not horizon_df.empty else "—"
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Latest Slot", latest_slot)
@@ -294,12 +410,18 @@ def _render_champion_results(slots: int) -> None:
         view = view.loc[view["signal"] == signal_filter]
 
     screener = pd.DataFrame({"Symbol": view["symbol"]})
+    if "issued_at_ist" in view:
+        screener["Issued At (IST)"] = view["issued_at_ist"]
+    if "horizon" in view:
+        screener["Horizon"] = view["horizon"]
+    if "target_ts_ist" in view:
+        screener["Target (IST)"] = view["target_ts_ist"]
     if "signal" in view:
         screener["Signal"] = view["signal"]
-    if "probability_up_session_close" in view:
-        screener["P(up)"] = pd.to_numeric(view["probability_up_session_close"], errors="coerce") * 100.0
-    if "expected_return_session_close" in view:
-        screener["Exp. Move (%)"] = pd.to_numeric(view["expected_return_session_close"], errors="coerce") * 100.0
+    if "probability_up" in view:
+        screener["P(up)"] = pd.to_numeric(view["probability_up"], errors="coerce") * 100.0
+    if "expected_return" in view:
+        screener["Exp. Move (%)"] = pd.to_numeric(view["expected_return"], errors="coerce") * 100.0
     if "data_readiness_score" in view:
         screener["Readiness (%)"] = pd.to_numeric(view["data_readiness_score"], errors="coerce") * 100.0
     if "prediction_status" in view:
@@ -319,22 +441,23 @@ def _render_champion_results(slots: int) -> None:
         },
     )
 
-    if "expected_return_session_close" in predictions and "symbol" in predictions:
-        st.markdown("#### Multi-Slot Expected Move (%)")
-        chart_symbols = sorted(predictions["symbol"].unique().tolist())
+    if "expected_return" in horizon_df and "symbol" in horizon_df and not horizon_df.empty:
+        st.markdown(f"#### Multi-Slot Expected Move (%) · {selected_horizon}")
+        chart_symbols = sorted(horizon_df["symbol"].unique().tolist())
         default_symbols = [s for s in ["RELIANCE", "INFY", "TATASTEEL", "SBIN"] if s in chart_symbols]
         selected = st.multiselect("Compare tickers", chart_symbols, default=default_symbols, key="champion_chart_symbols")
         if selected:
             chart = (
-                predictions.loc[predictions["symbol"].isin(selected)]
-                .sort_values("slot")
-                .pivot_table(index="slot", columns="symbol", values="expected_return_session_close")
+                horizon_df.loc[horizon_df["symbol"].isin(selected)]
+                .sort_values("issued_at")
+                .pivot_table(index="issued_at", columns="symbol", values="expected_return", aggfunc="last")
             )
             st.line_chart(chart * 100)
 
     with st.expander("Technical metadata", expanded=False):
         st.json({
             "champion": champion,
+            "horizon": selected_horizon,
             "slot": latest_slot,
             "rows": int(len(latest)),
             "status_counts": latest.get("prediction_status", pd.Series(dtype=str)).value_counts().to_dict(),

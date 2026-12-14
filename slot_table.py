@@ -197,3 +197,107 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
             "Status": status,
         })
     return pd.DataFrame(rows, columns=list(SLOT_TABLE_COLUMNS))
+
+
+LIVE_ACTION_TABLE_COLUMNS = (
+    "Symbol",
+    "Issued At (IST)",
+    "Horizon",
+    "Target (IST)",
+    "Signal",
+    "P(up)",
+    "Exp. return (%)",
+    "Predicted (₹)",
+    "Actual (₹)",
+)
+
+
+def build_live_action_rows(
+    predictions_df: pd.DataFrame,
+    *,
+    symbols: list[str] | None = None,
+    horizons: list[str] | None = None,
+) -> pd.DataFrame:
+    """Build formatted Live Action Table rows: latest ``issued_at`` per ``(symbol, horizon)``.
+
+    Explicitly includes ``issued_at``, ``horizon``, and ``target_ts`` in
+    ``Asia/Kolkata`` so no prediction collapses across horizons or timestamps.
+    """
+    from forecast_identity import build_live_action_table
+
+    live = build_live_action_table(predictions_df, symbols=symbols, horizons=horizons)
+    if live.empty:
+        return pd.DataFrame(columns=list(LIVE_ACTION_TABLE_COLUMNS))
+
+    rows: list[dict[str, Any]] = []
+    for _, r in live.iterrows():
+        prob = pd.to_numeric(pd.Series([r.get("probability_up")]), errors="coerce").iloc[0]
+        exp_ret = pd.to_numeric(pd.Series([r.get("expected_return")]), errors="coerce").iloc[0]
+        pred_px = pd.to_numeric(pd.Series([r.get("predicted_price")]), errors="coerce").iloc[0]
+        act_px = pd.to_numeric(pd.Series([r.get("actual_price")]), errors="coerce").iloc[0]
+        rows.append(
+            {
+                "Symbol": str(r.get("symbol") or ""),
+                "Issued At (IST)": str(r.get("issued_at_ist") or "—"),
+                "Horizon": str(r.get("horizon") or "—"),
+                "Target (IST)": str(r.get("target_ts_ist") or "—"),
+                "Signal": str(r.get("signal") or "—"),
+                "P(up)": float(prob) * 100.0 if pd.notna(prob) else np.nan,
+                "Exp. return (%)": f"{float(exp_ret) * 100.0:+.2f}%" if pd.notna(exp_ret) else "—",
+                "Predicted (₹)": f"₹{float(pred_px):,.2f}" if pd.notna(pred_px) else "—",
+                "Actual (₹)": f"₹{float(act_px):,.2f}" if pd.notna(act_px) else "—",
+            }
+        )
+    return pd.DataFrame(rows, columns=list(LIVE_ACTION_TABLE_COLUMNS))
+
+
+def build_revision_audit_rows(
+    predictions_df: pd.DataFrame,
+    *,
+    symbol: str | None = None,
+    target_ts: Any = None,
+    horizon: str | None = None,
+) -> pd.DataFrame:
+    """Build Revision / Audit table showing all append-only forecasts ordered by ``issued_at``."""
+    from forecast_identity import build_revision_audit_table
+
+    audit = build_revision_audit_table(
+        predictions_df, symbol=symbol, target_ts=target_ts, horizon=horizon
+    )
+    if audit.empty:
+        return pd.DataFrame(
+            columns=[
+                "Rev #",
+                "Symbol",
+                "Issued At (IST)",
+                "Horizon",
+                "Target (IST)",
+                "Lead (min)",
+                "Signal",
+                "P(up)",
+                "Predicted (₹)",
+                "Actual (₹)",
+            ]
+        )
+
+    rows: list[dict[str, Any]] = []
+    for _, r in audit.iterrows():
+        prob = pd.to_numeric(pd.Series([r.get("probability_up")]), errors="coerce").iloc[0]
+        pred_px = pd.to_numeric(pd.Series([r.get("predicted_price")]), errors="coerce").iloc[0]
+        act_px = pd.to_numeric(pd.Series([r.get("actual_price")]), errors="coerce").iloc[0]
+        lead_m = pd.to_numeric(pd.Series([r.get("lead_minutes")]), errors="coerce").iloc[0]
+        rows.append(
+            {
+                "Rev #": int(r.get("revision_seq") or 1),
+                "Symbol": str(r.get("symbol") or ""),
+                "Issued At (IST)": str(r.get("issued_at_ist") or "—"),
+                "Horizon": str(r.get("horizon") or "—"),
+                "Target (IST)": str(r.get("target_ts_ist") or "—"),
+                "Lead (min)": float(lead_m) if pd.notna(lead_m) else np.nan,
+                "Signal": str(r.get("signal") or "—"),
+                "P(up)": float(prob) * 100.0 if pd.notna(prob) else np.nan,
+                "Predicted (₹)": f"₹{float(pred_px):,.2f}" if pd.notna(pred_px) else "—",
+                "Actual (₹)": f"₹{float(act_px):,.2f}" if pd.notna(act_px) else "—",
+            }
+        )
+    return pd.DataFrame(rows)

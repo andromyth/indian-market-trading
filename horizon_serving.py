@@ -299,6 +299,11 @@ def forecast_slots_with_horizon_bundle(
                 "projected_slot_price": target_px,
                 "reference_price": float(price_now),
                 "horizon_minutes": int(item.get("horizon_minutes") or T.horizon_minutes(slot_ts)),
+                "minutes_ahead": mins_ahead,
+                "horizon": f"h{mins_ahead}",
+                "issued_at": origin.isoformat(),
+                "forecast_origin_ist": origin.isoformat(),
+                "target_ts": slot_ts.isoformat(),
                 "model_family": "pooled_horizon_v2",
             }
             item["forecast_from_label"] = f"+{mins_ahead}m · {origin:%H:%M} IST"
@@ -326,6 +331,10 @@ def forecast_slots_with_horizon_bundle(
             sig = "HOLD" if limited else T.signal_for(p_up, exp_ret, policy)
             base_tag = "OPEN_PRIOR" if is_open_slot else ("REPLAYED_DATA_LIMITED" if limited else "REPLAYED")
             status_label = base_tag + (f" · {policy.note}" if policy.note and not is_open_slot else "")
+            close_ts = pd.Timestamp(
+                year=slot_ts.year, month=slot_ts.month, day=slot_ts.day,
+                hour=15, minute=30, tz=IST,
+            )
             item["forecast_prediction"] = {
                 "prediction_status": "MODEL_FORECAST",
                 "status_label": status_label,
@@ -335,6 +344,10 @@ def forecast_slots_with_horizon_bundle(
                 "predicted_price": float(base_px) * (1.0 + exp_ret),
                 "reference_price": float(base_px),
                 "horizon_minutes": int(item.get("horizon_minutes") or T.horizon_minutes(slot_ts)),
+                "horizon": "session_close",
+                "issued_at": slot_ts.isoformat(),
+                "forecast_origin_ist": slot_ts.isoformat(),
+                "target_ts": close_ts.isoformat(),
                 "model_family": "pooled_horizon_v2",
             }
             item["forecast_from_label"] = base_tag

@@ -224,8 +224,14 @@ def run_local_capture(
             "error": "",
         })
 
-    pd.DataFrame(snap_rows).to_parquet(snap_path, index=False)
-    pd.DataFrame(pred_rows).to_parquet(pred_path, index=False)
+    import os
+
+    tmp_snap = snap_path.with_name(f".{snap_path.name}.{os.getpid()}.tmp.parquet")
+    tmp_pred = pred_path.with_name(f".{pred_path.name}.{os.getpid()}.tmp.parquet")
+    pd.DataFrame(snap_rows).to_parquet(tmp_snap, index=False)
+    os.replace(tmp_snap, snap_path)
+    pd.DataFrame(pred_rows).to_parquet(tmp_pred, index=False)
+    os.replace(tmp_pred, pred_path)
 
     snap_manifest = {
         "status": "STORED",
@@ -246,8 +252,12 @@ def run_local_capture(
         "source": source_tag,
         "is_fixture": bool(is_fixture),
     }
-    snap_manifest_path.write_text(json.dumps(snap_manifest, indent=2), encoding="utf-8")
-    pred_manifest_path.write_text(json.dumps(pred_manifest, indent=2), encoding="utf-8")
+    tmp_snap_manifest = snap_manifest_path.with_name(f".{snap_manifest_path.name}.{os.getpid()}.tmp")
+    tmp_snap_manifest.write_text(json.dumps(snap_manifest, indent=2), encoding="utf-8")
+    os.replace(tmp_snap_manifest, snap_manifest_path)
+    tmp_pred_manifest = pred_manifest_path.with_name(f".{pred_manifest_path.name}.{os.getpid()}.tmp")
+    tmp_pred_manifest.write_text(json.dumps(pred_manifest, indent=2), encoding="utf-8")
+    os.replace(tmp_pred_manifest, pred_manifest_path)
 
     return {
         "status": "STORED",
@@ -265,6 +275,22 @@ def run_local_capture(
     }
 
 
+def _iter_recent_day_manifests(snap_root: Path) -> list[Path]:
+    """Enumerate snapshot manifests in newest-session-day order without full-tree rglob."""
+    day_dirs: list[Path] = []
+    for y_dir in sorted((p for p in snap_root.iterdir() if p.is_dir() and p.name.isdigit()), key=lambda p: p.name, reverse=True):
+        for m_dir in sorted((p for p in y_dir.iterdir() if p.is_dir() and p.name.isdigit()), key=lambda p: p.name, reverse=True):
+            for d_dir in sorted((p for p in m_dir.iterdir() if p.is_dir() and p.name.isdigit()), key=lambda p: p.name, reverse=True):
+                day_dirs.append(d_dir)
+    if not day_dirs:
+        return sorted(snap_root.rglob("manifest_*.json"), key=lambda p: p.name, reverse=True)
+    manifests: list[Path] = []
+    for d_dir in day_dirs:
+        day_manifests = sorted(d_dir.glob("manifest_*.json"), key=lambda p: p.name, reverse=True)
+        manifests.extend(day_manifests)
+    return manifests
+
+
 def load_latest_local_capture(
     search_dirs: tuple[Path, ...] = (LOCAL_CAPTURE_DIR, FIXTURE_CAPTURE_DIR),
 ) -> dict[str, Any] | None:
@@ -275,7 +301,7 @@ def load_latest_local_capture(
         pred_root = base_path / "all_nse_minute_predictions"
         if not snap_root.exists() or not pred_root.exists():
             continue
-        manifests = sorted(snap_root.rglob("manifest_*.json"), key=lambda p: p.name, reverse=True)
+        manifests = _iter_recent_day_manifests(snap_root)
         for snap_manifest_path in manifests:
             m = re.fullmatch(r"manifest_(\d{8}_\d{4})\.json", snap_manifest_path.name)
             if not m:
@@ -337,57 +363,150 @@ def load_local_session_slots(
     if latest is None:
         return None
     canonical = str(selected_symbol or "").strip().upper().replace(".NS", "").replace(".BO", "")
-    rows = latest.get("rows")
-    if rows is None or rows.empty:
-        return None
-    sym_rows = rows.loc[rows["symbol"].astype(str).str.upper().eq(canonical)]
-    if sym_rows.empty:
-        return None
+    session_date = str(latest.get("session_date") or "").strip()
 
-    r = sym_rows.iloc[0]
-    cycle_ts = pd.to_datetime(latest.get("cycle_minute_ist"), errors="coerce")
-    if pd.isna(cycle_ts):
-        return None
-    cycle_ts = cycle_ts.tz_localize("Asia/Kolkata") if cycle_ts.tzinfo is None else cycle_ts.tz_convert("Asia/Kolkata")
-    minute_key = cycle_ts.strftime("%Y%m%d_%H%M")
-    actual_price = pd.to_numeric(r.get("actual_observed_price"), errors="coerce")
-    actual_val = float(actual_price) if pd.notna(actual_price) else None
+    slots: list[dict[str, Any]] = []
+    seen_minute_keys: set[str] = set()
+    rel_day_parts = session_date.split("-") if len(session_date) == 10 else []
 
-    slot = {
-        "slot_ist": cycle_ts.isoformat(),
-        "minute_key": minute_key,
-        "slot_label": cycle_ts.strftime("%H:%M IST"),
-        "horizon_minutes": int(pd.to_numeric(r.get("horizon_minutes"), errors="coerce") or 15),
-        "is_upcoming": False,
-        "is_lagging": False,
-        "prediction": {
-            "symbol": canonical,
-            "prediction_status": str(r.get("prediction_status") or "PREDICTED"),
-            "signal": str(r.get("signal") or "HOLD"),
-            "probability_up": pd.to_numeric(r.get("probability_up_session_close"), errors="coerce"),
-            "expected_return": pd.to_numeric(r.get("expected_return_session_close"), errors="coerce"),
-            "horizon_minutes": pd.to_numeric(r.get("horizon_minutes"), errors="coerce"),
-            "minutes_to_close": pd.to_numeric(r.get("minutes_to_close"), errors="coerce"),
-            "target_timestamp": str(r.get("target_timestamp") or ""),
-            "model_version": str(r.get("model_version") or ""),
-            "data_readiness_score": r.get("data_readiness_score"),
-            "actual_market_value": actual_val,
-            "reference_price": pd.to_numeric(r.get("reference_price"), errors="coerce"),
-            "reference_price_source": str(r.get("reference_price_source") or ""),
-            "predicted_price": pd.to_numeric(r.get("predicted_price_session_close"), errors="coerce"),
-        },
-        "actual_price": actual_val,
-        "file_stored": True,
-        "manifest_status": "STORED",
-        "prediction_stored": True,
-        "snapshot_stored": True,
-        "prediction_snapshot_link_status": "MATCHED_TO_SNAPSHOT_QUOTE",
-    }
+    if len(rel_day_parts) == 3:
+        y, m, d = rel_day_parts
+        for base in search_dirs:
+            base_path = Path(base)
+            snap_day_dir = base_path / "all_universe_minute_snapshots" / y / m / d
+            pred_day_dir = base_path / "all_nse_minute_predictions" / y / m / d
+            if not snap_day_dir.is_dir() or not pred_day_dir.is_dir():
+                continue
+            for pred_path in sorted(pred_day_dir.glob("predictions_*.parquet")):
+                match = re.fullmatch(r"predictions_(\d{8}_\d{4})\.parquet", pred_path.name)
+                if not match:
+                    continue
+                minute_key = match.group(1)
+                if minute_key in seen_minute_keys:
+                    continue
+                snap_path = snap_day_dir / f"snapshot_{minute_key}.parquet"
+                if not snap_path.is_file():
+                    continue
+                try:
+                    pred_df = pd.read_parquet(pred_path)
+                    quote_df = pd.read_parquet(snap_path)
+                except Exception:
+                    continue
+                if pred_df.empty or "symbol" not in pred_df.columns:
+                    continue
+                sym_pred = pred_df.loc[pred_df["symbol"].astype(str).str.upper().eq(canonical)]
+                if sym_pred.empty:
+                    continue
+                r = sym_pred.iloc[-1]
+                snap_sym = quote_df.loc[quote_df["symbol"].astype(str).str.upper().eq(canonical)] if "symbol" in quote_df.columns else pd.DataFrame()
+                obs_price_raw = r.get("actual_market_value")
+                if pd.isna(pd.to_numeric(pd.Series([obs_price_raw]), errors="coerce").iloc[0]) and not snap_sym.empty:
+                    obs_price_raw = snap_sym.iloc[-1].get("actual_observed_price")
+                actual_price = pd.to_numeric(obs_price_raw, errors="coerce")
+                actual_val = float(actual_price) if pd.notna(actual_price) else None
+                cycle_ts = pd.to_datetime(
+                    r.get("snapshot_minute_ist") or f"{minute_key[:8]} {minute_key[9:11]}:{minute_key[11:13]}",
+                    errors="coerce",
+                )
+                if pd.isna(cycle_ts):
+                    continue
+                cycle_ts = cycle_ts.tz_localize("Asia/Kolkata") if cycle_ts.tzinfo is None else cycle_ts.tz_convert("Asia/Kolkata")
+                target_ts_raw = r.get("target_timestamp") or ""
+                horizon_label = str(r.get("prediction_horizon") or r.get("model_target") or "session_close")
+                seen_minute_keys.add(minute_key)
+                slots.append({
+                    "slot_ist": cycle_ts.isoformat(),
+                    "minute_key": minute_key,
+                    "slot_label": cycle_ts.strftime("%H:%M IST"),
+                    "horizon_minutes": int(pd.to_numeric(r.get("horizon_minutes"), errors="coerce") or 15),
+                    "is_upcoming": False,
+                    "is_lagging": False,
+                    "prediction": {
+                        "symbol": canonical,
+                        "issued_at": cycle_ts.isoformat(),
+                        "horizon": horizon_label,
+                        "prediction_horizon": horizon_label,
+                        "target_ts": str(target_ts_raw),
+                        "prediction_status": str(r.get("prediction_status") or "PREDICTED"),
+                        "signal": str(r.get("signal") or "HOLD"),
+                        "probability_up": pd.to_numeric(r.get("probability_up_session_close"), errors="coerce"),
+                        "expected_return": pd.to_numeric(r.get("expected_return_session_close"), errors="coerce"),
+                        "horizon_minutes": pd.to_numeric(r.get("horizon_minutes"), errors="coerce"),
+                        "minutes_to_close": pd.to_numeric(r.get("minutes_to_close"), errors="coerce"),
+                        "target_timestamp": str(target_ts_raw),
+                        "model_version": str(r.get("model_version") or ""),
+                        "data_readiness_score": r.get("data_readiness_score"),
+                        "actual_market_value": actual_val,
+                        "reference_price": pd.to_numeric(r.get("reference_price"), errors="coerce"),
+                        "reference_price_source": str(r.get("reference_price_source") or ""),
+                        "predicted_price": pd.to_numeric(r.get("predicted_price_session_close"), errors="coerce"),
+                    },
+                    "actual_price": actual_val,
+                    "file_stored": True,
+                    "manifest_status": "STORED",
+                    "prediction_stored": True,
+                    "snapshot_stored": True,
+                    "prediction_snapshot_link_status": "MATCHED_TO_SNAPSHOT_QUOTE",
+                })
+
+    if not slots:
+        rows = latest.get("rows")
+        if rows is None or rows.empty:
+            return None
+        sym_rows = rows.loc[rows["symbol"].astype(str).str.upper().eq(canonical)]
+        if sym_rows.empty:
+            return None
+        r = sym_rows.iloc[0]
+        cycle_ts = pd.to_datetime(latest.get("cycle_minute_ist"), errors="coerce")
+        if pd.isna(cycle_ts):
+            return None
+        cycle_ts = cycle_ts.tz_localize("Asia/Kolkata") if cycle_ts.tzinfo is None else cycle_ts.tz_convert("Asia/Kolkata")
+        minute_key = cycle_ts.strftime("%Y%m%d_%H%M")
+        actual_price = pd.to_numeric(r.get("actual_observed_price"), errors="coerce")
+        actual_val = float(actual_price) if pd.notna(actual_price) else None
+        target_ts_raw = str(r.get("target_timestamp") or "")
+        horizon_label = str(r.get("prediction_horizon") or r.get("model_target") or "session_close")
+        slots = [{
+            "slot_ist": cycle_ts.isoformat(),
+            "minute_key": minute_key,
+            "slot_label": cycle_ts.strftime("%H:%M IST"),
+            "horizon_minutes": int(pd.to_numeric(r.get("horizon_minutes"), errors="coerce") or 15),
+            "is_upcoming": False,
+            "is_lagging": False,
+            "prediction": {
+                "symbol": canonical,
+                "issued_at": cycle_ts.isoformat(),
+                "horizon": horizon_label,
+                "prediction_horizon": horizon_label,
+                "target_ts": target_ts_raw,
+                "prediction_status": str(r.get("prediction_status") or "PREDICTED"),
+                "signal": str(r.get("signal") or "HOLD"),
+                "probability_up": pd.to_numeric(r.get("probability_up_session_close"), errors="coerce"),
+                "expected_return": pd.to_numeric(r.get("expected_return_session_close"), errors="coerce"),
+                "horizon_minutes": pd.to_numeric(r.get("horizon_minutes"), errors="coerce"),
+                "minutes_to_close": pd.to_numeric(r.get("minutes_to_close"), errors="coerce"),
+                "target_timestamp": target_ts_raw,
+                "model_version": str(r.get("model_version") or ""),
+                "data_readiness_score": r.get("data_readiness_score"),
+                "actual_market_value": actual_val,
+                "reference_price": pd.to_numeric(r.get("reference_price"), errors="coerce"),
+                "reference_price_source": str(r.get("reference_price_source") or ""),
+                "predicted_price": pd.to_numeric(r.get("predicted_price_session_close"), errors="coerce"),
+            },
+            "actual_price": actual_val,
+            "file_stored": True,
+            "manifest_status": "STORED",
+            "prediction_stored": True,
+            "snapshot_stored": True,
+            "prediction_snapshot_link_status": "MATCHED_TO_SNAPSHOT_QUOTE",
+        }]
+
+    slots.sort(key=lambda item: str(item.get("slot_ist") or ""))
     return {
         "status": "OK",
-        "session_date": latest.get("session_date"),
-        "slots": [slot],
-        "total_slots": 1,
+        "session_date": session_date,
+        "slots": slots,
+        "total_slots": len(slots),
         "retained_after_close": False,
         "source_mode": latest.get("source_mode"),
         "is_fixture": bool(latest.get("is_fixture")),
