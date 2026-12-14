@@ -9,21 +9,33 @@ global Refresh button) re-runs the whole script.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import html
+import inspect
 import io
 import json
 import os
+from pathlib import Path
 import re
 from datetime import timedelta
 
 import pandas as pd
 import numpy as np
+import pyarrow.parquet as pq
 import streamlit as st
 import subprocess
 import sys
 
+from forecast_identity import (
+    dedupe_exact_prediction_identity,
+    normalize_ist_timestamp,
+    normalize_prediction_frame,
+    parse_horizon_label,
+)
+from prediction_ledger import ledger_file_cache_key, load_canonical_records
 from ui_charts import (
     build_delivery_candlestick_forecast_chart,
+    build_horizon_forecast_vs_actual_chart,
     build_intraday_price_chart,
     build_market_breadth_chart,
     build_watchlist_buzz_chart,
@@ -35,7 +47,11 @@ from ui_charts import (
     signal_pill_html,
 )
 
-from slot_table import carry_reason
+from slot_table import (
+    build_live_action_rows,
+    build_revision_audit_rows,
+    carry_reason,
+)
 from intraday_slot_forecast import (
     forecast_unpredicted_slots,
     normalize_5m_ohlcv,
@@ -152,6 +168,223 @@ from market_watchlist import (
 )
 
 
+_CACHE_DATA_SUPPORTS_REFRESH_MODE = (
+    "refresh_mode" in inspect.signature(st.cache_data).parameters
+)
+_FRAGMENT_SUPPORTS_PARALLEL = (
+    "parallel" in inspect.signature(st.fragment).parameters
+)
+_BG_CACHE_KWARGS: dict[str, object] = (
+    {"refresh_mode": "background"} if _CACHE_DATA_SUPPORTS_REFRESH_MODE else {}
+)
+_PARALLEL_FRAGMENT_KWARGS: dict[str, object] = (
+    {"parallel": True} if _FRAGMENT_SUPPORTS_PARALLEL else {}
+)
+
+_SNAPSHOT_QUOTE_COLUMNS: tuple[str, ...] = (
+    "symbol",
+    "instrument_code",
+    "quote_status",
+    "actual_observed_price",
+    "quote_observed_at_utc",
+    "quote_observed_at_ist",
+)
+
+_SNAPSHOT_PREDICTION_COLUMNS: tuple[str, ...] = (
+    "symbol",
+    "prediction_status",
+    "signal",
+    "probability_up_session_close",
+    "probability_up_30m",
+    "expected_return_session_close",
+    "expected_return_30m",
+    "horizon_minutes",
+    "minutes_to_close",
+    "target_timestamp",
+    "target_ts",
+    "snapshot_minute_ist",
+    "decision_bar_ist",
+    "decision_timestamp",
+    "issued_at",
+    "horizon",
+    "horizon_min",
+    "confidence",
+    "data_readiness_score",
+    "model_version",
+    "model_target",
+    "prediction_horizon",
+    "forecast_target_timestamp_utc",
+    "actual_market_value",
+    "actual_observed_at_utc",
+    "actual_quote_status",
+    "actual_quote_age_seconds",
+    "reference_price",
+    "reference_price_source",
+    "predicted_price_session_close",
+    "predicted_price_session_close_calibrated",
+    "source_snapshot_drive_path",
+    "error",
+)
+
+_SLOT_PREDICTION_COLUMNS: tuple[str, ...] = (
+    "symbol",
+    "prediction_status",
+    "signal",
+    "probability_up_session_close",
+    "probability_up_30m",
+    "expected_return_session_close",
+    "expected_return_30m",
+    "horizon_minutes",
+    "minutes_to_close",
+    "target_timestamp",
+    "target_ts",
+    "snapshot_minute_ist",
+    "decision_bar_ist",
+    "decision_timestamp",
+    "issued_at",
+    "horizon",
+    "horizon_min",
+    "prediction_horizon",
+    "model_target",
+    "model_version",
+    "data_readiness_score",
+    "actual_market_value",
+    "reference_price",
+    "reference_price_source",
+    "predicted_price_session_close",
+    "predicted_price_session_close_calibrated",
+)
+
+
+@st.cache_resource(ttl=300)
+def _drive_store_resource():
+    from persistent_store import GoogleDriveStore
+
+    return GoogleDriveStore()
+
+
+@st.cache_data(ttl=120, max_entries=128, show_spinner=False, **_BG_CACHE_KWARGS)
+def _cached_drive_folder_id(parts: tuple[str, ...]) -> str | None:
+    store = _drive_store_resource()
+    parent = store.root_id
+    for part in parts:
+        hit = store._find_child(parent, part, "application/vnd.google-apps.folder")
+        if not hit:
+            return None
+        parent = hit["id"]
+    return parent
+
+
+@st.cache_data(ttl=45, max_entries=64, show_spinner=False, **_BG_CACHE_KWARGS)
+def _cached_drive_children(parent_id: str, refresh_revision: int = 0) -> list[dict]:
+    del refresh_revision
+    store = _drive_store_resource()
+    items: list[dict] = []
+    page_token = None
+    while True:
+        params = {
+            "q": f"'{parent_id}' in parents and trashed = false",
+            "spaces": "drive",
+            "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,size)",
+            "pageSize": 1000,
+            "includeItemsFromAllDrives": True,
+            "supportsAllDrives": True,
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        response = store.service.files().list(**params).execute()
+        items.extend(response.get("files") or [])
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            return items
+
+
+@st.cache_data(ttl=1800, max_entries=512, show_spinner=False, **_BG_CACHE_KWARGS)
+def _cached_drive_file_bytes(file_id: str, modified_time: str = "") -> bytes:
+    """Download an immutable Drive file revision keyed by ``(file_id, modified_time)``."""
+    del modified_time
+    store = _drive_store_resource()
+    raw = store.service.files().get_media(fileId=file_id).execute()
+    return raw.read() if hasattr(raw, "read") else bytes(raw)
+
+
+@st.cache_data(ttl=1800, max_entries=512, show_spinner=False, **_BG_CACHE_KWARGS)
+def _cached_drive_parquet_columns(
+    file_id: str,
+    modified_time: str = "",
+    columns: tuple[str, ...] | None = None,
+) -> pd.DataFrame:
+    """Download & project required parquet columns once per ``(file_id, modified_time)``."""
+    payload = _cached_drive_file_bytes(file_id, modified_time)
+    if not payload:
+        return pd.DataFrame()
+    buf = io.BytesIO(payload)
+    if columns:
+        try:
+            available = set(pq.read_schema(buf).names)
+            selected = [col for col in columns if col in available]
+            buf.seek(0)
+            return pd.read_parquet(buf, columns=selected or None)
+        except Exception:
+            buf.seek(0)
+    return pd.read_parquet(buf)
+
+
+@st.cache_data(ttl=60, max_entries=32, show_spinner=False, **_BG_CACHE_KWARGS)
+def _cached_local_ledger_history(
+    path_str: str, cache_key: tuple[str, int, int]
+) -> pd.DataFrame:
+    """Load local JSONL/CSV ledger invalidated automatically on ``(mtime_ns, size)``."""
+    del cache_key
+    p = Path(path_str)
+    if not p.is_file():
+        return pd.DataFrame()
+    return load_canonical_records(p, include_out_of_session=True)
+
+
+def _load_active_local_prediction_history(symbol_root: str) -> pd.DataFrame:
+    """Collect append-only local ledger predictions for the active session/symbol."""
+    canon = str(symbol_root or "").strip().upper().replace(".NS", "").replace(".BO", "")
+    if not canon:
+        return pd.DataFrame()
+    base = Path(__file__).resolve().parent / "data"
+    candidates: list[Path] = []
+    for sub in (
+        base / "intraday_worker",
+        base / "prediction_ledger",
+    ):
+        if sub.is_dir():
+            for ext in ("*.jsonl", "*.csv"):
+                for p in sorted(sub.glob(ext)):
+                    if "validation" in p.name.lower() or "scorecard" in p.name.lower():
+                        continue
+                    candidates.append(p)
+    frames: list[pd.DataFrame] = []
+    for p in candidates[:12]:
+        try:
+            df = _cached_local_ledger_history(str(p), ledger_file_cache_key(p))
+            if not df.empty and "symbol" in df.columns:
+                sym_df = df.loc[df["symbol"].astype(str).str.upper().eq(canon)]
+                if not sym_df.empty:
+                    frames.append(sym_df)
+        except Exception:
+            continue
+    if not frames:
+        return pd.DataFrame()
+    return dedupe_exact_prediction_identity(pd.concat(frames, ignore_index=True, sort=False))
+
+
+@st.cache_data(ttl=300, max_entries=128, show_spinner=False, **_BG_CACHE_KWARGS)
+def _cached_target_session_close(symbol_root: str, target_date_iso: str) -> pd.DataFrame:
+    target_ts = pd.Timestamp(target_date_iso)
+    return nse_fetch_equity_history(
+        symbol_root,
+        target_ts - pd.Timedelta(days=2),
+        target_ts + pd.Timedelta(days=1),
+        sync_drive=False,
+    )
+
+
 def _live_refresh_every(seconds: int, market_open: bool | None = None) -> str | None:
     """Return a fragment refresh interval only while the NSE cash market is open.
 
@@ -183,7 +416,56 @@ def _prediction_status_counts(view: pd.DataFrame) -> dict[str, int]:
     return {str(key): int(value) for key, value in counts.items()}
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+def _list_recent_drive_sessions(root_parts: tuple[str, ...], refresh_revision: int = 0, limit: int = 10) -> list[tuple[pd.Timestamp, str]]:
+    """Find newest YYYY/MM/DD session folders on Drive with minimal API round trips."""
+    base_id = _cached_drive_folder_id(root_parts)
+    if not base_id:
+        return []
+    sessions: list[tuple[pd.Timestamp, str]] = []
+    years = sorted(
+        (
+            f for f in _cached_drive_children(base_id, refresh_revision)
+            if f.get("mimeType") == "application/vnd.google-apps.folder"
+            and str(f.get("name") or "").isdigit()
+            and len(str(f.get("name") or "")) == 4
+        ),
+        key=lambda f: str(f.get("name")),
+        reverse=True,
+    )
+    for y_item in years[:2]:
+        months = sorted(
+            (
+                f for f in _cached_drive_children(y_item["id"], refresh_revision)
+                if f.get("mimeType") == "application/vnd.google-apps.folder"
+                and str(f.get("name") or "").isdigit()
+            ),
+            key=lambda f: str(f.get("name")),
+            reverse=True,
+        )
+        for m_item in months:
+            days = sorted(
+                (
+                    f for f in _cached_drive_children(m_item["id"], refresh_revision)
+                    if f.get("mimeType") == "application/vnd.google-apps.folder"
+                    and str(f.get("name") or "").isdigit()
+                ),
+                key=lambda f: str(f.get("name")),
+                reverse=True,
+            )
+            for d_item in days:
+                try:
+                    dt = pd.Timestamp(
+                        f"{y_item['name']}-{int(m_item['name']):02d}-{int(d_item['name']):02d}"
+                    )
+                    sessions.append((dt, d_item["id"]))
+                except Exception:
+                    continue
+                if len(sessions) >= limit:
+                    return sessions
+    return sessions
+
+
+@st.cache_data(ttl=60, show_spinner=False, **_BG_CACHE_KWARGS)
 def _cached_latest_all_nse_5m_snapshot(
     refresh_revision: int = 0,
     prefer_ready_cycles: bool = True,
@@ -212,45 +494,6 @@ def _cached_latest_all_nse_5m_snapshot(
                 "reason": drive.get("reason") or "Google Drive is not configured or reachable.",
             }
 
-        from persistent_store import GoogleDriveStore
-
-        store = GoogleDriveStore()
-
-        def folder_id(parts: list[str]) -> str | None:
-            parent = store.root_id
-            for part in parts:
-                hit = store._find_child(
-                    parent, part, "application/vnd.google-apps.folder"
-                )
-                if not hit:
-                    return None
-                parent = hit["id"]
-            return parent
-
-        def list_children(parent: str) -> list[dict]:
-            items = []
-            page_token = None
-            while True:
-                params = {
-                    "q": f"'{parent}' in parents and trashed = false",
-                    "spaces": "drive",
-                    "fields": "nextPageToken,files(id,name,mimeType,modifiedTime)",
-                    "pageSize": 1000,
-                    "includeItemsFromAllDrives": True,
-                    "supportsAllDrives": True,
-                }
-                if page_token:
-                    params["pageToken"] = page_token
-                response = store.service.files().list(**params).execute()
-                items.extend(response.get("files") or [])
-                page_token = response.get("nextPageToken")
-                if not page_token:
-                    return items
-
-        def read_bytes(file_id: str) -> bytes:
-            raw = store.service.files().get_media(fileId=file_id).execute()
-            return raw.read() if hasattr(raw, "read") else bytes(raw)
-
         def normalize_symbols(frame: pd.DataFrame) -> pd.DataFrame:
             x = frame.copy()
             x["symbol"] = (
@@ -260,16 +503,14 @@ def _cached_latest_all_nse_5m_snapshot(
             )
             return x
 
-        today = pd.Timestamp.now(tz="Asia/Kolkata").date()
-        for offset in range(22):
-            session = today - timedelta(days=offset)
-            quote_folder = folder_id([
-                "production_data", "all_universe_minute_snapshots",
-                f"{session:%Y}", f"{session:%m}", f"{session:%d}",
-            ])
-            if not quote_folder:
-                continue
-            quote_files = list_children(quote_folder)
+        session_folders = _list_recent_drive_sessions(
+            ("production_data", "all_universe_minute_snapshots"),
+            refresh_revision=refresh_revision,
+            limit=12,
+        )
+        for session_dt, quote_folder in session_folders:
+            session = session_dt.date()
+            quote_files = _cached_drive_children(quote_folder, refresh_revision)
             quote_by_name = {item.get("name"): item for item in quote_files}
             manifests = sorted(
                 (
@@ -281,27 +522,50 @@ def _cached_latest_all_nse_5m_snapshot(
             )
             if not manifests:
                 continue
-            prediction_folder = folder_id([
+            prediction_folder = _cached_drive_folder_id((
                 "production_data", "all_nse_minute_predictions",
                 f"{session:%Y}", f"{session:%m}", f"{session:%d}",
-            ])
+            ))
             prediction_files = (
-                {item.get("name"): item for item in list_children(prediction_folder)}
+                {item.get("name"): item for item in _cached_drive_children(prediction_folder, refresh_revision)}
                 if prediction_folder
                 else {}
             )
 
-            # Describe the newest stored snapshot cycles. Prediction persistence
-            # trails quote capture by a slot or two, so a cycle only becomes
-            # displayable once its own prediction file exists and its prediction
-            # manifest reports STORED.
-            candidates: list[dict] = []
-            for manifest_file in manifests:
-                if len(candidates) >= PREDICTION_CYCLE_LOOKBACK_SLOTS:
-                    break
+            top_manifests = manifests[:PREDICTION_CYCLE_LOOKBACK_SLOTS]
+
+            def _prefetch_manifest(item: dict) -> tuple[str, dict | None, str | None]:
+                m_id = str(item.get("id") or "")
+                m_mod = str(item.get("modifiedTime") or "")
                 try:
-                    capture_manifest = json.loads(read_bytes(manifest_file["id"]).decode("utf-8"))
+                    cap_manifest = json.loads(_cached_drive_file_bytes(m_id, m_mod).decode("utf-8"))
                 except Exception:
+                    return ("", None, None)
+                minute_key = str(item["name"])[9:22]
+                pred_mf = prediction_files.get(f"manifest_{minute_key}.json")
+                pred_status = None
+                if pred_mf and pred_mf.get("id"):
+                    try:
+                        pred_status = json.loads(
+                            _cached_drive_file_bytes(
+                                str(pred_mf["id"]), str(pred_mf.get("modifiedTime") or "")
+                            ).decode("utf-8")
+                        ).get("status")
+                    except Exception:
+                        pred_status = None
+                return (minute_key, cap_manifest, pred_status)
+
+            manifest_results: list[tuple[dict, tuple[str, dict | None, str | None]]] = []
+            if len(top_manifests) <= 2:
+                for m_item in top_manifests:
+                    manifest_results.append((m_item, _prefetch_manifest(m_item)))
+            else:
+                with ThreadPoolExecutor(max_workers=min(4, len(top_manifests))) as pool:
+                    manifest_results = list(zip(top_manifests, pool.map(_prefetch_manifest, top_manifests)))
+
+            candidates: list[dict] = []
+            for _manifest_file, (minute_key, capture_manifest, prediction_manifest_status) in manifest_results:
+                if not capture_manifest or not minute_key:
                     continue
                 snapshot_path = str(
                     capture_manifest.get("snapshot_drive_path")
@@ -320,17 +584,6 @@ def _cached_latest_all_nse_5m_snapshot(
                 )
                 if not snapshot_stored:
                     continue
-
-                minute_key = str(manifest_file["name"])[9:22]
-                prediction_manifest_file = prediction_files.get(f"manifest_{minute_key}.json")
-                prediction_manifest_status = None
-                if prediction_manifest_file:
-                    try:
-                        prediction_manifest_status = json.loads(
-                            read_bytes(prediction_manifest_file["id"]).decode("utf-8")
-                        ).get("status")
-                    except Exception:
-                        prediction_manifest_status = None
                 candidates.append({
                     "minute_key": minute_key,
                     "capture_manifest": capture_manifest,
@@ -353,9 +606,12 @@ def _cached_latest_all_nse_5m_snapshot(
             for candidate in chosen_cycles:
                 capture_manifest = candidate["capture_manifest"]
                 minute_key = candidate["minute_key"]
+                snap_item = candidate["snapshot_file"]
                 try:
-                    quote_frame = pd.read_parquet(
-                        io.BytesIO(read_bytes(candidate["snapshot_file"]["id"]))
+                    quote_frame = _cached_drive_parquet_columns(
+                        str(snap_item["id"]),
+                        str(snap_item.get("modifiedTime") or ""),
+                        _SNAPSHOT_QUOTE_COLUMNS,
                     )
                 except Exception:
                     continue
@@ -375,43 +631,46 @@ def _cached_latest_all_nse_5m_snapshot(
                 prediction_frame = pd.DataFrame()
                 prediction_file_stored = False
                 prediction_manifest_file = prediction_files.get(f"manifest_{minute_key}.json")
-                if prediction_manifest_file:
+                if prediction_manifest_file and prediction_manifest_file.get("id"):
                     try:
                         prediction_manifest = json.loads(
-                            read_bytes(prediction_manifest_file["id"]).decode("utf-8")
+                            _cached_drive_file_bytes(
+                                str(prediction_manifest_file["id"]),
+                                str(prediction_manifest_file.get("modifiedTime") or ""),
+                            ).decode("utf-8")
                         )
                     except Exception:
                         prediction_manifest = {}
                 prediction_file = candidate["prediction_file"]
-                if prediction_file:
+                if prediction_file and prediction_file.get("id"):
                     try:
-                        prediction_frame = pd.read_parquet(
-                            io.BytesIO(read_bytes(prediction_file["id"]))
+                        prediction_frame = _cached_drive_parquet_columns(
+                            str(prediction_file["id"]),
+                            str(prediction_file.get("modifiedTime") or ""),
+                            _SNAPSHOT_PREDICTION_COLUMNS,
                         )
                         prediction_file_stored = True
                     except Exception:
                         prediction_frame = pd.DataFrame()
 
+                prediction_history = pd.DataFrame()
                 if not prediction_frame.empty and "symbol" in prediction_frame.columns:
                     prediction_frame = normalize_symbols(prediction_frame)
+                    prediction_history = dedupe_exact_prediction_identity(prediction_frame)
+                    # For the point-in-time screener row per symbol, pick latest issued_at
+                    # while preserving full composite prediction_history alongside it.
+                    if "issued_at" in prediction_history.columns and not prediction_history.empty:
+                        live_latest = prediction_history.sort_values(
+                            ["symbol", "issued_at", "horizon_min"], kind="mergesort"
+                        )
+                        dedup_frame = live_latest.drop_duplicates("symbol", keep="last").copy()
+                    else:
+                        dedup_frame = prediction_frame.copy()
                     keep = [
-                        "symbol", "prediction_status", "signal",
-                        "probability_up_session_close", "probability_up_30m",
-                        "expected_return_session_close", "expected_return_30m",
-                        "horizon_minutes", "minutes_to_close", "target_timestamp",
-                        "snapshot_minute_ist", "confidence", "data_readiness_score",
-                        "model_version", "model_target", "prediction_horizon",
-                        "forecast_target_timestamp_utc",
-                        "actual_market_value", "actual_observed_at_utc",
-                        "actual_quote_status", "actual_quote_age_seconds",
-                        "reference_price", "reference_price_source",
-                        "predicted_price_session_close",
-                        "predicted_price_session_close_calibrated",
-                        "source_snapshot_drive_path", "error",
+                        column for column in _SNAPSHOT_PREDICTION_COLUMNS
+                        if column in dedup_frame.columns
                     ]
-                    prediction_frame = prediction_frame[
-                        [column for column in keep if column in prediction_frame.columns]
-                    ].drop_duplicates("symbol", keep="last")
+                    prediction_frame = dedup_frame[keep].drop_duplicates("symbol", keep="last")
                     prediction_frame["_prediction_row_stored"] = True
                     view = quote_frame.merge(prediction_frame, on="symbol", how="left")
                 else:
@@ -520,11 +779,10 @@ def _cached_latest_all_nse_5m_snapshot(
                         else "NO_READY_PREDICTIONS_IN_THIS_CYCLE"
                     ),
                     "rows": view,
+                    "prediction_history": prediction_history,
                 }
                 if ready_prediction_count > 0 or not prefer_ready_cycles:
                     return payload
-                # Keep the newest complete cycle as a fallback, but keep looking
-                # for an older cycle that actually has ready prediction rows.
                 if fallback_payload is None:
                     fallback_payload = payload
             if fallback_payload is not None:
@@ -543,25 +801,22 @@ def _cached_latest_all_nse_5m_snapshot(
 
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
+@st.cache_data(ttl=1800, show_spinner=False, **_BG_CACHE_KWARGS)
 def _cached_drive_5m_parquet(remote_parts: tuple[str, ...]) -> pd.DataFrame:
     """Download and normalize one 5-minute OHLCV parquet from Google Drive."""
     try:
-        from persistent_store import GoogleDriveStore
-
-        store = GoogleDriveStore()
-        parent = store.root_id
-        for part in remote_parts[:-1]:
-            hit = store._find_child(parent, part, "application/vnd.google-apps.folder")
-            if not hit:
-                return pd.DataFrame()
-            parent = hit["id"]
-        file_item = store._find_child(parent, remote_parts[-1])
+        parent = _cached_drive_folder_id(tuple(remote_parts[:-1]))
+        if not parent:
+            return pd.DataFrame()
+        file_item = _drive_store_resource()._find_child(parent, remote_parts[-1])
         if not file_item:
             return pd.DataFrame()
-        raw = store.service.files().get_media(fileId=file_item["id"]).execute()
-        payload = raw.read() if hasattr(raw, "read") else bytes(raw)
-        return normalize_5m_ohlcv(pd.read_parquet(io.BytesIO(payload)))
+        df = _cached_drive_parquet_columns(
+            str(file_item["id"]),
+            str(file_item.get("modifiedTime") or ""),
+            None,
+        )
+        return normalize_5m_ohlcv(df)
     except Exception:
         return pd.DataFrame()
 
@@ -675,25 +930,21 @@ def _cached_horizon_champion_bundle(refresh_revision: int = 0) -> tuple[dict[str
     return load_horizon_bundle_from_drive()
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
+@st.cache_data(ttl=1800, show_spinner=False, **_BG_CACHE_KWARGS)
 def _cached_drive_raw_parquet(remote_parts: tuple[str, ...]) -> pd.DataFrame | None:
     """Best-effort download of an auxiliary parquet table (F&O or daily_context) from Drive."""
     try:
-        from persistent_store import GoogleDriveStore
-
-        store = GoogleDriveStore()
-        parent = store.root_id
-        for part in remote_parts[:-1]:
-            hit = store._find_child(parent, part, "application/vnd.google-apps.folder")
-            if not hit:
-                return None
-            parent = hit["id"]
-        file_item = store._find_child(parent, remote_parts[-1])
+        parent = _cached_drive_folder_id(tuple(remote_parts[:-1]))
+        if not parent:
+            return None
+        file_item = _drive_store_resource()._find_child(parent, remote_parts[-1])
         if not file_item:
             return None
-        raw = store.service.files().get_media(fileId=file_item["id"]).execute()
-        payload = raw.read() if hasattr(raw, "read") else bytes(raw)
-        return pd.read_parquet(io.BytesIO(payload))
+        return _cached_drive_parquet_columns(
+            str(file_item["id"]),
+            str(file_item.get("modifiedTime") or ""),
+            None,
+        )
     except Exception:
         return None
 
@@ -714,24 +965,18 @@ def _cached_v2_auxiliary_context() -> tuple[pd.DataFrame | None, pd.DataFrame | 
     return fno_df, ctx_df
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False, **_BG_CACHE_KWARGS)
 def _cached_all_nse_session_close_predictions(
     selected_symbol: str, refresh_revision: int = 0
 ) -> dict[str, Any]:
-    """Return per-slot session-close predictions for the selected symbol.
+    """Return per-slot predictions and composite ``prediction_history`` for ``selected_symbol``.
 
-    During the regular session the table shows the recently persisted cycles
-    plus the remaining slots. After the close it keeps the just-completed
-    session visible until two hours before the next NSE open (07:15 IST on the
-    next trading day), then returns ``PRE_OPEN_RESET`` for the upcoming
-    session.
-
-    Each slot is a separate persisted prediction cycle (e.g. 11:20, 11:25,
-    ... 15:30). The desk shows stored cycles before the current slot as well
-    as the remaining ones, because prediction persistence always trails the
-    clock by at least part of a slot. A forward-only window would therefore
-    render an all-PENDING table even though stored forecasts exist.
+    Uses per-file ``(file_id, modifiedTime)`` caching + Parquet column projection so
+    switching symbols or reruns do not re-download Drive parquets, and preserves every
+    issued ``(symbol, issued_at, horizon, target_ts)`` record in ``Asia/Kolkata``.
     """
+    from forecast_identity import extract_prediction_history_from_slots
+
     drive = persistent_drive_status()
     if not drive.get("configured") or drive.get("reachable") is False:
         try:
@@ -739,6 +984,14 @@ def _cached_all_nse_session_close_predictions(
 
             local_slots = load_local_session_slots(selected_symbol)
             if local_slots is not None:
+                slot_hist = extract_prediction_history_from_slots(
+                    local_slots.get("slots") or [], symbol=selected_symbol
+                )
+                local_ledger_hist = _load_active_local_prediction_history(selected_symbol)
+                combined_hist = dedupe_exact_prediction_identity(
+                    pd.concat([slot_hist, local_ledger_hist], ignore_index=True, sort=False)
+                )
+                local_slots["prediction_history"] = combined_hist
                 return local_slots
         except Exception:
             pass
@@ -746,45 +999,6 @@ def _cached_all_nse_session_close_predictions(
             "status": "DRIVE_UNAVAILABLE",
             "reason": drive.get("reason") or "Google Drive is not configured or reachable.",
         }
-
-    from persistent_store import GoogleDriveStore
-
-    store = GoogleDriveStore()
-
-    def folder_id(parts: list[str]) -> str | None:
-        parent = store.root_id
-        for part in parts:
-            hit = store._find_child(
-                parent, part, "application/vnd.google-apps.folder"
-            )
-            if not hit:
-                return None
-            parent = hit["id"]
-        return parent
-
-    def list_children(parent: str) -> list[dict]:
-        items = []
-        page_token = None
-        while True:
-            params = {
-                "q": f"'{parent}' in parents and trashed = false",
-                "spaces": "drive",
-                "fields": "nextPageToken,files(id,name,mimeType,modifiedTime)",
-                "pageSize": 1000,
-                "includeItemsFromAllDrives": True,
-                "supportsAllDrives": True,
-            }
-            if page_token:
-                params["pageToken"] = page_token
-            response = store.service.files().list(**params).execute()
-            items.extend(response.get("files") or [])
-            page_token = response.get("nextPageToken")
-            if not page_token:
-                return items
-
-    def read_bytes(file_id: str) -> bytes:
-        raw = store.service.files().get_media(fileId=file_id).execute()
-        return raw.read() if hasattr(raw, "read") else bytes(raw)
 
     def normalize_symbols(frame: pd.DataFrame) -> pd.DataFrame:
         x = frame.copy()
@@ -803,6 +1017,7 @@ def _cached_all_nse_session_close_predictions(
             "status": "PRE_OPEN_RESET",
             "session_date": None,
             "slots": [],
+            "prediction_history": pd.DataFrame(),
             "reason": (
                 "The intraday prediction table resets two hours before the "
                 "next NSE open."
@@ -822,75 +1037,124 @@ def _cached_all_nse_session_close_predictions(
     session_date = display_session.session_date
     retained_after_close = bool(display_session.retained_after_close)
 
-    # Include the most recently persisted cycles before the current slot so
-    # stored predictions stay visible while the current slot is inferred, and
-    # stop a few slots ahead because every forecast targets the 15:30 close.
     window_start, window_end, current, close_ts = session_slot_window(
         now_ist, session_day=session_date
     )
 
-    prediction_folder = folder_id([
+    prediction_folder = _cached_drive_folder_id((
         "production_data", "all_nse_minute_predictions",
         f"{session_date:%Y}", f"{session_date:%m}", f"{session_date:%d}",
-    ])
+    ))
     prediction_files: dict[str, Any] = {}
     if prediction_folder:
         prediction_files = {
-            item.get("name"): item for item in list_children(prediction_folder)
+            item.get("name"): item for item in _cached_drive_children(prediction_folder, refresh_revision)
         }
 
-    # Quote snapshots carry the live actual price observed at each 5-minute
-    # session slot. Read them from the all_universe_minute_snapshots namespace
-    # so every slot shows its own actual price (distinct from the carried
-    # prediction's stale actual_market_value).
-    quote_folder = folder_id([
+    quote_folder = _cached_drive_folder_id((
         "production_data", "all_universe_minute_snapshots",
         f"{session_date:%Y}", f"{session_date:%m}", f"{session_date:%d}",
-    ])
+    ))
     quote_files: dict[str, Any] = {}
     if quote_folder:
         quote_files = {
-            item.get("name"): item for item in list_children(quote_folder)
+            item.get("name"): item
+            for item in _cached_drive_children(quote_folder, refresh_revision)
             if str(item.get("name") or "").startswith("snapshot_")
         }
 
     canonical = str(selected_symbol or "").strip().upper()
     canonical = canonical.replace(".NS", "").replace(".BO", "")
 
+    slot_times: list[pd.Timestamp] = []
+    cur_slot = window_start
+    while cur_slot <= window_end:
+        slot_times.append(cur_slot)
+        cur_slot += pd.Timedelta(minutes=5)
+
+    # Pre-warm Drive parquet & manifest caches concurrently across the window
+    # (cached per (file_id, modifiedTime), so subsequent symbols hit 0 network I/O).
+    fetch_jobs: list[tuple[str, dict[str, Any]]] = []
+    for stime in slot_times:
+        mkey = stime.strftime("%Y%m%d_%H%M")
+        pf = prediction_files.get(f"predictions_{mkey}.parquet")
+        mf = prediction_files.get(f"manifest_{mkey}.json")
+        qf = quote_files.get(f"snapshot_{mkey}.parquet")
+        if pf and pf.get("id"):
+            fetch_jobs.append(("pred", pf))
+            if mf and mf.get("id"):
+                fetch_jobs.append(("manifest", mf))
+        if qf and qf.get("id"):
+            fetch_jobs.append(("quote", qf))
+
+    if len(fetch_jobs) > 2:
+        def _warm_drive_item(job: tuple[str, dict[str, Any]]) -> None:
+            kind, meta = job
+            fid = str(meta["id"])
+            mod = str(meta.get("modifiedTime") or "")
+            try:
+                if kind == "manifest":
+                    _cached_drive_file_bytes(fid, mod)
+                elif kind == "pred":
+                    _cached_drive_parquet_columns(fid, mod, _SLOT_PREDICTION_COLUMNS)
+                else:
+                    _cached_drive_parquet_columns(fid, mod, ("symbol", "actual_observed_price"))
+            except Exception:
+                pass
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(_warm_drive_item, fetch_jobs))
+
     slots: list[dict[str, Any]] = []
-    slot = window_start
-    while slot <= window_end:
+    for slot in slot_times:
         minute_key = slot.strftime("%Y%m%d_%H%M")
         prediction_file = prediction_files.get(f"predictions_{minute_key}.parquet")
         prediction_manifest_file = prediction_files.get(f"manifest_{minute_key}.json")
         quote_file = quote_files.get(f"snapshot_{minute_key}.parquet")
 
-        # Only read the manifest for slots that actually stored a prediction
-        # file; the manifest cannot exist without it and every extra Drive
-        # read slows the 60s refresh down.
         manifest_status = None
-        if prediction_file and prediction_manifest_file:
+        if prediction_file and prediction_manifest_file and prediction_manifest_file.get("id"):
             try:
                 manifest_status = json.loads(
-                    read_bytes(prediction_manifest_file["id"]).decode("utf-8")
+                    _cached_drive_file_bytes(
+                        str(prediction_manifest_file["id"]),
+                        str(prediction_manifest_file.get("modifiedTime") or ""),
+                    ).decode("utf-8")
                 ).get("status")
             except Exception:
                 manifest_status = None
 
         row_data: dict[str, Any] | None = None
         file_stored = bool(prediction_file)
-        if prediction_file:
+        if prediction_file and prediction_file.get("id"):
             try:
-                frame = pd.read_parquet(
-                    io.BytesIO(read_bytes(prediction_file["id"]))
+                frame = _cached_drive_parquet_columns(
+                    str(prediction_file["id"]),
+                    str(prediction_file.get("modifiedTime") or ""),
+                    _SLOT_PREDICTION_COLUMNS,
                 )
                 if not frame.empty and "symbol" in frame.columns:
                     frame = normalize_symbols(frame)
                     sym_rows = frame.loc[frame["symbol"].eq(canonical)]
                     if not sym_rows.empty:
-                        r = sym_rows.iloc[0]
+                        r = sym_rows.iloc[-1]
+                        issued_val = normalize_ist_timestamp(
+                            r.get("issued_at") or r.get("decision_timestamp") or r.get("snapshot_minute_ist") or slot
+                        )
+                        target_val = normalize_ist_timestamp(
+                            r.get("target_ts") or r.get("target_timestamp") or close_ts
+                        )
+                        h_label, _ = parse_horizon_label(
+                            r.get("horizon") or r.get("prediction_horizon") or r.get("model_target") or "session_close",
+                            r.get("horizon_min") or r.get("horizon_minutes"),
+                            issued_at=issued_val,
+                            target_ts=target_val,
+                        )
                         row_data = {
                             "symbol": str(r.get("symbol") or canonical),
+                            "issued_at": issued_val.isoformat() if pd.notna(issued_val) else slot.isoformat(),
+                            "horizon": h_label,
+                            "target_ts": target_val.isoformat() if pd.notna(target_val) else close_ts.isoformat(),
                             "prediction_status": str(r.get("prediction_status") or ""),
                             "signal": str(r.get("signal") or "HOLD"),
                             "probability_up": pd.to_numeric(
@@ -911,7 +1175,7 @@ def _cached_all_nse_session_close_predictions(
                             "minutes_to_close": pd.to_numeric(
                                 r.get("minutes_to_close"), errors="coerce"
                             ),
-                            "target_timestamp": str(r.get("target_timestamp") or ""),
+                            "target_timestamp": str(r.get("target_timestamp") or target_val.isoformat()),
                             "model_version": str(r.get("model_version") or ""),
                             "data_readiness_score": r.get("data_readiness_score"),
                             "actual_market_value": pd.to_numeric(
@@ -931,21 +1195,20 @@ def _cached_all_nse_session_close_predictions(
             except Exception:
                 pass
 
-        # Live actual price observed at this slot's 5-minute snapshot time.
-        # Each slot shows its own actual price; it differs across slots as
-        # live data arrives at every 5-minute interval.
         actual_price: float | None = None
-        if quote_file:
+        if quote_file and quote_file.get("id"):
             try:
-                quote_frame = pd.read_parquet(
-                    io.BytesIO(read_bytes(quote_file["id"]))
+                quote_frame = _cached_drive_parquet_columns(
+                    str(quote_file["id"]),
+                    str(quote_file.get("modifiedTime") or ""),
+                    ("symbol", "actual_observed_price"),
                 )
                 if not quote_frame.empty and "symbol" in quote_frame.columns:
                     quote_frame = normalize_symbols(quote_frame)
                     sym_rows = quote_frame.loc[quote_frame["symbol"].eq(canonical)]
                     if not sym_rows.empty:
                         actual_price = pd.to_numeric(
-                            sym_rows.iloc[0].get("actual_observed_price"), errors="coerce"
+                            sym_rows.iloc[-1].get("actual_observed_price"), errors="coerce"
                         )
             except Exception:
                 actual_price = None
@@ -964,18 +1227,20 @@ def _cached_all_nse_session_close_predictions(
             "manifest_status": manifest_status,
             "prediction_file_stored": file_stored,
         })
-        slot += pd.Timedelta(minutes=5)
 
     if retained_after_close:
-        # After the close the desk is a read-only record of the persisted
-        # session. Do not synthesise forecasts or carry rows with post-close
-        # information.
+        slot_hist = extract_prediction_history_from_slots(slots, symbol=canonical)
+        local_ledger_hist = _load_active_local_prediction_history(canonical)
+        combined_hist = dedupe_exact_prediction_identity(
+            pd.concat([slot_hist, local_ledger_hist], ignore_index=True, sort=False)
+        )
         return {
             "status": "OK",
             "session_date": session_date.isoformat(),
             "slots": slots,
             "total_slots": len(slots),
             "retained_after_close": True,
+            "prediction_history": combined_hist,
             "next_open": (
                 display_session.next_open.isoformat()
                 if display_session.next_open is not None
@@ -989,10 +1254,6 @@ def _cached_all_nse_session_close_predictions(
             "forecast_meta": {"status": "RETAINED_AFTER_CLOSE"},
         }
 
-    # Lagging and future slots without a stored cycle are evaluated first with
-    # the promoted pooled multi-horizon v2 bundle (slot_curve.py) when one is
-    # available on Drive, and otherwise fall back to the per-symbol local
-    # forecaster (intraday_slot_forecast.py) or carried latest forecast.
     forecast_meta: dict[str, Any] = {}
     try:
         symbol_5m = _cached_symbol_5m_history(canonical, refresh_revision=refresh_revision)
@@ -1039,14 +1300,19 @@ def _cached_all_nse_session_close_predictions(
                 item["carried_from_label"] = latest_stored["slot_label"]
                 item["carried_reason"] = carry_reason(forecast_meta)
 
-    # Show every slot from market open through the session close; do not trim
-    # leading empty slots so the desk displays from 09:15 IST onward.
+    slot_hist = extract_prediction_history_from_slots(slots, symbol=canonical)
+    local_ledger_hist = _load_active_local_prediction_history(canonical)
+    combined_hist = dedupe_exact_prediction_identity(
+        pd.concat([slot_hist, local_ledger_hist], ignore_index=True, sort=False)
+    )
+
     return {
         "status": "OK",
         "session_date": session_date.isoformat(),
         "slots": slots,
         "total_slots": len(slots),
         "retained_after_close": False,
+        "prediction_history": combined_hist,
         "forecast_meta": forecast_meta,
     }
 
@@ -1109,7 +1375,7 @@ if interface_mode == "Research / Diagnostics":
 
 INDEX_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"}
 
-@st.cache_data(ttl=24 * 3600, show_spinner=False)
+@st.cache_data(ttl=24 * 3600, show_spinner=False, **_BG_CACHE_KWARGS)
 def _searchable_nse_universe() -> pd.DataFrame:
     """Load the official NSE securities list for symbol/company search."""
     frame = fetch_nse_equity_universe(force_refresh=False)
@@ -1185,7 +1451,7 @@ def _pinned_roster_symbols() -> list[str]:
         return []
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False, **_BG_CACHE_KWARGS)
 def _today_stock_watchlist() -> dict:
     """Cache the internet-sourced, source-attributed daily watchlist for the 500 roster."""
     try:
@@ -2374,7 +2640,10 @@ if interface_mode == "Live Test":
     status_dot_cls = "status-dot-live" if market_open else "status-dot-closed"
     status_label = "NSE LIVE" if market_open else "MARKET CLOSED"
 
-    @st.fragment(run_every="30s", key="desk_status_header")
+    live_polling_paused = bool(st.session_state.get("desk_live_polling_paused", False))
+    header_every = _live_refresh_every(30, market_open and not live_polling_paused)
+
+    @st.fragment(run_every=header_every, key="desk_status_header")
     def _render_desk_status():
         # Recompute the clock inside the fragment so a 30-second tick updates
         # only the header, not the sidebar, watchlist, or workspace panels.
@@ -2402,9 +2671,25 @@ if interface_mode == "Live Test":
     _render_desk_status()
 
     refresh_revision = int(st.session_state.get("trading_refresh_revision", 0))
+    active_workspace = str(
+        st.session_state.get("trading_workspace") or "Intraday · 5 minute"
+    )
     pinned_roster = _pinned_roster_symbols()
     roster_set = set(pinned_roster)
-    watch_data = _today_stock_watchlist()
+
+    # Gate heavy RSS news scraping and full NSE CSV loading so Intraday and
+    # 5-minute snapshot startup/reruns do zero HTTP watchlist network I/O unless
+    # the user opens "Market overview" or no pinned roster is present.
+    if active_workspace == "Market overview" or not pinned_roster:
+        watch_data = _today_stock_watchlist()
+        try:
+            universe = _searchable_nse_universe()
+        except Exception:
+            universe = pd.DataFrame()
+    else:
+        watch_data = {"stocks": [], "sources": []}
+        universe = pd.DataFrame()
+
     raw_stocks = watch_data.get("stocks", []) or []
     stocks = (
         [
@@ -2416,11 +2701,6 @@ if interface_mode == "Live Test":
         else raw_stocks
     )
     sources = watch_data.get("sources", []) or []
-
-    try:
-        universe = _searchable_nse_universe()
-    except Exception:
-        universe = pd.DataFrame()
 
     company_by_symbol: dict[str, str] = {}
     if universe is not None and not universe.empty:
@@ -2459,7 +2739,7 @@ if interface_mode == "Live Test":
     # fragments below: changing them is a deliberate full rerun that rebinds
     # every panel to the new symbol/revision. Routine updates only rerun the
     # affected fragment (see @st.fragment blocks below).
-    sel_col, ref_col = st.columns([4.2, 1.0])
+    sel_col, poll_col, ref_col = st.columns([3.4, 1.1, 0.9])
     with sel_col:
         if labels:
             selected_label = st.selectbox(
@@ -2476,6 +2756,14 @@ if interface_mode == "Live Test":
             selected_root = ""
             selected_symbol = ""
             st.warning("NSE symbol list unavailable.")
+    with poll_col:
+        live_polling_on = st.toggle(
+            "Live polling",
+            value=not live_polling_paused,
+            key="desk_live_polling_toggle",
+            help="Pause or resume background auto-refresh polling across live fragments.",
+        )
+        st.session_state["desk_live_polling_paused"] = not live_polling_on
     with ref_col:
         if st.button("↻ Refresh", type="primary", use_container_width=True):
             st.session_state["trading_refresh_revision"] = (
@@ -2483,6 +2771,9 @@ if interface_mode == "Live Test":
             )
             for cache_owner in (
                 _today_stock_watchlist,
+                _cached_drive_children,
+                _cached_latest_all_nse_5m_snapshot,
+                _cached_all_nse_session_close_predictions,
                 _cached_watch_delivery_prediction,
                 _cached_daily_ohlc_history,
                 _cached_7day_ohlc_forecast,
@@ -2504,8 +2795,10 @@ if interface_mode == "Live Test":
         width="stretch",
     ) or "Intraday · 5 minute"
 
+    poll_active = bool(market_open and live_polling_on)
+
     if workspace == "Market overview":
-        @st.fragment(run_every=_live_refresh_every(60, market_open), key="desk_market_overview")
+        @st.fragment(run_every=_live_refresh_every(60, poll_active), key="desk_market_overview")
         def _render_market_overview_panel():
             ov_left, ov_right = st.columns([1.25, 1.0], gap="large")
             with ov_left:
@@ -2613,7 +2906,7 @@ if interface_mode == "Live Test":
                 ].copy()
             return rows_5m
 
-        @st.fragment(run_every=_live_refresh_every(300, market_open), key="desk_5m_summary")
+        @st.fragment(run_every=_live_refresh_every(300, poll_active), key="desk_5m_summary", **_PARALLEL_FRAGMENT_KWARGS)
         def _render_5m_summary():
             stored_view = _load_5m_snapshot()
             if stored_view.get("status") != "OK":
@@ -2638,13 +2931,14 @@ if interface_mode == "Live Test":
             with st.expander("Technical slot & manifest metadata", expanded=False):
                 st.json({"capture": capture_manifest, "prediction": prediction_manifest})
 
-        @st.fragment(run_every=_live_refresh_every(60, market_open), key="desk_5m_table")
+        @st.fragment(run_every=_live_refresh_every(60, poll_active), key="desk_5m_table", **_PARALLEL_FRAGMENT_KWARGS)
         def _render_5m_table():
             h1, h2 = st.columns([4.2, 1.0])
             h1.markdown("#### Full-NSE 5-Minute Screener")
             if h2.button("↻ Refresh 5m", key="refresh_all_nse_5m", use_container_width=True):
                 # A widget inside this fragment already triggers a fragment-only
                 # rerun on click; clearing the cache here refreshes just the grid.
+                _cached_drive_children.clear()
                 _cached_latest_all_nse_5m_snapshot.clear()
 
             stored_view = _load_5m_snapshot()
@@ -2677,7 +2971,12 @@ if interface_mode == "Live Test":
                 has_pred = pd.to_numeric(filtered[prob_col], errors="coerce").notna() if prob_col else pd.Series(False, index=filtered.index)
                 filtered = filtered.loc[~filtered["capture_complete"] | ~has_pred]
 
+            norm_5m = normalize_prediction_frame(filtered) if not filtered.empty else pd.DataFrame()
             clean_df = pd.DataFrame({"Symbol": filtered["symbol"]})
+            if not norm_5m.empty and "issued_at" in norm_5m and norm_5m["issued_at"].notna().any():
+                clean_df["Issued At (IST)"] = norm_5m["issued_at"].dt.strftime("%Y-%m-%d %H:%M IST")
+                clean_df["Horizon"] = norm_5m["horizon"]
+                clean_df["Target (IST)"] = norm_5m["target_ts"].dt.strftime("%Y-%m-%d %H:%M IST")
             ltp_src = filtered["actual_market_value"] if "actual_market_value" in filtered else filtered.get("actual_observed_price")
             if ltp_src is not None:
                 clean_df["LTP (₹)"] = pd.to_numeric(ltp_src, errors="coerce")
@@ -2713,7 +3012,7 @@ if interface_mode == "Live Test":
         _render_5m_table()
 
     elif workspace == "Delivery · 7 sessions":
-        @st.fragment(run_every=_live_refresh_every(300, market_open), key="desk_delivery_7day")
+        @st.fragment(run_every=_live_refresh_every(300, poll_active), key="desk_delivery_7day")
         def _render_delivery_7day_panel():
             if not selected_symbol:
                 st.stop()
@@ -2938,10 +3237,11 @@ if interface_mode == "Live Test":
             key=f"intraday_auto_refresh::{selected_root or 'none'}",
         )
 
-        summary_every = _live_refresh_every(300, market_open) if auto_refresh else None
-        table_every = _live_refresh_every(60, market_open) if auto_refresh else None
+        intraday_poll = bool(poll_active and auto_refresh)
+        summary_every = _live_refresh_every(300, intraday_poll)
+        table_every = _live_refresh_every(60, intraday_poll)
 
-        @st.fragment(run_every=summary_every, key="intraday_live_summary")
+        @st.fragment(run_every=summary_every, key="intraday_live_summary", **_PARALLEL_FRAGMENT_KWARGS)
         def _render_intraday_live_summary():
             summary_now = pd.Timestamp.now(tz="Asia/Kolkata")
             snapshot = _cached_latest_all_nse_5m_snapshot(refresh_revision)
@@ -3062,12 +3362,7 @@ if interface_mode == "Live Test":
             if target_reached and pd.notna(reference_price) and reference_price > 0:
                 target_date = target_ts.tz_convert("Asia/Kolkata").date()
                 try:
-                    hist = nse_fetch_equity_history(
-                        selected_root,
-                        pd.Timestamp(target_date) - pd.Timedelta(days=2),
-                        pd.Timestamp(target_date) + pd.Timedelta(days=1),
-                        sync_drive=False,
-                    )
+                    hist = _cached_target_session_close(selected_root, target_date.isoformat())
                     if hist is not None and not hist.empty and "close" in hist.columns:
                         hist = hist.copy()
                         hist.index = pd.to_datetime(hist.index, errors="coerce")
@@ -3087,19 +3382,111 @@ if interface_mode == "Live Test":
                 except Exception:
                     pass
 
-        @st.fragment(run_every=summary_every, key="intraday_slot_section_head")
-        def _render_intraday_slot_head():
+        @st.fragment(run_every=table_every, key="intraday_views_panel", **_PARALLEL_FRAGMENT_KWARGS)
+        def _render_intraday_views():
+            intraday_view = (
+                st.segmented_control(
+                    "Forecast View",
+                    ["Live Action & Horizon Chart", "Session-Close Slots", "Revision / Audit"],
+                    default="Live Action & Horizon Chart",
+                    key=f"intraday_view_mode::{selected_root or 'none'}",
+                    width="stretch",
+                )
+                or "Live Action & Horizon Chart"
+            )
             slot_predictions = _cached_all_nse_session_close_predictions(selected_root, refresh_revision)
-            _render_slot_predictions_head(slot_predictions, selected_root)
+            pred_history = slot_predictions.get("prediction_history")
+            if not isinstance(pred_history, pd.DataFrame):
+                pred_history = pd.DataFrame()
 
-        @st.fragment(run_every=table_every, key="intraday_slot_table_grid")
-        def _render_intraday_slot_grid():
-            slot_predictions = _cached_all_nse_session_close_predictions(selected_root, refresh_revision)
-            _render_slot_predictions_grid(slot_predictions, selected_root)
+            if intraday_view == "Live Action & Horizon Chart":
+                st.markdown(f"#### {selected_root} · Live Action Table (Latest Issued per Horizon)")
+                live_action = build_live_action_rows(pred_history, symbols=[selected_root])
+                if not live_action.empty:
+                    st.dataframe(
+                        live_action,
+                        width="stretch",
+                        hide_index=True,
+                        height=min(320, 44 + 34 * len(live_action)),
+                        column_config={
+                            "P(up)": st.column_config.ProgressColumn(
+                                "P(up)", format="%.1f%%", min_value=0, max_value=100
+                            ),
+                        },
+                    )
+                else:
+                    st.info("No canonical horizon predictions recorded for this symbol yet.")
+
+                avail_horizons = (
+                    sorted(pred_history["horizon"].dropna().astype(str).unique().tolist())
+                    if not pred_history.empty and "horizon" in pred_history.columns
+                    else ["session_close"]
+                )
+                default_hz = "h5" if "h5" in avail_horizons else avail_horizons[0]
+                chosen_horizon = (
+                    st.segmented_control(
+                        "Locked Horizon Series",
+                        avail_horizons,
+                        default=default_hz,
+                        key=f"intraday_locked_horizon::{selected_root or 'none'}",
+                    )
+                    or default_hz
+                )
+                try:
+                    bars_5m, _ = _live_5m_price_frame(selected_symbol, force_refresh=False)
+                except Exception:
+                    bars_5m = pd.DataFrame()
+                hz_chart = build_horizon_forecast_vs_actual_chart(
+                    pred_history,
+                    symbol=selected_root,
+                    horizon=chosen_horizon,
+                    actual_bars=bars_5m,
+                )
+                if hz_chart is not None:
+                    st.markdown(f"#### {selected_root} · Locked Horizon Chart ({chosen_horizon}, Asia/Kolkata)")
+                    st.altair_chart(hz_chart, width="stretch")
+
+            elif intraday_view == "Session-Close Slots":
+                _render_slot_predictions_head(slot_predictions, selected_root)
+                _render_slot_predictions_grid(slot_predictions, selected_root)
+
+            else:
+                st.markdown(f"#### {selected_root} · Append-Only Forecast Revision Audit")
+                if pred_history.empty:
+                    st.info("No forecast revisions captured for this symbol yet.")
+                else:
+                    targets = sorted(
+                        pred_history["target_ts"]
+                        .dropna()
+                        .dt.strftime("%Y-%m-%d %H:%M IST")
+                        .unique()
+                        .tolist(),
+                        reverse=True,
+                    )
+                    target_filter = st.selectbox(
+                        "Target Bar (Asia/Kolkata)",
+                        ["All targets", *targets],
+                        key=f"intraday_audit_target::{selected_root or 'none'}",
+                    )
+                    audit_df = build_revision_audit_rows(
+                        pred_history,
+                        symbol=selected_root,
+                        target_ts=None if target_filter == "All targets" else target_filter.replace(" IST", ""),
+                    )
+                    st.dataframe(
+                        audit_df,
+                        width="stretch",
+                        hide_index=True,
+                        height=min(420, 44 + 34 * max(1, len(audit_df))),
+                        column_config={
+                            "P(up)": st.column_config.ProgressColumn(
+                                "P(up)", format="%.1f%%", min_value=0, max_value=100
+                            ),
+                        },
+                    )
 
         _render_intraday_live_summary()
-        _render_intraday_slot_head()
-        _render_intraday_slot_grid()
+        _render_intraday_views()
 
     st.stop()
 

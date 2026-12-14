@@ -68,9 +68,13 @@ def ingest_day(store: str | Path, day_bars: pd.DataFrame) -> dict:
 # ----------------------------------------------------------------------------
 # 2. evaluate logged predictions against realised prices
 # ----------------------------------------------------------------------------
+from forecast_identity import normalize_ist_series as _normalize_ist_series, parse_horizon_label as _parse_horizon_label
+
+
 def normalize_predictions(df: pd.DataFrame) -> pd.DataFrame:
     """Required: symbol, decision_ts, probability_up. Optional: expected_return, signal, model_version,
-    and the served FEATURES_5M values (for the parity audit). One row per (symbol, decision_ts)."""
+    horizon, target_ts, and the served FEATURES_5M values (for the parity audit).
+    Preserves distinct (symbol, decision_ts, horizon, target_ts) predictions."""
     p = df.rename(columns={c: ALIASES.get(str(c).lower(), c) for c in df.columns}).copy()
     need = {"symbol", "decision_ts", "probability_up"}
     if need - set(p.columns):
@@ -80,7 +84,29 @@ def normalize_predictions(df: pd.DataFrame) -> pd.DataFrame:
     for c, d in (("expected_return", np.nan), ("signal", "HOLD"), ("model_version", "unknown")):
         if c not in p:
             p[c] = d
-    return p.drop_duplicates(["symbol", "decision_ts"], keep="last").reset_index(drop=True)
+
+    dedupe_cols = ["symbol", "decision_ts"]
+    if "horizon" in p.columns:
+        p["horizon"] = [
+            _parse_horizon_label(h)[0] if pd.notna(h) else None
+            for h in p["horizon"].tolist()
+        ]
+        dedupe_cols.append("horizon")
+    elif "horizon_min" in p.columns:
+        p["horizon_min"] = pd.to_numeric(p["horizon_min"], errors="coerce")
+        dedupe_cols.append("horizon_min")
+    elif "horizon_minutes" in p.columns:
+        p["horizon_minutes"] = pd.to_numeric(p["horizon_minutes"], errors="coerce")
+        dedupe_cols.append("horizon_minutes")
+
+    if "target_ts" in p.columns:
+        p["target_ts"] = _normalize_ist_series(p["target_ts"])
+        dedupe_cols.append("target_ts")
+    elif "target_timestamp" in p.columns:
+        p["target_timestamp"] = _normalize_ist_series(p["target_timestamp"])
+        dedupe_cols.append("target_timestamp")
+
+    return p.drop_duplicates(dedupe_cols, keep="last").reset_index(drop=True)
 
 
 def score_predictions(pred: pd.DataFrame, bars: pd.DataFrame, cost: float) -> pd.DataFrame:

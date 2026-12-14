@@ -215,11 +215,13 @@ def _partition_path(symbol: str, day: pd.Timestamp) -> Path:
 
 def local_partition_files(symbol: str | None = None) -> list[Path]:
     ensure_dirs()
-    files = sorted(INTRADAY_ROOT.glob("*/*/*/*.parquet"))
     if symbol:
         stem = normalize_symbol(symbol)
-        files = [p for p in files if p.stem.upper() == stem]
-    return files
+        # Direct stem glob avoids scanning all 500 symbols across every date folder.
+        files = sorted(INTRADAY_ROOT.glob(f"*/*/*/{stem}.parquet"))
+        if files:
+            return files
+    return sorted(INTRADAY_ROOT.glob("*/*/*/*.parquet")) if not symbol else []
 
 
 def _relative_or_absolute(path: Path) -> str:

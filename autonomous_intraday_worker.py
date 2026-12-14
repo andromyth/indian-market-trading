@@ -1139,12 +1139,16 @@ class AutonomousIntradayWorker:
             row["tick_status"] = tick_result.get("status")
             row["snapshot_filename"] = filename
             rows.append(row)
-        with local_path.open("w", encoding="utf-8") as fh:
+        tmp_snapshot = snapshot_dir / f".{filename}.{os.getpid()}.tmp"
+        with tmp_snapshot.open("w", encoding="utf-8") as fh:
             for row in rows:
                 fh.write(
                     json.dumps(_clean_json(row), sort_keys=True, separators=(",", ":"))
                     + "\n"
                 )
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_snapshot, local_path)
 
         relative_day = f"{local_now:%Y/%m/%d}"
         remote = (
@@ -1207,7 +1211,9 @@ class AutonomousIntradayWorker:
                     f"Existing worker partition is unreadable for {symbol}: "
                     f"{type(exc).__name__}: {exc}"
                 ) from exc
-        normalized.to_parquet(path, index=True)
+        tmp_path = day_dir / f".{safe_symbol}.{os.getpid()}.tmp.parquet"
+        normalized.to_parquet(tmp_path, index=True)
+        os.replace(tmp_path, path)
         self.session_frames[str(symbol)] = (normalized, source, path)
         return path, int(len(normalized))
 
@@ -1270,9 +1276,14 @@ class AutonomousIntradayWorker:
     def _append_rows(self, rows: list[dict]) -> None:
         if not rows or self.daily_ledger is None:
             return
+        self.daily_ledger.parent.mkdir(parents=True, exist_ok=True)
+        payload = "".join(
+            json.dumps(_clean_json(row), sort_keys=True, separators=(",", ":")) + "\n"
+            for row in rows
+        )
         with self.daily_ledger.open("a", encoding="utf-8") as fh:
-            for row in rows:
-                fh.write(json.dumps(_clean_json(row), sort_keys=True, separators=(",", ":")) + "\n")
+            fh.write(payload)
+            fh.flush()
 
     def _cycle(self) -> dict:
         from all_nse_intraday_model import HORIZON_NAME, session_close_timestamp

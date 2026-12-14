@@ -10,6 +10,12 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from forecast_identity import (
+    build_locked_horizon_series,
+    ist_naive_series,
+    normalize_ist_timestamp,
+    parse_horizon_label,
+)
 from slot_table import build_slot_table_rows
 
 
@@ -237,10 +243,7 @@ def render_probability_gauge_html(probability: float | None, label: str = "P(up)
 
 
 def _to_ist_naive_timestamp(series: pd.Series) -> pd.Series:
-    ts = pd.to_datetime(series, errors="coerce")
-    if getattr(ts.dt, "tz", None) is not None:
-        ts = ts.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
-    return ts
+    return ist_naive_series(series)
 
 
 def _price_scale_domain(values, *extra: float | None) -> list[float] | None:
@@ -600,13 +603,149 @@ def build_intraday_price_chart(
     )
 
 
-def build_slot_trajectory_chart(slots: list[dict[str, Any]] | None) -> alt.Chart | None:
-    """Plot expected session-close return (%) and P(up) across 5-minute intraday slots."""
+def build_horizon_forecast_vs_actual_chart(
+    predictions_df: pd.DataFrame | None,
+    *,
+    symbol: str,
+    horizon: str = "h5",
+    actual_bars: pd.DataFrame | None = None,
+) -> alt.Chart | None:
+    """Plot strictly ONE selected horizon's locked lead-time forecasts vs actual bars.
+
+    Every forecast point is locked by composite identity ``(symbol, issued_at, horizon, target_ts)``
+    normalized to ``Asia/Kolkata`` so an earlier ``09:15 -> 09:20`` prediction stays intact
+    at ``x = 09:20`` and different horizons never collide on the same series.
+    """
+    locked = build_locked_horizon_series(
+        predictions_df if isinstance(predictions_df, pd.DataFrame) else pd.DataFrame(),
+        symbol=symbol,
+        horizon=horizon,
+        actual_bars=actual_bars,
+    )
+    if locked.empty:
+        return None
+
+    df = locked.copy()
+    df["actual_price"] = pd.to_numeric(df.get("actual_price"), errors="coerce")
+    df["predicted_price"] = pd.to_numeric(df.get("predicted_price"), errors="coerce")
+    df["probability_up_pct"] = pd.to_numeric(df.get("probability_up"), errors="coerce") * 100.0
+    df["plot_ts_naive"] = ist_naive_series(df["plot_ts"])
+    df = df.dropna(subset=["plot_ts_naive"]).sort_values("plot_ts_naive")
+
+    actual_df = df.dropna(subset=["actual_price"]).copy()
+    pred_df = df.dropna(subset=["predicted_price"]).copy()
+    if actual_df.empty and pred_df.empty:
+        return None
+
+    y_vals = actual_df["actual_price"].tolist() + pred_df["predicted_price"].tolist()
+    y_domain = _price_scale_domain(y_vals)
+    y_scale = alt.Scale(domain=y_domain) if y_domain else alt.Scale(zero=False)
+
+    canon_h, _ = parse_horizon_label(horizon)
+    x_title = (
+        "Issued at (IST · targeting 15:30 IST close)"
+        if canon_h == "session_close"
+        else "Target Bar Time (Asia/Kolkata)"
+    )
+
+    layers: list[alt.Chart] = []
+    if not actual_df.empty:
+        actual_df["time_str"] = actual_df["plot_ts"].dt.strftime("%Y-%m-%d %H:%M IST")
+        actual_line = (
+            alt.Chart(actual_df)
+            .mark_line(color="#0f766e", strokeWidth=2.3, point=alt.OverlayMarkDef(color="#0f766e", size=45))
+            .encode(
+                x=alt.X("plot_ts_naive:T", title=x_title, axis=alt.Axis(format="%H:%M", labelAngle=0)),
+                y=alt.Y("actual_price:Q", title="Price (₹)", scale=y_scale),
+                tooltip=[
+                    alt.Tooltip("time_str:N", title="Bar Time (IST)"),
+                    alt.Tooltip("actual_price:Q", title="Actual Close (₹)", format=",.2f"),
+                ],
+            )
+        )
+        layers.append(actual_line)
+
+    if not pred_df.empty:
+        pred_df["issued_str"] = pd.Series(
+            [
+                ts.strftime("%Y-%m-%d %H:%M IST") if pd.notna(ts) else "—"
+                for ts in pred_df["issued_at"].tolist()
+            ],
+            index=pred_df.index,
+        )
+        pred_df["target_str"] = pd.Series(
+            [
+                ts.strftime("%Y-%m-%d %H:%M IST") if pd.notna(ts) else "—"
+                for ts in pred_df["target_ts"].tolist()
+            ],
+            index=pred_df.index,
+        )
+        pred_df["signal_str"] = pred_df.get("signal", pd.Series("HOLD", index=pred_df.index)).fillna("HOLD").astype(str)
+        pred_df["horizon_str"] = str(canon_h)
+
+        pred_line = (
+            alt.Chart(pred_df)
+            .mark_line(color="#2563eb", strokeWidth=2.0, strokeDash=[5, 4])
+            .encode(
+                x=alt.X("plot_ts_naive:T", title=x_title, axis=alt.Axis(format="%H:%M", labelAngle=0)),
+                y=alt.Y("predicted_price:Q", title="Price (₹)", scale=y_scale),
+            )
+        )
+        pred_pts = (
+            alt.Chart(pred_df)
+            .mark_circle(color="#2563eb", size=68, stroke="#ffffff", strokeWidth=1.5)
+            .encode(
+                x=alt.X("plot_ts_naive:T", title=x_title, axis=alt.Axis(format="%H:%M", labelAngle=0)),
+                y=alt.Y("predicted_price:Q", title="Price (₹)", scale=y_scale),
+                tooltip=[
+                    alt.Tooltip("horizon_str:N", title="Horizon"),
+                    alt.Tooltip("issued_str:N", title="Issued At (IST)"),
+                    alt.Tooltip("target_str:N", title="Target (IST)"),
+                    alt.Tooltip("signal_str:N", title="Signal"),
+                    alt.Tooltip("predicted_price:Q", title="Predicted (₹)", format=",.2f"),
+                    alt.Tooltip("probability_up_pct:Q", title="P(up) %", format=".1f"),
+                ],
+            )
+        )
+        layers.extend([pred_line, pred_pts])
+
+    return (
+        alt.layer(*layers)
+        .properties(height=275)
+        .configure_axis(gridColor="#e2e8f0", gridOpacity=0.55, domainColor="#cbd5e1", labelColor="#475569")
+        .configure_view(strokeWidth=0)
+        .interactive()
+    )
+
+
+def build_slot_trajectory_chart(
+    slots: list[dict[str, Any]] | None,
+    *,
+    target_horizon: str | None = None,
+) -> alt.Chart | None:
+    """Plot expected return (%) and P(up) across 5-minute intraday slots without mixing horizons."""
     if not slots:
         return None
+    requested_h = parse_horizon_label(target_horizon)[0] if target_horizon else None
     rows = []
     for item in slots:
         pred = item.get("prediction") or item.get("forecast_prediction") or {}
+        if not pred:
+            continue
+        slot_ts = normalize_ist_timestamp(item.get("slot_ist") or item.get("slot_ts") or item.get("slot"))
+        issued_ts = normalize_ist_timestamp(pred.get("issued_at") or pred.get("forecast_origin_ist") or slot_ts)
+        tgt_ts = normalize_ist_timestamp(pred.get("target_ts") or pred.get("target_timestamp"))
+        h_raw = pred.get("horizon") or pred.get("prediction_horizon") or pred.get("model_target")
+        if h_raw is None and item.get("prediction"):
+            h_raw = "session_close"
+        h_label, _ = parse_horizon_label(
+            h_raw,
+            pred.get("minutes_ahead") or pred.get("horizon_minutes"),
+            issued_at=issued_ts,
+            target_ts=tgt_ts,
+        )
+        if requested_h and h_label != requested_h:
+            continue
         exp_ret = pd.to_numeric(pred.get("expected_return"), errors="coerce")
         prob = pd.to_numeric(pred.get("probability_up"), errors="coerce")
         if pd.isna(exp_ret) and pd.isna(prob):
@@ -617,6 +756,9 @@ def build_slot_trajectory_chart(slots: list[dict[str, Any]] | None) -> alt.Chart
                 "exp_pct": float(exp_ret) * 100.0 if pd.notna(exp_ret) else 0.0,
                 "prob_pct": float(prob) * 100.0 if pd.notna(prob) else 50.0,
                 "signal": str(pred.get("signal") or "HOLD"),
+                "horizon": h_label,
+                "issued_ist": issued_ts.strftime("%H:%M IST") if pd.notna(issued_ts) else str(item.get("slot_label") or "—"),
+                "target_ist": tgt_ts.strftime("%H:%M IST") if pd.notna(tgt_ts) else "—",
                 "dir": "Positive" if (pd.notna(exp_ret) and float(exp_ret) >= 0) else "Negative",
             }
         )
@@ -636,6 +778,9 @@ def build_slot_trajectory_chart(slots: list[dict[str, Any]] | None) -> alt.Chart
             ),
             tooltip=[
                 alt.Tooltip("slot:N", title="Slot"),
+                alt.Tooltip("horizon:N", title="Horizon"),
+                alt.Tooltip("issued_ist:N", title="Issued At"),
+                alt.Tooltip("target_ist:N", title="Target"),
                 alt.Tooltip("signal:N", title="Signal"),
                 alt.Tooltip("exp_pct:Q", title="Exp Move %", format="+.2f"),
                 alt.Tooltip("prob_pct:Q", title="P(up) %", format=".1f"),
