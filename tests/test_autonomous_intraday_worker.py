@@ -1247,6 +1247,7 @@ def test_close_tick_1530_saves_snapshots_without_prediction_errors(tmp_path, mon
     }, index=idx)
 
     worker = worker_module.AutonomousIntradayWorker(segment="service", root=tmp_path, flush_every=5)
+    monkeypatch.setattr(worker, "_hydrate_daily_ledger", lambda: None)
     monkeypatch.setattr(worker, "_refresh_news_context_if_due", lambda: None)
     monkeypatch.setattr(worker, "_refresh_watchlist_if_due", lambda force=False: None)
     worker.symbols = ["SBIN"]
@@ -1310,6 +1311,7 @@ def test_close_tick_1530_saves_snapshots_without_prediction_errors(tmp_path, mon
     uploads.clear()
     capture_slots.clear()
     late_worker = worker_module.AutonomousIntradayWorker(segment="service", root=tmp_path, flush_every=5)
+    monkeypatch.setattr(late_worker, "_hydrate_daily_ledger", lambda: None)
     monkeypatch.setattr(late_worker, "_refresh_news_context_if_due", lambda: None)
     monkeypatch.setattr(late_worker, "_refresh_watchlist_if_due", lambda force=False: None)
     late_worker.symbols = ["SBIN"]
