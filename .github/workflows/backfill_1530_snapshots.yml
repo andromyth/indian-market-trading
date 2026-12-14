@@ -1,0 +1,93 @@
+name: Backfill 15:30 IST snapshots for previous sessions
+
+# One-off / on-demand Drive-only backfill for missing 15:30 IST close snapshots
+# across all previously captured NSE trading sessions under
+# production_data/all_universe_minute_snapshots/YYYY/MM/DD/.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Report missing 15:30 slots without writing to Drive"
+        type: boolean
+        required: false
+        default: false
+      start_date:
+        description: "Optional earliest session date (YYYY-MM-DD)"
+        required: false
+        default: ""
+      end_date:
+        description: "Optional latest session date (YYYY-MM-DD)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backfill-1530-snapshots
+  cancel-in-progress: false
+
+jobs:
+  backfill-1530:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      PYTHONPATH: ${{ github.workspace }}
+      ALL_NSE_COMPILER_HISTORY_WORKERS: "24"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore Drive history cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/backfill_1530_cache/history_cache
+          key: nse-history-1530-${{ github.run_id }}
+          restore-keys: |
+            nse-history-
+
+      - name: Backfill missing 15:30 IST snapshots across previous sessions
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+        run: |
+          set -euo pipefail
+          args=(--work-dir /tmp/backfill_1530_cache)
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          if [ -n "$START_DATE" ]; then
+            args+=(--start-date "$START_DATE")
+          fi
+          if [ -n "$END_DATE" ]; then
+            args+=(--end-date "$END_DATE")
+          fi
+          python -u backfill_1530_snapshots.py "${args[@]}" | tee /tmp/backfill_1530.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path("/tmp/backfill_1530.json").read_text(encoding="utf-8"))
+          summary = {
+              "status": report.get("status"),
+              "sessions_scanned": report.get("sessions_scanned"),
+              "already_available_count": report.get("already_available_count"),
+              "missing_count": report.get("missing_count"),
+              "backfilled_count": report.get("backfilled_count"),
+              "skipped_count": report.get("skipped_count"),
+              "backfilled_dates": [item.get("session_date") for item in report.get("backfilled") or []],
+              "skipped": report.get("skipped") or [],
+          }
+          print("BACKFILL_1530_SUMMARY=" + json.dumps(summary, sort_keys=True))
+          PY
