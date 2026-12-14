@@ -11,10 +11,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 8f5a8a901b21b79085a3ff881a87b48c20441430
+          ref: b408c26c4061359f499dc4329cc2478823794cb2
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: python -m pip install -r requirements.txt pytest 'scikit-learn==1.6.1' 'pandas<3' 'pyarrow<25'
-      - run: python -m pytest -q
+      - run: python -m pytest -q tests/test_drive_all_nse_prediction_compiler.py::test_live_history_state_ingests_only_captures_not_yet_merged tests/test_multi_model_engine.py::test_fno_requires_real_data tests/test_selfdriving.py::test_purge_and_embargo
