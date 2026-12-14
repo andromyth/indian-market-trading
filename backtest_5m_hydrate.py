@@ -21,14 +21,14 @@ import argparse
 import json
 import shutil
 import sys
-from datetime import datetime, time, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
 import pandas as pd
 
 import retrain_to_close_job as R
-from assemble_native_5m_bars import _frame
+from assemble_native_5m_bars import SESSION_CLOSE, _frame
 from dhan_backfill_all_nse_5m_history import (
     retain_latest_sessions,
     sessions_closed_mask,
@@ -42,12 +42,6 @@ HYDRATION_FILE = "hydration.json"
 # (``min_bars=68``). The backtest must use the same floor: with a lower one, sessions that
 # the model never trained on would suddenly contribute labels and P&L.
 BACKTEST_MIN_SESSION_BARS = 68
-
-# A complete NSE session ends with the 15:25 close-stamped bar. A parquet refreshed while
-# the market is open ends earlier; if such a day stayed in the calendar the frozen window
-# would slide forward by one session (2026-12-09 mid-session shifted the first real run's
-# holdout from 2026-05-04 to 2026-05-05).
-SESSION_CLOSE = time(15, 25)
 
 
 def _now() -> str:
@@ -68,8 +62,8 @@ def load_symbol_frame(path: Path, sessions: int, min_bars: int) -> pd.DataFrame:
 
 
 def partial_sessions(frame: pd.DataFrame, min_bars: int = BACKTEST_MIN_SESSION_BARS) -> list[str]:
-    """Usable sessions that never reached the 15:25 close (mid-session archives)."""
-    usable = usable_session_summary(frame, min_bars)["usable_session_dates"]
+    """Usable sessions that never reached the 15:30 close (mid-session archives)."""
+    usable = usable_session_summary(frame, min_bars).get("usable_session_dates", [])
     if not usable:
         return []
     closed = sessions_closed_mask(frame, SESSION_CLOSE).to_numpy()
@@ -85,14 +79,17 @@ def audit_symbol(path: Path, sessions: int, min_bars: int) -> dict[str, Any]:
         raw, sessions, min_bars, last_bar_at_or_after=SESSION_CLOSE
     )
     summary = usable_session_summary(frame, min_bars)
+    partial = partial_sessions(raw, min_bars)
     return {
         "frame": frame,
         "usable_sessions": int(summary["usable_sessions"]),
-        "retained_sessions": len(summary["usable_session_dates"]),
+        "retained_sessions": len(summary.get("usable_session_dates", [])),
         "first_timestamp_ist": summary["first_timestamp_ist"],
         "last_timestamp_ist": summary["last_timestamp_ist"],
-        "session_dates": summary["usable_session_dates"],
-        "partial_sessions_excluded": partial_sessions(raw, min_bars),
+        "session_dates": summary.get("usable_session_dates", []),
+        "partial_sessions_excluded": partial,
+        "missing_1530_symbol_sessions": len(partial),
+        "open_stamped_sessions_shifted": raw.attrs["open_stamped_sessions_shifted"],
         "rows": int(len(frame)),
     }
 
@@ -226,12 +223,17 @@ def hydrate(
     skipped: list[dict[str, str]] = []
     all_dates: set[str] = set()
     total_rows = 0
+    missing_close = shifted = 0
+    excluded = set()
     for index, symbol in enumerate(sorted(paths), 1):
         try:
             record = audit_symbol(paths[symbol], sessions, min_bars_per_session)
         except Exception as exc:  # noqa: BLE001 - one bad parquet must not abort the audit
             skipped.append({"symbol": symbol, "reason": f"{type(exc).__name__}: {exc}"})
             continue
+        missing_close += record["missing_1530_symbol_sessions"]
+        shifted += record["open_stamped_sessions_shifted"]
+        excluded.update(record["partial_sessions_excluded"])
         if record["retained_sessions"] == 0:
             skipped.append({"symbol": symbol, "reason": f"no_session_with_{min_bars_per_session}_bars"})
             continue
@@ -246,8 +248,6 @@ def hydrate(
         raise RuntimeError("no symbol archive passed the session audit")
 
     session_dates = sorted(all_dates)
-    excluded = sorted({day for rec in per_symbol.values()
-                       for day in rec.get("partial_sessions_excluded", [])})
     doc = {
         "generated_at": _now(),
         "mode": "local" if local_mode else "drive",
@@ -268,7 +268,9 @@ def hydrate(
         "last_session": session_dates[-1] if session_dates else None,
         "session_count": len(session_dates),
         "session_dates": session_dates,
-        "partial_sessions_excluded": excluded,
+        "partial_sessions_excluded": sorted(excluded),
+        "missing_1530_symbol_sessions": missing_close,
+        "open_stamped_sessions_shifted": shifted,
         "per_symbol": per_symbol,
         "indstocks_fetch": False,
         "native_5m_backfill_called": False,

@@ -6,14 +6,14 @@ import consolidate_live_5m_into_archive as mod
 
 
 def _frame(day: str) -> pd.DataFrame:
-    index = pd.date_range(f"{day} 09:20", periods=60, freq="5min", tz=mod.IST)
+    index = pd.date_range(f"{day} 09:20", periods=75, freq="5min", tz=mod.IST)
     return pd.DataFrame(
         {
-            "Open": [100.0] * 60,
-            "High": [101.0] * 60,
-            "Low": [99.0] * 60,
-            "Close": [100.5] * 60,
-            "Volume": [1000.0] * 60,
+            "Open": [100.0] * 75,
+            "High": [101.0] * 75,
+            "Low": [99.0] * 75,
+            "Close": [100.5] * 75,
+            "Volume": [1000.0] * 75,
         },
         index=index,
     )
@@ -30,7 +30,7 @@ class _Store:
 
 
 def test_session_coverage_flags_missing_five_minute_slot():
-    index = pd.date_range("2026-11-23 09:20", periods=74, freq="5min", tz=mod.IST)
+    index = pd.date_range("2026-11-23 09:20", periods=75, freq="5min", tz=mod.IST)
     index = index[index != pd.Timestamp("2026-11-23 10:30", tz=mod.IST)]
     frame = pd.DataFrame({"Close": [100.0] * len(index)}, index=index)
 
@@ -42,7 +42,7 @@ def test_session_coverage_flags_missing_five_minute_slot():
 
 
 def test_session_coverage_accepts_full_grid():
-    index = pd.date_range("2026-11-23 09:20", periods=74, freq="5min", tz=mod.IST)
+    index = pd.date_range("2026-11-23 09:20", periods=75, freq="5min", tz=mod.IST)
     frame = pd.DataFrame({"Close": [100.0] * len(index)}, index=index)
 
     report = mod.session_coverage_report({"RELIANCE": frame, "HDFCBANK": frame},
@@ -72,7 +72,7 @@ def test_consolidate_appends_live_sessions(monkeypatch, tmp_path):
 
     assert report["status"] == "OK"
     assert report["symbols_updated"] == 1
-    assert report["rows_added"] == 60
+    assert report["rows_added"] == 75
     assert store.uploads[0][0].endswith("symbol=RELIANCE/RELIANCE.parquet")
 
 
@@ -182,7 +182,7 @@ def test_consolidate_dry_run_reports_new_rows_without_upload(monkeypatch, tmp_pa
     )
 
     assert report["symbols_updated"] == 1
-    assert report["rows_added"] == 60
+    assert report["rows_added"] == 75
     assert store.uploads == []
 
 

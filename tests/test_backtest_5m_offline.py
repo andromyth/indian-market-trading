@@ -206,7 +206,7 @@ def test_cli_entrypoint_runs_and_reports_failures(frozen, tmp_path):
     assert calendar["holdout_start"] == run["settings"]["holdout_start"]
     assert calendar["holdout_start"] == calendar["session_dates"][-calendar["holdout_sessions"]]
     assert calendar["partial_sessions_excluded"] == []
-    assert calendar["session_close_ist"] == "15:25"
+    assert calendar["session_close_ist"] == "15:30"
 
     out_dir = Path(run["out_dir"])
     leakage = json.loads((out_dir / "leakage.json").read_text(encoding="utf-8"))

@@ -90,14 +90,14 @@ def unify_bars(backfill: pd.DataFrame | None, live: pd.DataFrame | None,
     rep: dict = {"input_rows": int(len(bars))}
 
     ohlc = bars[["Open", "High", "Low", "Close"]]
-    bad = ohlc.isna().any(axis=1) | (ohlc <= 0).any(axis=1) | (bars["High"] < bars["Low"]) | (bars["Volume"] < 0)
+    bad = ~np.isfinite(ohlc).all(axis=1) | (ohlc <= 0).any(axis=1) | (bars["High"] < bars["Low"]) | (bars["Volume"] < 0)
     bad |= bars["Timestamp"].isna()
     rep["dropped_invalid"] = int(bad.sum())
     bars = bars.loc[~bad]
 
     ts = bars["Timestamp"]
     mod = ts.dt.hour * 60 + ts.dt.minute
-    on_grid = (ts.dt.minute % 5 == 0) & (ts.dt.second == 0)
+    on_grid = ts.eq(ts.dt.floor("5min"))
     in_session = (mod >= 9 * 60 + 15) & (mod <= 15 * 60 + 30) & (ts.dt.dayofweek < 5)
     rep["dropped_off_grid"] = int((~on_grid).sum())
     rep["dropped_out_of_session"] = int((on_grid & ~in_session).sum())
@@ -137,6 +137,7 @@ def unify_bars(backfill: pd.DataFrame | None, live: pd.DataFrame | None,
     ends_at_close = (last.dt.hour * 60 + last.dt.minute) == 15 * 60 + 30     # the 15:30 bar is the label endpoint
     keep = (n >= min_bars) & (maxgap <= max_gap_min) & ends_at_close & ~open_like   # stray open-stamped sessions: excluded, counted
     rep["symbol_sessions_total"] = int(bars.groupby(["symbol", "session"]).ngroups)
+    rep["missing_1530_symbol_sessions"] = int(bars.loc[~ends_at_close].groupby(["symbol", "session"]).ngroups)
     rep["rows_excluded_incomplete_session"] = int((~keep).sum())
     bars = bars.loc[keep].drop(columns=["_rank"]).reset_index(drop=True)
     if bars.empty:
@@ -163,6 +164,85 @@ def coverage_report(tbl: pd.DataFrame) -> dict:
     return {"market_nonnull_share": {c: round(float(tbl[c].notna().mean()), 4) for c in mkt},
             "fno_available_share": round(float(tbl["fno_available"].mean()), 4),
             "fno_available_by_month": by_month.to_dict()}
+
+
+def add_execution_args(parser: argparse.ArgumentParser, default_cost: float) -> None:
+    cost = parser.add_mutually_exclusive_group()
+    cost.add_argument("--cost", type=float, default=default_cost, help="Round-trip cost as a fraction")
+    cost.add_argument("--cost-bps", type=float, help="Round-trip basis points, e.g. 35")
+    parser.add_argument("--entry-lag-bars", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--min-price", type=float, default=0.0, help="Minimum decision price in INR")
+    parser.add_argument("--min-liquidity-quantile", type=float, default=0.0,
+                        help="Cross-sectional cutoff on prior 20 sessions' median bar volume (0 disables)")
+    parser.add_argument("--long-only", action="store_true")
+
+
+def validate_execution_args(parser: argparse.ArgumentParser, a: argparse.Namespace) -> bool:
+    if a.cost_bps is not None:
+        a.cost = a.cost_bps / 10_000
+    if not (0 <= a.cost < 1 and 0 <= a.min_price < np.inf and 0 <= a.min_liquidity_quantile <= 1):
+        parser.error("require 0 <= cost < 1, finite nonnegative price and liquidity quantile in [0, 1]")
+    enabled = bool(a.entry_lag_bars or a.min_price or a.min_liquidity_quantile or a.long_only or a.cost_bps is not None)
+    if enabled and a.horizon_model:
+        parser.error("execution options require the single 15:30 target")
+    return enabled
+
+
+def tradable_rows(tbl: pd.DataFrame, bars: pd.DataFrame, *, entry_lag_bars: int = 0,
+                  min_price: float = 0, min_liquidity_quantile: float = 0) -> pd.DataFrame:
+    """Filter after feature construction. Only the label may see the fill or exit."""
+    if not (entry_lag_bars or min_price or min_liquidity_quantile):
+        return tbl
+    if min_liquidity_quantile:
+        # Shift the entire roster before ranking. Today's symbol availability, volume
+        # and eligibility must not change today's cutoff or the rolling features.
+        daily = bars.groupby(["session", "symbol"])["Volume"].median().unstack()
+        prior = daily.shift(1).rolling(20, min_periods=1).median()
+        liquid = prior.ge(prior.quantile(min_liquidity_quantile, axis=1), axis=0) & prior.gt(0)
+
+    keep = np.zeros(len(tbl), dtype=bool)
+    labels = tbl["fr_close"].to_numpy(dtype=float, copy=True)
+    rows = tbl.groupby("symbol", sort=False).indices
+    for symbol, group in bars.groupby("symbol", sort=False):
+        if symbol not in rows:
+            continue
+        ix = rows[symbol]
+        ts = pd.DatetimeIndex(tbl["decision_ts"].iloc[ix])
+        day = ts.normalize()
+        x = group.set_index("Timestamp")
+        eligible = np.ones(len(ix), dtype=bool)
+        if min_liquidity_quantile:
+            eligible &= liquid[symbol].reindex(day, fill_value=False).to_numpy()
+        if min_price:
+            # The 09:15 open-prior decision knows only the first opening print.
+            price = x["Close"].reindex(ts).to_numpy(float, copy=True)
+            opening = ts == day + pd.Timedelta(hours=9, minutes=15)
+            price[opening] = x["Open"].reindex(ts[opening] + pd.Timedelta(minutes=5)).to_numpy()
+            eligible &= np.isfinite(price) & (price >= min_price)
+        if entry_lag_bars:
+            # Use the full grid, not the strided decision table. No gap/Close fallback.
+            fill_ts = ts + pd.Timedelta(minutes=5)
+            exit_ts = day + pd.Timedelta(hours=15, minutes=30)
+            entry = x["Open"].reindex(fill_ts).to_numpy(float)
+            exit_price = x["Close"].reindex(exit_ts).to_numpy(float)
+            eligible &= (fill_ts < exit_ts) & np.isfinite(entry) & (entry > 0)
+            eligible &= np.isfinite(exit_price) & (exit_price > 0)
+            labels[ix[eligible]] = exit_price[eligible] / entry[eligible] - 1
+        keep[ix] = eligible
+    out = tbl.loc[keep].copy()
+    out["fr_close"] = labels[keep]
+    return out
+
+
+def _finite_report(value):
+    """Undefined small-sample statistics are JSON null."""
+    if isinstance(value, dict):
+        return {key: _finite_report(v) for key, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_report(v) for v in value]
+    if isinstance(value, np.generic):
+        value = value.item()
+    return None if isinstance(value, float) and not np.isfinite(value) else value
 
 
 def prepare_target(tbl: pd.DataFrame, features: list[str], *, max_abs_return: float = 0.20,
@@ -410,7 +490,7 @@ def train_weights(fr: np.ndarray, sess_id: np.ndarray, half_life: float | None, 
 # ----------------------------------------------------------------------------
 # Stage D/E: trading-aware evaluation
 # ----------------------------------------------------------------------------
-def signal_net(p, er, fr, t_buy: float, cost: float, use_edge: bool = True) -> np.ndarray:
+def signal_net(p, er, fr, t_buy: float, cost: float, use_edge: bool = True, long_only: bool = False) -> np.ndarray:
     """Net return per trade, NaN where no trade. The validated rule must equal the served rule.
     use_edge=True : probability passes the threshold AND |expected return| exceeds the round-trip cost
                     (needs a small capture patch, see INTEGRATION.md)
@@ -423,7 +503,8 @@ def signal_net(p, er, fr, t_buy: float, cost: float, use_edge: bool = True) -> n
         short_m = p <= 1.0 - t_buy
     net = np.full(len(p), np.nan)
     net[long_m] = fr[long_m] - cost
-    net[short_m] = -fr[short_m] - cost
+    if not long_only:
+        net[short_m] = -fr[short_m] - cost
     return net
 
 
@@ -464,11 +545,11 @@ def bucket_auc(p, y, sessions, mtc) -> dict:
     return out
 
 
-def choose_threshold(p, er, fr, sessions, cost: float, min_trades: int, min_sessions: int = 20, use_edge: bool = True) -> dict | None:
+def choose_threshold(p, er, fr, sessions, cost: float, min_trades: int, min_sessions: int = 20, use_edge: bool = True, long_only: bool = False) -> dict | None:
     """One parameter (symmetric BUY/SELL) to limit overfitting. Picks the best session-clustered t-stat."""
     best = None
     for t in np.arange(0.52, 0.701, 0.01):
-        st = _cluster_stat(signal_net(p, er, fr, t, cost, use_edge), sessions)
+        st = _cluster_stat(signal_net(p, er, fr, t, cost, use_edge, long_only), sessions)
         if st["n"] >= min_trades and st["sessions"] >= min_sessions and np.isfinite(st["t"]) and st["mean"] > 0:
             if best is None or st["t"] > best["t"]:
                 best = {"t_buy": round(float(t), 3), **st}
@@ -595,9 +676,11 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
     cal = fit_calibration(oof["p"].to_numpy(), oof["y"].to_numpy(), "platt" if zmode else "isotonic")   # repo spec format
     oof["p"] = calibrate(oof["p"].to_numpy(), cal)
 
+    long_only = getattr(a, "long_only", False)
+    ue = getattr(a, "use_edge", True)
     thr = choose_threshold(oof["p"].to_numpy(), oof["er"].to_numpy(), oof["fr"].to_numpy(),
                            oof["sid"].to_numpy(), a.cost, a.min_trades_cv, a.min_trade_sessions_cv,
-                           getattr(a, "use_edge", True))
+                           ue, long_only)
 
     # Frozen chain on the untouched holdout: models fit on CV sessions only.
     cv_tr_idx = sample_idx(np.flatnonzero(cv_mask))
@@ -630,13 +713,13 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
            "holdout_p_range": [float(np.min(ph)), float(np.max(ph))],
            "cost_assumed": a.cost, "cv_threshold": thr}
     gate = {"auc_lower_gt_0.5": bool(np.isfinite(res["holdout_auc"]["lower"]) and res["holdout_auc"]["lower"] > 0.5)}
+    net = np.full(len(ph), np.nan)
     if thr is None:
         res["holdout_trading"] = None
         gate.update({"net_expectancy_lower_gt_0": False, "min_trades": False, "trade_sessions": False, "cv_fold_stability": False})
     else:
-        ue = getattr(a, "use_edge", True)
-        st = _cluster_stat(signal_net(ph, erh, fh, thr["t_buy"], a.cost, ue), sh)
-        net = signal_net(ph, erh, fh, thr["t_buy"], a.cost, ue)
+        net = signal_net(ph, erh, fh, thr["t_buy"], a.cost, ue, long_only)
+        st = _cluster_stat(net, sh)
         taken = ~np.isnan(net)
         res["holdout_trading"] = {**st, "mean_net_bps": st["mean"] * 1e4, "lower_net_bps": st["lower"] * 1e4, "se_bps": st["se"] * 1e4,
                                   "coverage": float(taken.mean()),
@@ -644,13 +727,25 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
         pos = []
         for k in sorted(oof["fold"].unique()):
             f = oof[oof["fold"] == k]
-            s_ = _cluster_stat(signal_net(f["p"].to_numpy(), f["er"].to_numpy(), f["fr"].to_numpy(), thr["t_buy"], a.cost, ue), f["sid"].to_numpy())
+            s_ = _cluster_stat(signal_net(f["p"].to_numpy(), f["er"].to_numpy(), f["fr"].to_numpy(), thr["t_buy"], a.cost, ue, long_only), f["sid"].to_numpy())
             pos.append(bool(np.isfinite(s_["mean"]) and s_["mean"] > 0))
         res["cv_folds_positive"] = f"{sum(pos)}/{len(pos)}"
         gate["net_expectancy_lower_gt_0"] = bool(np.isfinite(st["lower"]) and st["lower"] > 0)
         gate["min_trades"] = st["n"] >= a.min_trades_holdout
         gate["trade_sessions"] = st["sessions"] >= a.min_trade_sessions_holdout    # rows overlap; sessions are the real sample
         gate["cv_fold_stability"] = (sum(pos) / len(pos)) >= 0.6
+    # Keep the default symmetric search. Use the serving adapter's unreachable
+    # SELL threshold for BUY-only candidates (None would disable both sides).
+    buy = thr["t_buy"] if thr else None
+    sell = round(1 - buy, 3) if thr and not long_only else None
+    thresholds = {"buy_p": buy, "sell_p": -0.01 if thr and long_only else sell,
+                  "min_edge": a.cost if ue else None}
+    res["by_side"] = {}
+    for side, threshold in (("BUY", buy), ("SELL", sell)):
+        values = net[(ph >= 0.5) if side == "BUY" else (ph < 0.5)]
+        values = values[np.isfinite(values)]
+        res["by_side"][side] = {"threshold": threshold, "holdout_trades": int(len(values)),
+                                "holdout_mean_net_bps": float(values.mean() * 1e4) if len(values) else None}
     res["gate"] = gate
     res["verdict"] = "PASS" if all(gate.values()) else "FAIL"
     if hm_arr is not None and zmode:
@@ -664,8 +759,7 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
     if evaluate_only:
         # the frozen holdout model (fit on CV sessions only) with the same metadata a deployed bundle carries, so it can be
         # scored on sessions it never saw (scripts/intraday_slot_ab.py)
-        m_eval["thresholds"] = {"buy_p": thr["t_buy"] if thr else None, "sell_p": round(1 - thr["t_buy"], 3) if thr else None,
-                                "min_edge": a.cost if getattr(a, "use_edge", True) else None}
+        m_eval["thresholds"] = thresholds
         m_eval.update({"gate": res["verdict"], "features": features, "scale_col": scale_col, "feature_set": "v2" if "exp_move_to_close" in features else "v1",
                        "target_mode": res["target_mode"], "ctx_columns": [f for f in features if f.startswith("ctx_")],
                        "include_open": bool(getattr(a, "include_open", False)), "feature_warmup": int(getattr(a, "warmup_bars", DEFAULT_WARMUP)),
@@ -690,8 +784,7 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
     deploy["calibration"] = cal
     deploy["training_symbols"] = sorted(z["symbol"].unique().tolist())
     deploy["feature_warmup"] = int(getattr(a, "warmup_bars", DEFAULT_WARMUP))
-    deploy["thresholds"] = {"buy_p": thr["t_buy"] if thr else None, "sell_p": round(1 - thr["t_buy"], 3) if thr else None,
-                            "min_edge": a.cost if getattr(a, "use_edge", True) else None}
+    deploy["thresholds"] = thresholds
     deploy["gate"] = res["verdict"]
     if "forecast_verdict" in res:
         deploy["forecast_verdict"] = res["forecast_verdict"]
@@ -763,12 +856,13 @@ def main() -> None:
     ap.add_argument("--min-train-sessions", type=int, default=100, help="use ~80 when only 200 sessions exist")
     ap.add_argument("--holdout-sessions", type=int, default=40, help="use ~60 once 500 sessions exist")
     ap.add_argument("--half-life", type=float, default=None, help="recency half-life in sessions")
-    ap.add_argument("--cost", type=float, default=0.0005, help="ASSUMED round-trip cost+slippage as a fraction; replace with your contract-note figure")
+    add_execution_args(ap, default_cost=0.0005)
     ap.add_argument("--min-trades-cv", type=int, default=1500)
     ap.add_argument("--min-trades-holdout", type=int, default=500)
     ap.add_argument("--min-trade-sessions-cv", type=int, default=20)
     ap.add_argument("--min-trade-sessions-holdout", type=int, default=24)
     a = ap.parse_args()
+    validate_execution_args(ap, a)
 
     bf = pd.read_parquet(a.backfill_parquet) if a.backfill_parquet else None
     lv = load_store(a.store) if a.store else None
@@ -808,6 +902,10 @@ def main() -> None:
         features = list(FEATURES_5M)
         tbl = build_training_table_5m(bars, market, fno, stride=a.stride, warmup=a.warmup_bars)
 
+    tbl = tradable_rows(tbl, bars, entry_lag_bars=a.entry_lag_bars, min_price=a.min_price,
+                        min_liquidity_quantile=a.min_liquidity_quantile)
+    if tbl.empty:
+        raise SystemExit("No decisions meet execution filters")
     del bars, market, fno, ctx_frames
     gc.collect()
     table_rows = int(len(tbl))
@@ -822,6 +920,11 @@ def main() -> None:
     del tbl
     gc.collect()
     res, deploy = run_target(z, list(features), a)
+    res["execution"] = deploy["execution"] = {
+        "cost_bps": a.cost * 1e4, "entry_lag_bars": a.entry_lag_bars, "min_price": a.min_price,
+        "min_liquidity_quantile": a.min_liquidity_quantile, "long_only": a.long_only,
+        "liquidity": "median of daily median bar volume over up to 20 prior sessions",
+    }
     joblib.dump({"close": deploy}, out / "candidate_bundle.joblib")
     del deploy
     gc.collect()
@@ -837,8 +940,8 @@ def main() -> None:
         res["ab_baseline_v1_features_sign_target"] = {k: res_b.get(k) for k in (
             "holdout_auc", "holdout_brier", "holdout_auc_by_time_left", "holdout_return_ic", "holdout_sign_agreement",
             "holdout_p_range", "holdout_trading", "verdict")}
-    (out / "training_report.json").write_text(json.dumps({"data": rep_a, "table_rows": table_rows, "coverage": cov_rep,
-                                                          "result": res}, indent=2, default=str))
+    report = {"data": rep_a, "table_rows": table_rows, "coverage": cov_rep, "result": res}
+    (out / "training_report.json").write_text(json.dumps(_finite_report(report), indent=2, allow_nan=False))
     print(f"to-close  {res['verdict']}  holdout AUC={res['holdout_auc']['mean']:.4f}  trading={res['holdout_trading']}")
     print("Candidate written. A FAIL verdict means serving must stay on HOLD.")
 

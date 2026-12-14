@@ -169,6 +169,8 @@ def _merge_slot_prices_into_bars(
     if not extra_rows:
         return bars
     extra = pd.DataFrame(extra_rows).set_index("Datetime")
+    # pandas 2.x otherwise concatenates ZoneInfo and pytz IST as an object index.
+    extra.index = extra.index.tz_convert(bars.index.tz)
     combined = pd.concat([bars, extra]).sort_index()
     combined = combined.loc[~combined.index.duplicated(keep="first")]
     combined.index.name = "Datetime"

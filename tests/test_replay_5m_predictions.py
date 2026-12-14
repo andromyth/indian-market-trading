@@ -181,7 +181,7 @@ def test_hydrate_excludes_a_mid_session_archive_day(bundle, synth, tmp_path):
 
     assert doc["last_session"] != last_day
     assert last_day in doc["partial_sessions_excluded"]
-    assert doc["session_close_ist"] == "15:25"
+    assert doc["session_close_ist"] == "15:30"
     assert doc["session_count"] == info["sessions"] - 1
     assert all(rec["session_dates"][-1] != last_day for rec in doc["per_symbol"].values())
 

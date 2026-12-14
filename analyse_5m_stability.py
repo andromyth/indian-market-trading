@@ -42,6 +42,7 @@ from scipy.stats import t as student_t
 
 import retrain_to_close_job as R
 from assemble_native_5m_bars import _frame
+from pretrain_pipeline import _finite_report
 
 IST = "Asia/Kolkata"
 ANALYSIS_DIR = "analysis"
@@ -211,7 +212,7 @@ def _equity_rows(frame: pd.DataFrame) -> pd.DataFrame:
     for variant, column in (("gated", "signal"), ("raw", "signal_raw")):
         direction = position_of(frame[column])
         gross = direction * frame["fr"].to_numpy(float)
-        traded = direction != 0
+        traded = (direction != 0) & np.isfinite(gross)
         piece = pd.DataFrame(
             {"session": session, "horizon": frame["horizon"], "variant": variant,
              "gross": gross, "traded": traded, "win": traded & (gross > 0),
@@ -345,10 +346,11 @@ def symbol_partials(
     frame = ledger.copy()
     frame["horizon"] = horizon_label(frame["k_steps"], frame["is_close"])
     frame["session"] = frame["decision_ts"].dt.strftime("%Y-%m-%d")
+    closes = closes.tz_localize(IST) if closes.index.tz is None else closes.tz_convert(IST)
     frame["realised"] = closes.reindex(pd.DatetimeIndex(frame["target_ts"])).to_numpy(float)
     ref = frame["reference_close"].to_numpy(float)
     with np.errstate(divide="ignore", invalid="ignore"):
-        frame["fr"] = frame["realised"] / ref - 1.0
+        frame["fr"] = (frame["realised"] / ref - 1.0).where((frame["realised"] > 0) & (ref > 0))
     frame = frame.replace([np.inf, -np.inf], np.nan)
 
     frame["p_up"] = pd.to_numeric(frame["p_up"], errors="coerce")
@@ -975,7 +977,8 @@ def analyse(
     )
     verdict = verdict_report(summary, policy_active=bool(ledger_doc.get("policy_active")))
 
-    (target / "summary.json").write_text(json.dumps(summary, indent=2, default=_json_default), encoding="utf-8")
+    summary = _finite_report(summary)
+    (target / "summary.json").write_text(json.dumps(summary, indent=2, default=_json_default, allow_nan=False), encoding="utf-8")
     (target / "verdict.json").write_text(json.dumps(verdict, indent=2, sort_keys=True), encoding="utf-8")
     _write_tables(combined, target)
 
