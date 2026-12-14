@@ -172,3 +172,45 @@ and `no_lookahead`.
   2026-07-07 truncation is an upstream archive gap, not a replay choice.
 - The 350/150 split only guarantees `trained_through < holdout_start`; the replay window
   ending on a later session moves the holdout later in calendar time (2026-05-06 here).
+
+## Liquid MIS candidate
+
+With Drive mounted in Colab, run this from the repository checkout. It reads the
+native equity archive, daily F&O and NIFTY context. Each invocation writes a
+new directory under `models/intraday_liquid_mis/candidates/`.
+
+```bash
+python train_intraday_liquid_mis.py \
+  --drive-root /content/drive/MyDrive/Indian_Market_Research \
+  --universe-mode liquid_mis --min-adtv-cr 25 --min-price 100 \
+  --last-entry-time 14:45 --session-exit-time 15:10 \
+  --target-mode raw --cost-hurdle-bps 35 --max-concurrent-positions 5 \
+  --holdout-start 2026-05-07 --holdout-end 2026-12-11 --holdout-sessions 150
+```
+
+The optional `--mis-roster PATH` accepts CSV or parquet with one row per
+`symbol,session`, effective before that session opens. The default lookup is
+`production_data/nse_official/context/pit_mis_roster.parquet`. Supply boolean
+`is_mis_eligible`, or `is_fno` and/or `is_nifty200`, with optional
+`is_asm,is_gsm,is_t2t` exclusion flags. A roster omitting a symbol for a date
+excludes it that day. Without a dated membership source the candidate requires
+prior-session F&O feature availability. The manifests identify the source and
+coverage. Current undated lists would introduce survivorship bias.
+
+The decision clock is the completed candle stamp. A 14:40 decision fills at the
+Open of the next contiguous candle (archive stamp 14:45). Decisions from 14:45
+onwards are excluded. The 15:10 wall-clock Open is the Open of the candle
+stamped 15:15. Only a missing exit candle can use the observed 15:05 Open.
+`exit_bar_fallback_count` counts distinct holdout symbol-sessions using it.
+Benchmark excess uses observed NIFTY prints at those same wall-clock times
+and a beta estimated on the previous 20 daily returns.
+
+Each horizon has two probability heads. The last 30 observed pre-holdout
+sessions calibrate them, with earlier sessions used for model fitting. The
+default side thresholds are 0.50. Each horizon has its own five-position replay.
+Only the session-exit strategy in liquid mode can pass the verdict. The 15-
+and 30-minute results are reported alongside the advisory 5-minute result.
+An `all` ablation uses the same labels, split and simulator. The trade ledgers
+record probabilities and gross executed returns. The summary deducts round-trip
+costs of 20, 30, 35 and 40 bps and reports a trade-weighted, session-clustered
+one-sided 99% lower bound at 35 bps.
