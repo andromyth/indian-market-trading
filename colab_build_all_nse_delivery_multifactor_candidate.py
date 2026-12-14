@@ -320,13 +320,34 @@ def _fund_cache(url):
 def _fund_xml(f):
     cp=_fund_cache(f["xbrl_url"]); cp.parent.mkdir(parents=True,exist_ok=True)
     if cp.exists() and cp.stat().st_size: return cp.read_bytes()
-    s=_fund_session()
+    session = _fund_session()
     for attempt in range(3):
+        delay = 2 ** (attempt + 1)
         try:
-            rr=s.get(f["xbrl_url"],headers={"Accept":"*/*","Referer":NSE_HOME},timeout=30); rr.raise_for_status(); cp.write_bytes(rr.content); return rr.content
-        except Exception:
-            time.sleep(1.0*(attempt+1))
+            response = session.get(f["xbrl_url"], headers={"Accept":"*/*", "Referer":NSE_HOME},
+                                   timeout=(5, 20))
+            response.raise_for_status()
+        except requests.HTTPError as exc:
+            status = exc.response.status_code
+            if status not in (408, 429, 500, 502, 503, 504):
+                return b""
+            retry_after = exc.response.headers.get("Retry-After", "0").strip()
+            # Defer long or date-based cooldowns to the next production cycle.
+            if not retry_after.isdecimal() or int(retry_after) > 60 or attempt == 2:
+                if status == 429:
+                    raise
+                return b""
+            delay = max(delay, int(retry_after))
+        except (requests.Timeout, requests.ConnectionError, TimeoutError):
+            if attempt == 2:
+                return b""
+        else:
+            cp.write_bytes(response.content)
+            return response.content
+        time.sleep(delay)
     return b""
+
+
 def _fund_parse(f):
     """Parse the primary dimension-free PIT financial contexts from an NSE XBRL filing.
 
@@ -484,6 +505,8 @@ def _fund_parse(f):
         if not any(np.isfinite(v) for v in vals.values()):
             return None
         return {**f,**vals,"fundamental_source":"NSE_XBRL_PIT","fundamental_basis":"Integrated_Filing_period_aware_OneD_OneI_fallback"}
+    except requests.HTTPError:
+        raise  # Exhausted NSE rate limit, distinct from malformed XML.
     except Exception as exc:
         print(f"fundamental parse failed for {f.get('symbol', '')}: {type(exc).__name__}: {exc}", flush=True)
         return None
@@ -526,7 +549,11 @@ def _save_filing_cache(cache):
 
 def _parse_one_cached(f):
     key=_funding_key(f)
-    r=_fund_parse(f)
+    try:
+        r = _fund_parse(f)
+    except requests.HTTPError as exc:
+        return {**f, "filing_key": key, "parser_version": FUND_PARSER_VERSION,
+                "parse_status": "failed", "rate_limited": exc.response.status_code == 429}
     if r is None:
         return {**f,"filing_key":key,"parser_version":FUND_PARSER_VERSION,"parse_status":"failed"}
     return {**r,"filing_key":key,"parser_version":FUND_PARSER_VERSION,"parse_status":"parsed"}
@@ -1578,6 +1605,19 @@ def add_targets(panel,steps,name):
     x[f"target_up_{name}"]=(x[f"target_return_{name}"]>0).astype(int)
     return x.dropna(subset=[f"target_return_{name}"])
 
+def _delivery_estimators():
+    clf = Pipeline([
+        ("imputer", SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)),
+        ("scale", StandardScaler(with_mean=False)),
+        ("model", LogisticRegression(C=.5, class_weight="balanced", solver="lbfgs", max_iter=2500, random_state=42)),
+    ])
+    reg = Pipeline([
+        ("imputer", SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)),
+        ("model", HistGradientBoostingRegressor(max_iter=180, learning_rate=.04, max_leaf_nodes=19, l2_regularization=2.0, random_state=42)),
+    ])
+    return clf, reg
+
+
 def fit_models(frame, horizon):
     from purged_walk_forward import purged_chronological_split
 
@@ -1606,15 +1646,7 @@ def fit_models(frame, horizon):
     coverage = assert_training_feature_coverage(
         tr.loc[good], FEATURES_59, min_observations=100, min_fraction=0.005
     )
-    clf = Pipeline([
-        ("imputer", SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)),
-        ("scale", StandardScaler(with_mean=False)),
-        ("model", LogisticRegression(C=.5, class_weight="balanced", solver="lbfgs", max_iter=2500, random_state=42)),
-    ])
-    reg = Pipeline([
-        ("imputer", SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)),
-        ("model", HistGradientBoostingRegressor(max_iter=180, learning_rate=.04, max_leaf_nodes=19, l2_regularization=2.0, random_state=42)),
-    ])
+    clf, reg = _delivery_estimators()
     # Fit both targets on the exact same clean-label rows.
     clf.fit(Xtr, yclf)
     reg.fit(Xtr, yreg.astype(float))
@@ -2021,8 +2053,8 @@ def _prepare_training_sample(
         raise ValueError("--max-training-rows must be at least 1000.")
     sample_path.parent.mkdir(parents=True, exist_ok=True)
     import tempfile
-    temp_dir = Path(tempfile.gettempdir()) / f"indian_market_duckdb_tmp_{horizon}"
-    temp_dir.mkdir(parents=True, exist_ok=True)
+    # Concurrent offline evaluation must not clean up another training job's spills.
+    temp_dir = Path(tempfile.mkdtemp(prefix=f"indian_market_duckdb_tmp_{horizon}_"))
     panel_sql = _sql_string(panel_path)
     temp_sql = _sql_string(temp_dir)
     cols = [
@@ -2175,6 +2207,11 @@ def main():
     ap.add_argument("--panel-batch-size",type=int,default=75)
     ap.add_argument("--max-training-rows",type=int,default=750000)
     ap.add_argument(
+        "--calibrated-retrain-candidate", action="store_true",
+        help="Offline next-session comparison only. Read the local PIT panel or existing "
+             "training sample under --out and write only DELIVERY_CALIBRATED_RETRAIN.json.",
+    )
+    ap.add_argument(
         "--stage",
         choices=("universe","fundamentals","panel","train-next-session","train-3d","train-5d","train-7d"),
         default="universe",
@@ -2192,6 +2229,31 @@ def main():
     import shutil
 
     out=Path(args.out)
+    if args.calibrated_retrain_candidate:
+        from tempfile import TemporaryDirectory
+        from delivery_calibrated_retrain import compare_recipes
+
+        if args.stage not in ("universe", "train-next-session"):
+            ap.error("--calibrated-retrain-candidate evaluates next-session Delivery only")
+        panel = out / "ALL_NSE_MULTIFACTOR_59_FEATURE_PIT_PANEL_2026.parquet"
+        sample = out / "training_samples" / "TRAINING_SAMPLE_next_session_2026.parquet"
+        with TemporaryDirectory() as tmp:
+            source = sample
+            if panel.is_file():
+                source = panel
+                sample = Path(tmp) / sample.name
+                _prepare_training_sample(panel, sample, "next_session", 1, args.max_training_rows)
+            elif not sample.is_file():
+                ap.error(f"Offline comparison requires a local panel {panel} or sample {sample}")
+            report = compare_recipes(pd.read_parquet(sample))
+        report["source"] = str(source)
+        output = out / "DELIVERY_CALIBRATED_RETRAIN.json"
+        temp = output.with_suffix(".json.tmp")
+        temp.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+        os.replace(temp, output)
+        print(output)
+        return
+
     out.mkdir(parents=True,exist_ok=True)
     cash_master=Path(args.cash_master)
     delivery_root=Path(args.delivery_root)

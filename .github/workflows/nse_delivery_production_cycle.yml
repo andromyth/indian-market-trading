@@ -34,6 +34,11 @@ on:
 
   workflow_dispatch:
     inputs:
+      max_new_fundamental_filings:
+        description: 'Maximum XBRL filings to process (250 normally, e.g. 1000 for catch-up)'
+        required: false
+        type: string
+        default: '250'
       target_date:
         description: 'Optional NSE production session date YYYY-MM-DD'
         required: false
@@ -144,6 +149,8 @@ jobs:
 
       - name: Build current-day PIT snapshot for next trading day
         if: steps.target.outputs.target_date != ''
+        env:
+          MAX_NEW_FUNDAMENTAL_FILINGS: ${{ inputs.max_new_fundamental_filings || '250' }}
         run: |
           echo "Building the completed-session PIT snapshot for the next trading day."
           echo "The next morning prediction will use this snapshot."
@@ -151,6 +158,7 @@ jobs:
           python -u delivery_production_refresh.py \
             --lookback-days 150 \
             --delivery-lookback-days 150 \
+            --max-new-fundamental-filings "$MAX_NEW_FUNDAMENTAL_FILINGS" \
             --source-wait-minutes 0 \
             --expected-date "${{ steps.target.outputs.target_date }}"
 
