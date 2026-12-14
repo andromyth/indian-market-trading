@@ -174,6 +174,7 @@ def test_robustness_coverage_valid_labels_and_legacy_pnl():
     assert coverage["holdout"] == {
         "close_rows": 3, "valid_close_rows": 2, "overall_pct": 200 / 3,
         "session_min_pct": 0, "session_median_pct": 50, "session_max_pct": 100,
+        "zero_coverage_sessions": ["2026-01-07"], "zero_coverage_session_count": 1,
     }
     for variant, gross in (("gated", 100), ("raw", -100)):
         pooled = block["by_horizon"]["close"][variant]["pooled"]
@@ -188,6 +189,117 @@ def test_robustness_coverage_valid_labels_and_legacy_pnl():
             assert row["h2"]["net_bps_excluding_top_10_symbols"] is None
         share = pooled["gross_concentration"]
         assert all(value == (1.0 if gross > 0 else None) for value in share.values())
+
+
+def test_entry_lag_next_available_bar_open_and_close_fallback():
+    day = pd.Timestamp("2026-01-05", tz=A.IST)
+    ledger, _ = _close_ledger("AAA", day, [0.62, 0.38])
+    ledger["signal"] = ["BUY", "SELL"]
+    ledger["signal_raw"] = ["HOLD", "SELL"]
+    # 09:30 is missing. The second fill uses the 09:35 Close because its Open is unavailable.
+    stamps = day + pd.to_timedelta([560, 565, 575, 930], unit="m")
+    bars = pd.DataFrame({"Open": [90, 102, np.nan, 200], "Close": [100, 103, 104, 101]}, index=stamps)
+    part = A.symbol_partials(ledger.iloc[::-1], bars["Close"], bars=bars, holdout_sessions={"2026-01-05"})
+    report = _robustness_report(part)
+    lag = report["entry_lag_1bar"]
+    assert lag["entry_price_source"] == "mixed"
+    assert set(lag["by_horizon"]) == {"close"}
+    close = lag["by_horizon"]["close"]
+    assert close["gated"]["pooled"]["entry_price_source_counts"] == {"Open": 1, "Close": 1}
+    buy, sell = (101 / 102 - 1) * 1e4, (1 - 101 / 104) * 1e4
+    for variant, accounting, n, gross in (
+        ("gated", "non_overlapping", 1, buy), ("gated", "pooled", 2, (buy + sell) / 2),
+        ("raw", "non_overlapping", 1, sell), ("raw", "pooled", 1, sell),
+    ):
+        block = close[variant][accounting]
+        assert block["trades"] == n
+        assert "gross_concentration" in block
+        for cost in (20, 30, 40):
+            stats = block["by_cost_bps"][str(cost)]
+            assert stats["net_bps_per_trade"] == pytest.approx(gross - cost)
+            assert stats["h1"]["n_sessions"] == 1
+            assert set(stats["h2"]) == {"sign_flip_p_value", "net_bps_excluding_top_10_symbols"}
+    assert report["by_side_and_price_tier"]["baseline"]["by_liquidity"] == "MISSING"
+
+
+def test_entry_lag_invalid_first_fill_does_not_promote_later_signal():
+    day = pd.Timestamp("2026-01-05", tz=A.IST)
+    ledger, closes = _close_ledger("AAA", day, [0.62, 0.62])
+    ledger["signal"] = "BUY"
+    closes.loc[day + pd.Timedelta(minutes=565)] = 0
+    closes.loc[day + pd.Timedelta(minutes=570)] = 100
+    part = A.symbol_partials(ledger, closes.tz_localize(None), holdout_sessions={"2026-01-05"})
+    lag = _robustness_report(part)["entry_lag_1bar"]
+    assert lag["entry_price_source"] == "Close"
+    gated = lag["by_horizon"]["close"]["gated"]
+    assert gated["pooled"]["trades"] == 1
+    assert gated["non_overlapping"]["trades"] == 0
+
+
+def test_entry_lag_1525_and_missing_exit_abstain_without_crossing_sessions():
+    days = pd.date_range("2026-01-05", periods=3, tz=A.IST)
+    frames = [_close_ledger("AAA", day, [0.62]) for day in days]
+    ledger = pd.concat([f for f, _ in frames], ignore_index=True).assign(signal="BUY", signal_raw="SELL")
+    ledger.loc[0, "decision_ts"] = days[0] + pd.Timedelta(minutes=925)
+    # The first session has only the exit left. The second has a fill but no exact exit.
+    closes = pd.concat([frames[0][1], frames[2][1]])
+    closes.loc[days[1] + pd.Timedelta(minutes=565)] = 102
+    closes.loc[days[2] + pd.Timedelta(minutes=560)] = 105
+    part = A.symbol_partials(ledger, closes, holdout_sessions=days.strftime("%Y-%m-%d"))
+    report = _robustness_report(part)
+    assert report["by_horizon"]["close"]["gated"]["pooled"]["trades"] == 2
+    for methods in report["entry_lag_1bar"]["by_horizon"]["close"].values():
+        assert all(block["trades"] == 0 for block in methods.values())
+
+
+def test_side_reference_price_boundaries_and_prior_session_liquidity():
+    day = pd.Timestamp("2026-01-06", tz=A.IST)
+    parts = []
+    for i, (side, ref) in enumerate([("BUY", 49), ("SELL", 50), ("SELL", 249), ("BUY", 250)]):
+        ledger, _ = _close_ledger(f"SYN{i}", day, [0.62])
+        ledger = ledger.assign(signal=side, reference_close=ref)
+        stamps = day + pd.to_timedelta([-510, 560, 565, 930], unit="m")
+        # Every lagged entry crosses into a different price tier. Current volumes reverse prior ranks.
+        bars = pd.DataFrame({"Open": [ref, ref, 260 if ref < 250 else 40, ref],
+                             "Close": [ref, ref, ref, ref * 1.01],
+                             "Volume": [i + 1, 10 - i, 10 - i, 10 - i]}, index=stamps)
+        parts.append(A.symbol_partials(ledger, bars["Close"], bars=bars, holdout_sessions={"2026-01-06"}))
+    report = _robustness_report(*parts)
+    assert report["entry_lag_1bar"]["entry_price_source"] == "Open"
+    splits = report["by_side_and_price_tier"]
+    for name in ("baseline", "entry_lag_1bar"):
+        split = splits[name]
+        assert {s: row["trades"] for s, row in split["by_side"].items()} == {"BUY": 2, "SELL": 2}
+        assert {t: row["trades"] for t, row in split["by_price_tier"].items()} == {
+            "lt_50": 1, "50_to_250": 2, "gte_250": 1,
+        }
+        assert split["by_liquidity"]["bottom_half"]["trades"] == 2
+        assert split["by_liquidity"]["top_half"]["trades"] == 2
+    for side, gross in (("BUY", 100), ("SELL", -100)):
+        for cost in (30, 40):
+            stats = splits["baseline"]["by_side"][side]["by_cost_bps"][str(cost)]
+            assert stats["net_bps_per_trade"] == pytest.approx(gross - cost)
+            assert stats["h1"]["fraction_positive"] == float(side == "BUY")
+            assert stats["h1"]["lower_99_bps"] is None
+    bottom = splits["entry_lag_1bar"]["by_liquidity"]["bottom_half"]
+    assert bottom["by_cost_bps"]["30"]["net_bps_per_trade"] == pytest.approx(-1.01 / 260 * 5000 - 30)
+
+
+def test_zero_coverage_sessions_are_sorted_holdout_dates_across_symbols():
+    days = pd.date_range("2026-01-05", periods=4, tz=A.IST)
+    parts = []
+    for symbol in ("AAA", "BBB"):
+        frames = [_close_ledger(symbol, day, [0.62]) for day in reversed(days)]
+        ledger = pd.concat([f for f, _ in frames], ignore_index=True)
+        closes = pd.concat([c for _, c in frames])
+        closes.iloc[:] = np.nan
+        if symbol == "BBB":
+            closes.iloc[1] = 101
+        parts.append(A.symbol_partials(ledger, closes, holdout_sessions=days[1:].strftime("%Y-%m-%d")))
+    coverage = _robustness_report(*parts)["close_label_coverage"]
+    assert coverage["holdout"]["zero_coverage_sessions"] == ["2026-01-06", "2026-01-08"]
+    assert coverage["holdout"]["zero_coverage_session_count"] == 2
+    assert "zero_coverage_sessions" not in coverage["all"]
 
 
 def test_robustness_first_fired_signal_per_symbol_session_and_variant():
@@ -381,6 +493,10 @@ def test_full_report_on_synthetic_ledger(tmp_path):
     assert 0.0 <= close["holdout_auc"] <= 1.0
     assert summary["pnl"]  # at least one signal variant produced trades
     assert summary["robustness"]["exit_time_ist"] == "15:30"
+    lag = summary["robustness"]["entry_lag_1bar"]
+    assert lag["entry_price_source"] == "Open"
+    assert lag["by_horizon"]["close"]["raw"]["pooled"]["trades"] > 0
+    assert summary["robustness"]["close_label_coverage"]["holdout"]["zero_coverage_sessions"] == []
     json.dumps(summary["robustness"], allow_nan=False)
     assert verdict["verdict"] in {"PASS", "FAIL"}
     assert set(verdict["checks"]) == {
