@@ -281,8 +281,9 @@ def _build_fundamental_availability(catalog, symbols):
             "period_end": period_end.normalize(),
             "fundamental_available_at": available_at,
             "consolidated": consolidated,
+            "xbrl_url": url,
         })
-    columns = ["symbol", "period_end", "fundamental_available_at", "consolidated"]
+    columns = ["symbol", "period_end", "fundamental_available_at", "consolidated", "xbrl_url"]
     index = pd.DataFrame(rows, columns=columns)
     if not index.empty:
         index = index.sort_values(
@@ -1368,14 +1369,16 @@ def merge_optional(panel, source_cache=None):
         source_cache.get("fundamentals") if source_cache is not None else None
     )
     if cached_fundamentals is not None and not cached_fundamentals.empty:
-        f = cached_fundamentals
+        f = cached_fundamentals.copy()
         fp = fp or Path(source_cache.get("fundamentals_path", str(FUND_BROAD)))
-    elif fp is not None:
-        f = pd.read_parquet(fp)
+    else:
+        f = pd.read_parquet(fp) if fp is not None else None
+    if f is not None and not f.empty:
         f["symbol"] = f["symbol"].map(normalize_symbol)
         f["fundamental_available_at"] = pd.to_datetime(
             f["fundamental_available_at"], errors="coerce", utc=True
-        )
+        ).astype("datetime64[ns, UTC]")
+        out["decision_timestamp"] = pd.to_datetime(out["decision_timestamp"], utc=True).astype("datetime64[ns, UTC]")
         f = f.dropna(subset=["symbol", "fundamental_available_at"]).sort_values(
             ["symbol", "fundamental_available_at"]
         )
@@ -1407,7 +1410,9 @@ def merge_optional(panel, source_cache=None):
             pieces.append(m)
         if pieces:
             out = pd.concat(pieces, ignore_index=True)
-        fa = pd.to_datetime(out.get("fundamental_available_at"), errors="coerce", utc=True)
+        if "fundamental_available_at" not in out:
+            out["fundamental_available_at"] = pd.NaT
+        fa = pd.to_datetime(out["fundamental_available_at"], errors="coerce", utc=True)
         parsed_valid = fa.notna() & fa.le(out["decision_timestamp"])
         out["fundamental_age_days"] = np.nan
         out.loc[parsed_valid, "fundamental_age_days"] = (
@@ -1426,7 +1431,7 @@ def merge_optional(panel, source_cache=None):
         # This separates a genuinely absent-as-of filing (known 0) from an
         # available filing that did not parse (unknown NaN, fail closed).
         availability_meta = {}
-        if source_cache is not None:
+        if source_cache is not None and "fundamental_availability_meta" in source_cache:
             availability_meta = source_cache.get("fundamental_availability_meta", {}) or {}
         else:
             try:
@@ -1435,16 +1440,17 @@ def merge_optional(panel, source_cache=None):
             except Exception as exc:
                 audit["fundamental_availability_meta_error"] = f"{type(exc).__name__}: {exc}"
         availability_path = FUND_AVAILABILITY
+        availability = source_cache.get("fundamental_availability") if source_cache is not None else None
+        if (
+            availability is None and availability_meta.get("coverage_complete") is True
+            and availability_path.exists() and availability_path.stat().st_size
+        ):
+            availability = pd.read_parquet(availability_path)
         if (
             availability_meta.get("coverage_complete") is True
-            and availability_path.exists()
-            and availability_path.stat().st_size > 0
+            and availability is not None
+            and {"symbol", "fundamental_available_at"}.issubset(availability.columns)
         ):
-            availability = (
-                source_cache.get("fundamental_availability")
-                if source_cache is not None
-                else pd.read_parquet(availability_path)
-            )
             availability = availability.copy()
             availability["symbol"] = availability["symbol"].map(normalize_symbol)
             availability["fundamental_available_at"] = pd.to_datetime(
@@ -1483,7 +1489,7 @@ def merge_optional(panel, source_cache=None):
                     & local_dates.le(cov_end.normalize())
                 )
             latest_catalog = pd.to_datetime(
-                out.get("catalog_filing_available_at"), errors="coerce", utc=True
+                out.get("catalog_filing_available_at", pd.Series(pd.NaT, index=out.index)), errors="coerce", utc=True
             )
             known_no_filing = in_catalog_window & latest_catalog.isna()
             latest_filing_parsed = (

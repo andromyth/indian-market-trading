@@ -12,7 +12,9 @@ from delivery_policy_update import _date_block_split
 from delivery_quality_gate import _known_binary
 from delivery_signal_policy import DEFAULT, policy_actions, resolve_policy
 from persistent_store import GoogleDriveStore
-from prediction_ledger import load_records, load_validation_records
+from prediction_ledger import load_records, load_validation_records, normalize_ist_timestamp
+from delivery_decision_deep_audit import _json_clean
+from probability_calibration import apply_probability_calibration, brier_score, fit_platt, log_loss
 from prediction_validation import ValidationConfig, validation_status_for_sample_count
 
 REMOTE="features/daily/DELIVERY_VALIDATION_DIAGNOSTICS.json"
@@ -35,7 +37,7 @@ def _evaluate(x):
     p=pd.to_numeric(x["probability_up_next_session"],errors="coerce")
     r=pd.to_numeric(x["predicted_return_next_session"],errors="coerce")
     actual=x["actual_direction_d1"].astype(str).str.upper()
-    valid=actual.isin(["UP","DOWN"]) & p.notna() & r.notna()
+    valid=actual.isin(["UP","DOWN"]) & np.isfinite(p) & np.isfinite(r)
     x=x[valid].copy()
     if x.empty:
         return {"samples":0}
@@ -58,7 +60,7 @@ def _evaluate(x):
       "buy_count":int((signal=="BUY").sum()),
       "sell_count":int((signal=="SELL").sum()),
       "hold_count":int((signal=="HOLD").sum()),
-      "mean_actual_return":float(pd.to_numeric(x["actual_d1_return"],errors="coerce").mean()) if "actual_d1_return" in x else None,
+      "mean_actual_return":pd.to_numeric(x["actual_d1_return"],errors="coerce").mean() if "actual_d1_return" in x else None,
     }
     return out
 
@@ -137,6 +139,188 @@ def _serving_diagnostics(active, policy):
         "holdout": "Later 30% of sessions within each cohort using the updater's history minimums. Descriptive replay.",
         "precision": "Share of approved trades matching the validated direction, including FLAT as a miss.",
         "hit_rate": "Share with positive signed actual_d1_return among trades with finite returns.",
+        "by_model_version": groups,
+    }
+
+
+def _ledger_times(values):
+    """Ledger timestamps without offsets are IST. Reject malformed timestamps."""
+    def parse(value):
+        try:
+            return normalize_ist_timestamp(value)
+        except (ValueError, TypeError, OverflowError):
+            return pd.NaT
+
+    unique = values.dropna().unique()
+    return pd.to_datetime(values.map({v: parse(v) for v in unique}), errors="coerce", utc=True)
+
+
+def _preopen_revisions(predictions):
+    cols = ["prediction_id", "symbol", "model_version", "prediction_for_date", "decision_timestamp",
+            "created_at", "created_timestamp", "prediction_revision", "probability_up_next_session",
+            "predicted_return_next_session", "production_data_quality_gate", "quality_gate_block_reasons",
+            "production_data_quality_gate_reasons", "signal_reason", "signal_policy"]
+    rows = predictions.reindex(columns=cols).copy()
+    rows["symbol"] = rows["symbol"].astype("string").str.strip().str.upper()
+    rows["session"] = _ledger_times(rows["prediction_for_date"]).dt.tz_convert("Asia/Kolkata").dt.normalize()
+    decision = _ledger_times(rows["decision_timestamp"])
+    created = rows["created_at"].fillna(rows["created_timestamp"])
+    available = _ledger_times(created).where(created.notna(), decision)
+    rows["decision_timestamp"] = decision.where(rows["decision_timestamp"].notna(), available)
+    rows["available"] = available
+    rows["revision"] = pd.to_numeric(rows["prediction_revision"], errors="coerce").fillna(0)
+    opening = rows["session"] + pd.Timedelta(hours=9, minutes=15)
+    eligible = rows.loc[rows["symbol"].ne("") & rows["prediction_id"].notna()
+                        & rows["decision_timestamp"].lt(opening) & available.lt(opening)]
+    # Select before joining validations: a pending revision must never resurrect an old one.
+    latest = eligible.sort_values(["available", "revision", "prediction_id"]).drop_duplicates(
+        ["symbol", "session", "model_version"], keep="last"
+    )
+    return latest, len(eligible)
+
+
+def _fundamentals_only(value):
+    reason = "FUNDAMENTALS_STATE_UNKNOWN"
+    if isinstance(value, str):
+        if value.strip() == reason:
+            return True
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return False
+    return isinstance(value, (tuple, list, np.ndarray)) and len(value) == 1 and str(value[0]) == reason
+
+
+def _calibration_summary(rows):
+    result = {"rows": len(rows)}
+    for name, subset, label in (
+        ("positive_return", rows.dropna(subset=["realised"]), "positive"),
+        ("validated_up", rows, "up"),
+    ):
+        p, y = subset["p"], subset[label]
+        result[name] = {
+            "samples": len(p),
+            "mean_p_up": float(p.mean()) if len(p) else None,
+            "rate": float(y.mean()) if len(p) else None,
+            "error_pp": float(100 * (p.mean() - y.mean())) if len(p) else None,
+            "brier_score": brier_score(p, y),
+            "log_loss": log_loss(p, y),
+        }
+    return result
+
+
+def _replay_metrics(rows, policy):
+    rows = rows.sort_values("decision_timestamp").copy()
+    rows["signal"] = policy_actions(rows["p"], rows["r"], policy["buy_probability_threshold"],
+                                    policy["sell_probability_threshold"], policy["min_expected_return"])
+    result = _chronological_metrics(rows)
+    result.update(_calibration_summary(rows))
+    for side in ("BUY", "SELL"):
+        result[side]["calibration"] = _calibration_summary(rows.loc[rows["signal"].eq(side)])
+    return result
+
+
+def _session_metrics(rows):
+    binary = rows.loc[rows["direction"].isin(["UP", "DOWN"])]
+    aucs = [float(roc_auc_score(group["up"], group["p"]))
+            for _, group in binary.groupby("session") if group["up"].nunique() == 2]
+    bins = (rows["p"] * 10).astype(int).clip(upper=9)
+    return {
+        **_calibration_summary(rows),
+        "sessions": int(rows["session"].nunique()),
+        "pooled_roc_auc": float(roc_auc_score(binary["up"], binary["p"])) if binary["up"].nunique() == 2 else None,
+        "auc_sessions": len(aucs),
+        "mean_session_roc_auc": float(np.mean(aucs)) if aucs else None,
+        "median_session_roc_auc": float(np.median(aucs)) if aucs else None,
+        "bins": [{"lower": i / 10, "upper": (i + 1) / 10, **_calibration_summary(group)}
+                 for i, group in rows.groupby(bins)],
+    }
+
+
+def _shadow_platt(rows):
+    """Freeze the calibration and policy before the first holdout decision."""
+    split, sessions, holdout_sessions = _date_block_split(rows.assign(decision_timestamp=rows["session"]))
+    report = {"sessions": sessions, "holdout_sessions": holdout_sessions, "status": "INSUFFICIENT_HISTORY"}
+    if not split:
+        return report
+    train, test = (rows.loc[part.index] for part in split)
+    purge = train["session"].max()
+    first_decision = test["decision_timestamp"].min()
+    close = train["session"] + pd.Timedelta(hours=15, minutes=30)
+    fit = train.loc[train["session"].lt(purge) & close.lt(first_decision)
+                    & train["available"].lt(first_decision) & train["label_time"].lt(first_decision)]
+    report.update({"purged_session": purge.date().isoformat(), "fit_rows": len(fit),
+                   "fit_sessions": int(fit["session"].nunique()), "holdout_rows": len(test),
+                   "first_holdout_session": test["session"].min().date().isoformat(),
+                   "first_holdout_decision": first_decision.isoformat()})
+    spec = fit_platt(fit["p"], fit["positive"])
+    if spec is None:
+        return {**report, "status": "FIT_UNAVAILABLE"}
+    # Today's adaptive policy may have seen holdout labels. Freeze a logged pre-split policy.
+    last = fit.sort_values("available").iloc[-1]
+    policy = resolve_policy(last["signal_policy"]) if isinstance(last["signal_policy"], dict) else DEFAULT
+    raw = _replay_metrics(test, policy)
+    calibrated = _replay_metrics(test.assign(p=apply_probability_calibration(test["p"], spec)), policy)
+    return {
+        **report, "status": "EVALUATED", "last_fit_session": fit["session"].max().date().isoformat(),
+        "last_fit_label": fit["label_time"].max().isoformat(), "policy": policy,
+        "fit": spec, "raw": raw, "calibrated": calibrated,
+        "improvement": {name: {metric: raw[name][metric] - calibrated[name][metric]
+                               for metric in ("brier_score", "log_loss")}
+                        for name in ("positive_return", "validated_up")},
+    }
+
+
+def _calibration_diagnostics(predictions, validations, policy):
+    latest, eligible = _preopen_revisions(predictions)
+    values = validations.reindex(columns=["prediction_id", "validation_status", "actual_d1_return",
+                                          "actual_direction_d1", "validated_at"])
+    values = values.loc[values["validation_status"].astype(str).str.strip().str.upper().eq("VALIDATED")]
+    rows = latest.merge(values, on="prediction_id", how="inner")
+    for short, column in (("p", "probability_up_next_session"), ("r", "predicted_return_next_session"),
+                          ("realised", "actual_d1_return")):
+        rows[short] = pd.to_numeric(rows[column], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    rows["direction"] = rows["actual_direction_d1"].astype(str).str.strip().str.upper()
+    rows = rows.loc[rows["direction"].isin(["UP", "DOWN", "FLAT"]) & rows["p"].between(0, 1)].copy()
+    rows["up"] = rows["direction"].eq("UP")
+    rows["positive"] = rows["realised"].gt(0)
+    rows["gate"] = rows["production_data_quality_gate"].map(_known_binary)
+    reasons = rows["quality_gate_block_reasons"].fillna(rows["production_data_quality_gate_reasons"])
+    rows["sole_reason"] = reasons.fillna(rows["signal_reason"]).map(_fundamentals_only)
+    rows["label_time"] = _ledger_times(rows["validated_at"]).where(
+        rows["validated_at"].notna(), rows["session"] + pd.Timedelta(hours=15, minutes=30)
+    )
+    groups = {}
+    for name, version in (("replacement_v1", V1), ("replacement_v2", V2), ("candidate_v2", CANDIDATE_V2)):
+        cohort = rows.loc[rows["model_version"].eq(version)]
+        approved = cohort.loc[cohort["gate"].eq(1)]
+        rejected = cohort.loc[cohort["gate"].eq(0) & cohort["sole_reason"]]
+        groups[name] = {
+            "model_version": version,
+            "all_states": _session_metrics(cohort),
+            "approved": {**_session_metrics(approved), "replay": _replay_metrics(approved.dropna(subset=["r"]), policy)},
+            "fundamentals_unknown_only_shadow": {
+                **_session_metrics(rejected), "replay": _replay_metrics(rejected.dropna(subset=["r"]), policy),
+            },
+            "shadow_platt": _shadow_platt(approved.dropna(subset=["r", "realised"])),
+        }
+    return {
+        "advisory_only": True, "preopen_rows": eligible, "latest_revisions": len(latest),
+        "duplicates_removed": eligible - len(latest), "scored_rows": len(rows),
+        "selection": (
+            "Latest created revision per symbol, target session and model before 09:15 IST. "
+            "Decision time if creation absent."
+        ),
+        "auc": "UP vs DOWN, excluding FLAT. Session averages weight each two-class target session equally.",
+        "calibration": (
+            "Nonempty deciles [lower, upper), including 1 in the final bin. Error in pp = mean P(UP) "
+            "minus observed rate. Validated UP includes FLAT as a miss."
+        ),
+        "shadow": (
+            "Fit on approved rows with target actual_d1_return > 0. Purge one target session and late "
+            "labels before the final 30%. Missing validation times use target close. Freeze last fit "
+            "policy or DEFAULT. Improvement = raw minus calibrated loss."
+        ),
         "by_model_version": groups,
     }
 
@@ -308,7 +492,7 @@ def build_report(
         "model_version", "engine_version", "decision_engine_version",
     ]
     p = p_all[[col for col in cols if col in p_all.columns]].copy()
-    vcols = ["prediction_id", "actual_direction_d1", "actual_d1_return", "validation_status"]
+    vcols = ["prediction_id", "actual_direction_d1", "actual_d1_return", "validation_status", "validated_at"]
     if vals.empty or "prediction_id" not in vals.columns:
         v = pd.DataFrame(columns=vcols)
     else:
@@ -407,6 +591,7 @@ def build_report(
     legacy = x.loc[~active_mask].copy()
     policy = _signal_policy() if signal_policy is None else resolve_policy(signal_policy)
     report["serving_policy_diagnostics"] = _serving_diagnostics(active, policy)
+    report["calibration_and_session_diagnostics"] = _calibration_diagnostics(active_predictions, v, policy)
     if "production_data_quality_gate" in active.columns:
         quality_active = active.loc[active["production_data_quality_gate"].map(_gate_pass)].copy()
     else:
@@ -508,16 +693,17 @@ def build_report(
         "symbols": int(active["symbol"].nunique()) if "symbol" in active.columns else 0,
         "diagnosis": diagnosis,
     })
-    return report
+    return _json_clean(report)
 
 def main():
     preds = pd.DataFrame(load_records())
     vals = pd.DataFrame(load_validation_records())
     report = build_report(preds, vals)
-    LOCAL.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    payload = json.dumps(report, indent=2, default=str, allow_nan=False)
+    LOCAL.write_text(payload, encoding="utf-8")
     g = GoogleDriveStore()
     g.upload_or_update(LOCAL, REMOTE, mime_type="application/json")
-    print(json.dumps(report, indent=2, default=str))
+    print(payload)
 
 
 if __name__ == "__main__":

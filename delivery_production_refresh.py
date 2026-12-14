@@ -4,6 +4,7 @@ import argparse, io, json, os, re, socket, time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import pandas as pd
+from delivery_decision_deep_audit import _json_clean
 
 DEFAULT_BASE = "/content/drive/MyDrive/Indian_Market_Research"
 BASE = Path(os.getenv("INDIAN_MARKET_RESEARCH_ROOT", DEFAULT_BASE))
@@ -22,6 +23,7 @@ REMOTE_SOURCES = {
     "fundamentals": "corporate/pit_fundamentals_all_nse_2025_2026.parquet",
     "fundamental_availability": "corporate/pit_fundamental_availability_2025_2026.parquet",
     "fundamental_availability_meta": "corporate/pit_fundamental_availability_2025_2026.meta.json",
+    "fundamental_filing_cache": "corporate/pit_fundamentals_filing_cache_2025_2026_v4.parquet",
     "fundamental_filing_catalog": "corporate/nse_integrated_filing_catalog_2025_2026.json",
 }
 MIN_HISTORY = 60
@@ -129,6 +131,124 @@ def _refresh_fundamental_availability(
         "fallback_used": False,
         "current_target_covered": True,
     }
+
+
+def _append_fundamental_facts(history, parsed):
+    """Derive only new rows, using the prior period known at each publication."""
+    import numpy as np
+
+    published = "fundamental_available_at"
+    new = pd.DataFrame(parsed).drop(columns=["filing_key", "parser_version", "parse_status"])
+    new = new.sort_values(["symbol", published, "period_end"]).reset_index(drop=True)
+    combined = pd.concat([history, new], ignore_index=True)
+    growth_fields = ("revenue", "pat", "eps", "ebitda")
+    bases = ["fundamental_" + field for field in growth_fields]
+    previous = []
+    by_symbol = combined.groupby("symbol")
+    for row in new.itertuples():
+        group = by_symbol.get_group(row.symbol)
+        prior = group.loc[group["period_end"].lt(row.period_end)
+                          & group[published].le(row.fundamental_available_at)]
+        prior = prior.sort_values(["period_end", published]).tail(1)
+        previous.append(prior.iloc[0].to_dict() if len(prior) else {})
+    prev = pd.DataFrame(previous, columns=bases, dtype=float)
+    for field, base in zip(growth_fields, bases):
+        new["fund_" + field + "_growth"] = new.get(base, np.nan) / prev[base].replace(0, np.nan) - 1
+    for name, numerator, denominator in (
+        ("pat_margin", "pat", "revenue"),
+        ("debt_to_equity", "total_debt", "total_equity"),
+        ("cash_to_debt", "cash", "total_debt"),
+    ):
+        denom = new.get("fundamental_" + denominator, pd.Series(np.nan, index=new.index))
+        new["fund_" + name] = new.get("fundamental_" + numerator, np.nan) / denom.replace(0, np.nan)
+    return pd.concat([history, new.replace([np.inf, -np.inf], np.nan)], ignore_index=True)
+
+
+def _refresh_fundamentals(store, *, decision_cutoff, max_filings=250):
+    """Bound work on the refreshed index. Only successful parses advance a symbol."""
+    from tempfile import TemporaryDirectory
+    import colab_build_all_nse_delivery_multifactor_candidate as builder
+
+    published = "fundamental_available_at"
+    cutoff = pd.to_datetime(decision_cutoff, utc=True, errors="coerce")
+    report = {"decision_cutoff": cutoff.isoformat() if pd.notna(cutoff) else None, "cap": max_filings, "attempted": 0,
+              "cache_hits": 0, "failed": 0, "added": 0}
+    if max_filings <= 0 or pd.isna(cutoff):
+        return report
+    path, meta = builder.FUND_BROAD, builder.FUND_BROAD_META
+    if not path.exists() or not path.stat().st_size:
+        return {**report, "status": "MISSING_BASELINE"}
+    history = pd.read_parquet(path)
+    index = pd.read_parquet(builder.FUND_AVAILABILITY)
+    for frame in (history, index):
+        frame["symbol"] = frame["symbol"].map(builder.normalize_symbol)
+        for col in ("period_end", published):
+            frame[col] = pd.to_datetime(frame[col], errors="coerce", utc=True)
+    latest = index["symbol"].map(history.groupby("symbol")[published].max())
+    pending = index.loc[index[published].le(cutoff) & (latest.isna() | index[published].gt(latest))]
+    pending = pending.dropna(subset=["period_end", "xbrl_url"]).sort_values([published, "symbol"])
+    report["eligible"] = len(pending)
+    if pending.empty:
+        return report
+
+    cache = builder._load_filing_cache()
+    cached = {} if cache.empty else cache.drop_duplicates("filing_key", keep="last").set_index(
+        "filing_key", drop=False
+    ).to_dict("index")
+    filings = [(builder._funding_key(f), f) for f in pending.to_dict("records")]
+    # Retry bad filings after untried ones, so they cannot monopolise the cap.
+    filings.sort(key=lambda item: cached.get(item[0], {}).get("parse_status") == "failed")
+    parsed, updates = [], []
+    deadline = time.monotonic() + 300
+    for key, filing in filings[:max_filings]:
+        if time.monotonic() >= deadline:
+            break
+        fact = cached.get(key, {})
+        if fact.get("parse_status") == "parsed":
+            report["cache_hits"] += 1
+        else:
+            report["attempted"] += 1
+            try:
+                fact = builder._parse_one_cached(filing)
+            except Exception as exc:
+                _stage(f"XBRL failed for {filing['symbol']}: {type(exc).__name__}")
+                fact = {**filing, "filing_key": key, "parser_version": builder.FUND_PARSER_VERSION,
+                        "parse_status": "failed"}
+            updates.append(fact)
+        if fact.get("parse_status") == "parsed":
+            parsed.append({**fact, **filing})
+        else:
+            report["failed"] += 1
+    if updates:
+        cache = pd.concat([cache, pd.DataFrame(updates)], ignore_index=True)
+        builder._save_filing_cache(cache.drop_duplicates("filing_key", keep="last"))
+        store.upload_or_update(builder.FUND_FILING_CACHE, REMOTE_SOURCES["fundamental_filing_cache"],
+                               mime_type="application/octet-stream")
+    if not parsed:
+        return report
+
+    result = _append_fundamental_facts(history, parsed)
+    report["added"] = len(parsed)
+    # Stage both files before replacing either. Publish the hashed manifest last.
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        data_tmp, meta_tmp = Path(tmp) / path.name, Path(tmp) / meta.name
+        result.to_parquet(data_tmp, index=False, compression="zstd")
+        manifest = {"path": str(path), "rows": len(result), "symbols": int(result.symbol.nunique()),
+                    "parser_version": builder.FUND_PARSER_VERSION, "sha256": builder.sha256(data_tmp),
+                    "incremental_refresh": report}
+        meta_tmp.write_text(json.dumps(manifest, indent=2, allow_nan=False), encoding="utf-8")
+        # Drive updates one object at a time. Keep the previous data until the
+        # manifest is acknowledged so an upload failure can be rolled back.
+        store.upload_or_update(data_tmp, REMOTE_SOURCES["fundamentals"])
+        try:
+            store.upload_or_update(meta_tmp, "corporate/" + meta.name, mime_type="application/json")
+        except Exception:
+            store.upload_or_update(path, REMOTE_SOURCES["fundamentals"])
+            raise
+        data_tmp.replace(path)
+        meta_tmp.replace(meta)
+    return report
+
 
 def _is_retryable_download_error(exc: Exception) -> bool:
     """Return true only for transient Drive/network failures worth retrying."""
@@ -432,6 +552,7 @@ def main():
     ap=argparse.ArgumentParser()
     ap.add_argument("--lookback-days",type=int,default=150)
     ap.add_argument("--delivery-lookback-days",type=int,default=150)
+    ap.add_argument("--max-new-fundamental-filings", type=int, default=250)
     ap.add_argument("--source-wait-minutes",type=int,default=10)
     ap.add_argument(
         "--expected-date",
@@ -450,6 +571,8 @@ def main():
         help="Backfill missing source-ready daily PIT snapshots within this calendar-day window.",
     )
     args=ap.parse_args()
+    if args.max_new_fundamental_filings < 0:
+        ap.error("--max-new-fundamental-filings must be >= 0")
     if args.backfill_pit_calendar_days < 0:
         raise ValueError("--backfill-pit-calendar-days must be >= 0")
     expected_date = (
@@ -478,7 +601,7 @@ def main():
         # in Drive must not consume the entire upstream wait window.
         missing=[
             k for k,v in source_status.items()
-            if v=="MISSING" and k not in ("fundamental_filing_catalog", "web_news", "fno_history")
+            if v=="MISSING" and k not in ("fundamental_filing_catalog", "fundamental_filing_cache", "web_news", "fno_history")
         ]
         if not missing or datetime.now(timezone.utc)>=deadline:
             break
@@ -546,10 +669,18 @@ def main():
     )
     _stage(
         "FUNDAMENTAL AVAILABILITY REFRESH DONE: "
-        + json.dumps(fundamental_availability_refresh, default=str)
+        + json.dumps(_json_clean(fundamental_availability_refresh), default=str, allow_nan=False)
     )
+    refresh = {"status": "SKIPPED_STALE_CATALOG"}
+    if not fundamental_availability_refresh.get("fallback_used"):
+        refresh = _refresh_fundamentals(
+            store, decision_cutoff=pd.to_datetime(panel["decision_timestamp"], utc=True).max(),
+            max_filings=args.max_new_fundamental_filings,
+        )
+    _stage("INCREMENTAL FUNDAMENTALS: " + json.dumps(refresh, allow_nan=False))
     _stage("OPTIONAL SOURCES PHASE: merging F&O/news/events/fundamentals")
     panel,source_audit=merge_optional(panel)
+    source_audit["fundamentals_incremental_refresh"] = refresh
     source_audit["fundamental_availability_daily_refresh"] = fundamental_availability_refresh
     _stage(f"OPTIONAL SOURCES MERGED: rows={len(panel):,}, cols={len(panel.columns):,}")
 
@@ -644,7 +775,7 @@ def main():
                 "model_promotion_performed": False,
                 "orders_placed": False,
             }
-            report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+            report_path.write_text(json.dumps(_json_clean(report), indent=2, default=str, allow_nan=False), encoding="utf-8")
             store.upload_or_update(day_path, f"features/daily/{day_path.name}", mime_type="application/octet-stream")
             store.upload_or_update(report_path, f"features/daily/{report_path.name}", mime_type="application/json")
             historical_backfills.append({"date": day.isoformat(), "rows": len(day_panel), "symbols": int(day_panel["symbol"].nunique())})
@@ -696,13 +827,13 @@ def main():
         "model_weights_changed":False,"model_promotion_performed":False
     }
     report_path=FEATURE_DIR/f"DELIVERY_PIT_READINESS_{latest_date}.json"
-    report_path.write_text(json.dumps(report,indent=2,default=str),encoding="utf-8")
+    report_path.write_text(json.dumps(_json_clean(report), indent=2, default=str, allow_nan=False),encoding="utf-8")
     _stage("DRIVE UPLOAD: snapshot + readiness report")
     store.upload_or_update(snap,f"features/daily/{snap.name}",mime_type="application/octet-stream")
     store.upload_or_update(report_path,f"features/daily/{report_path.name}",mime_type="application/json")
     if live_news_path.exists():
         store.upload_or_update(live_news_path,"processed/live_news/news_latest.parquet",mime_type="application/octet-stream")
     _stage("DONE: Delivery PIT production refresh completed")
-    print(json.dumps(report,indent=2,default=str))
+    print(json.dumps(_json_clean(report), indent=2, default=str, allow_nan=False))
 if __name__=="__main__":
     main()
