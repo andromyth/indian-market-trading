@@ -23,7 +23,9 @@ portfolio, so overlapping symbols are intentionally not netted.
 
 The advisory robustness block evaluates each signal horizon separately against the
 same 15:30 IST exit. It reports both independent entries and the first fired entry
-per symbol and session, using only holdout trades with valid prices.
+per symbol and session, using only holdout trades with valid prices. The close-only
+stress test uses the next bar's Open (Close fallback). With close-stamped bars,
+the next Open can coincide with the decision boundary.
 """
 from __future__ import annotations
 
@@ -228,15 +230,45 @@ def _equity_rows(frame: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def _next_bar_returns(
+    closes: pd.Series, opens: pd.Series | None, decision: pd.Series, exit_ts: pd.Series,
+    price: np.ndarray, eligible: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Select the next archive timestamp before inspecting its prices. Never skip a bad fill."""
+    lag_bps = np.full(len(decision), np.nan)
+    used_open = np.zeros(len(decision), dtype=bool)
+    closes = closes.sort_index()
+    closes = closes.loc[closes.index == closes.index.floor("5min")]
+    rows = np.flatnonzero(eligible)
+    pos = closes.index.searchsorted(decision.iloc[rows], side="right")
+    found = pos < len(closes)
+    rows, pos = rows[found], pos[found]
+    # A strictly later stamp before the decision day's 15:30 is necessarily same-session.
+    before_close = closes.index[pos] < pd.DatetimeIndex(exit_ts.iloc[rows])
+    rows, pos = rows[before_close], pos[before_close]
+    entry = closes.iloc[pos].to_numpy(float, copy=True)
+    if opens is not None:
+        opening = opens.reindex(closes.index[pos]).to_numpy(float, na_value=np.nan)
+        valid = np.isfinite(opening) & (opening > 0)
+        entry[valid] = opening[valid]
+        used_open[rows] = valid
+    valid = np.isfinite(entry) & (entry > 0)
+    with np.errstate(over="ignore"):
+        lag_bps[rows[valid]] = (price[rows[valid]] / entry[valid] - 1.0) * 1e4
+    return lag_bps, used_open
+
+
 def _robustness_partials(
-    frame: pd.DataFrame, closes: pd.Series, holdout_mask: pd.Series,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Keep only session-level counts and gross sums across symbol ledgers."""
+    frame: pd.DataFrame, closes: pd.Series, holdout_mask: pd.Series, bars: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Retain session aggregates plus the first gated close trade per symbol-session."""
     decision = frame["decision_ts"].dt
     decision = decision.tz_localize(IST) if decision.tz is None else decision.tz_convert(IST)
     exit_ts = decision.dt.normalize() + pd.Timedelta(hours=15, minutes=30)
     if isinstance(closes.index, pd.DatetimeIndex) and str(closes.index.tz) != IST:
         closes = closes.tz_localize(IST) if closes.index.tz is None else closes.tz_convert(IST)
+    if bars is not None and str(bars.index.tz) != IST:
+        bars = bars.tz_localize(IST) if bars.index.tz is None else bars.tz_convert(IST)
     price = closes.reindex(pd.DatetimeIndex(exit_ts)).to_numpy(float)
     valid_price = np.isfinite(price) & (price > 0)
     coverage = pd.DataFrame({"session": frame["session"], "valid_close_rows": valid_price, "holdout": holdout_mask})
@@ -249,8 +281,21 @@ def _robustness_partials(
         return_bps = (price / ref - 1.0) * 1e4
     valid_trade = valid_price & np.isfinite(ref) & (ref > 0) & np.isfinite(return_bps)
     eligible = (holdout_mask & (decision < exit_ts)).to_numpy()
+    lag_bps, used_open = _next_bar_returns(
+        closes, bars.get("Open") if bars is not None else None, decision, exit_ts, price,
+        eligible & valid_trade & frame["horizon"].eq("close").to_numpy(),
+    )
     parts = []
+    lag_parts = []
     symbol = str(frame["symbol"].iloc[0]) if "symbol" in frame and len(frame) else ""
+    coverage["symbol"] = symbol
+    coverage["prior_volume"] = np.nan
+    if bars is not None and "Volume" in bars:
+        # The current session's full volume is unknown at decision time.
+        volume = bars["Volume"]
+        medians = volume.where(np.isfinite(volume) & (volume >= 0)).groupby(bars.index.normalize()).median()
+        medians.index = medians.index.strftime("%Y-%m-%d")
+        coverage["prior_volume"] = coverage["session"].map(medians.shift(1))
     keys = ["horizon", "symbol", "session"]
     for variant, column in (("gated", "signal"), ("raw", "signal_raw")):
         direction = position_of(frame[column])
@@ -258,15 +303,24 @@ def _robustness_partials(
         trades = frame.loc[fired, ["horizon", "session", "decision_ts"]].assign(
             symbol=symbol, gross_bps=direction[fired] * return_bps[fired],
             valid=valid_trade[fired], variant=variant,
+            lag_bps=direction[fired] * lag_bps[fired], used_open=used_open[fired],
+            side=np.where(direction[fired] > 0, "BUY", "SELL"), reference_close=ref[fired],
         )
         # Pick the entry before checking labels so missing data cannot move the entry later.
         first = trades.sort_values("decision_ts", kind="stable").drop_duplicates(keys)
+        if variant == "gated":
+            splits = first.loc[first["valid"] & first["horizon"].eq("close"),
+                               ["symbol", "session", "side", "reference_close", "gross_bps", "lag_bps"]]
         for accounting, selected in (("pooled", trades), ("non_overlapping", first)):
             grouped = selected.loc[selected["valid"]].groupby([*keys, "variant"], sort=True).agg(
                 trades=("gross_bps", "size"), gross_bps=("gross_bps", "sum"),
             ).reset_index()
             parts.append(grouped.assign(accounting=accounting))
-    return coverage, pd.concat(parts, ignore_index=True)
+            lagged = selected.loc[np.isfinite(selected["lag_bps"])].groupby(["symbol", "session"]).agg(
+                trades=("lag_bps", "size"), gross_bps=("lag_bps", "sum"), open_fills=("used_open", "sum"),
+            ).reset_index()
+            lag_parts.append(lagged.assign(variant=variant, accounting=accounting))
+    return coverage, pd.concat(parts, ignore_index=True), pd.concat(lag_parts, ignore_index=True), splits
 
 
 def symbol_partials(
@@ -275,6 +329,7 @@ def symbol_partials(
     *,
     holdout_sessions: Iterable[str],
     stable: bool = True,
+    bars: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     """Every partial aggregate for one symbol ledger frame.
 
@@ -366,7 +421,7 @@ def symbol_partials(
     )
     lead["bucket"] = lead["lead_minutes"].map(_lead_bucket)
     lead["symbol"] = str(frame["symbol"].iloc[0]) if len(frame) else ""
-    close_coverage, robustness_trades = _robustness_partials(frame, closes, holdout_mask)
+    close_coverage, robustness_trades, lagged, splits = _robustness_partials(frame, closes, holdout_mask, bars)
 
     return {
         "symbol": str(frame["symbol"].iloc[0]) if len(frame) and "symbol" in frame else "",
@@ -385,6 +440,8 @@ def symbol_partials(
         "equity": _equity_rows(holdout_frame),
         "close_coverage": close_coverage,
         "robustness_trades": robustness_trades,
+        "lagged": lagged,
+        "splits": splits,
         "robustness_horizons": set(frame["horizon"]),
         "lead": lead,
         "quality": quality,
@@ -411,7 +468,7 @@ def combine(partials: list[dict[str, Any]]) -> dict[str, Any]:
             n_pos, n_neg = hists.get(key, (np.zeros(AUC_BINS), np.zeros(AUC_BINS)))
             hists[key] = (n_pos + row["n_pos"], n_neg + row["n_neg"])
     frames = {name: [p[name] for p in partials if len(p[name])] for name in
-              ("calibration", "flips", "equity", "lead", "close_coverage")}
+              ("calibration", "flips", "equity", "lead")}
     merged = {name: (pd.concat(parts, ignore_index=True) if parts else pd.DataFrame())
               for name, parts in frames.items()}
     quality = {
@@ -429,10 +486,11 @@ def combine(partials: list[dict[str, Any]]) -> dict[str, Any]:
     quality["mean_coverage"] = float(coverage_sum / coverage_n) if coverage_n else float("nan")
     quality["share_coverage_below_70"] = float(below / rows)
     roster = [p["roster"] for p in partials if p.get("roster")]
-    trades = pd.concat([p["robustness_trades"] for p in partials], ignore_index=True) if partials else pd.DataFrame()
+    for name in ("close_coverage", "robustness_trades", "lagged", "splits"):
+        merged[name] = pd.concat([p[name] for p in partials], ignore_index=True) if partials else pd.DataFrame()
     horizons = sorted({h for p in partials for h in p["robustness_horizons"]})
     return {"stats": stats, "hists": hists, **merged, "quality": quality, "roster": roster,
-            "robustness_trades": trades, "robustness_horizons": horizons}
+            "robustness_horizons": horizons}
 
 
 def _pnl_block(equity: pd.DataFrame, *, cost_bps: float) -> dict[str, Any]:
@@ -461,12 +519,12 @@ def _pnl_block(equity: pd.DataFrame, *, cost_bps: float) -> dict[str, Any]:
     return pnl
 
 
-def _close_coverage_summary(coverage: pd.DataFrame) -> dict[str, Any]:
+def _close_coverage_summary(coverage: pd.DataFrame, *, holdout: bool = False) -> dict[str, Any]:
     daily = coverage.groupby("session", sort=True)[["close_rows", "valid_close_rows"]].sum() if len(coverage) else coverage
     rows = int(daily["close_rows"].sum()) if len(daily) else 0
     valid = int(daily["valid_close_rows"].sum()) if len(daily) else 0
     pct = 100.0 * daily["valid_close_rows"] / daily["close_rows"] if rows else pd.Series(dtype=float)
-    return {
+    result = {
         "close_rows": rows,
         "valid_close_rows": valid,
         "overall_pct": 100.0 * valid / rows if rows else None,
@@ -474,6 +532,10 @@ def _close_coverage_summary(coverage: pd.DataFrame) -> dict[str, Any]:
         "session_median_pct": float(pct.median()) if rows else None,
         "session_max_pct": float(pct.max()) if rows else None,
     }
+    if holdout:
+        zero = sorted(pct.index[pct.eq(0)].astype(str))
+        result.update(zero_coverage_sessions=zero, zero_coverage_session_count=len(zero))
+    return result
 
 
 def _finite_number(value: float) -> float | None:
@@ -544,6 +606,66 @@ def _robustness_trade_summary(group: pd.DataFrame) -> dict[str, Any]:
     }
 
 
+def _entry_lag_summary(lagged: pd.DataFrame, empty: dict[str, Any]) -> dict[str, Any]:
+    groups = {}
+    sources = set()
+    empty = {**empty, "entry_price_source_counts": {"Open": 0, "Close": 0}}
+    for key, group in lagged.groupby(["variant", "accounting"], sort=True):
+        block = _robustness_trade_summary(group)
+        opens = int(group["open_fills"].sum())
+        block["entry_price_source_counts"] = {"Open": opens, "Close": block["trades"] - opens}
+        sources.update(k for k, count in block["entry_price_source_counts"].items() if count)
+        groups[key] = block
+    return {
+        "entry_price_source": "mixed" if len(sources) > 1 else next(iter(sources), "MISSING"),
+        "by_horizon": {"close": {
+            variant: {
+                accounting: groups.get((variant, accounting), empty)
+                for accounting in ("pooled", "non_overlapping")
+            }
+            for variant in ("gated", "raw")
+        }},
+    }
+
+
+def _split_metrics(group: pd.DataFrame, column: str) -> dict[str, Any]:
+    gross = group[column]
+    daily = gross.groupby(group["session"]).mean().to_numpy(float)
+    return {
+        "trades": len(group),
+        "by_cost_bps": {
+            str(cost): {
+                "net_bps_per_trade": _finite_number(gross.mean() - cost) if len(group) else None,
+                "h1": _session_ci(daily - cost),
+            }
+            for cost in (30, 40)
+        },
+    }
+
+
+def _tradability_summary(splits: pd.DataFrame, coverage: pd.DataFrame) -> dict[str, Any]:
+    """Use identical decision-time buckets for both fills, including untraded peers in volume ranks."""
+    peers = coverage.loc[coverage["holdout"], ["session", "symbol", "prior_volume"]].copy()
+    median = peers.groupby("session")["prior_volume"].transform("median")
+    peers["liquidity"] = np.where(peers["prior_volume"] >= median, "top_half", "bottom_half")
+    peers.loc[peers["prior_volume"].isna(), "liquidity"] = "MISSING"
+    splits = splits.merge(peers, on=["session", "symbol"], how="left")
+    tiers = ("lt_50", "50_to_250", "gte_250")
+    splits["tier"] = pd.cut(splits["reference_close"], [0, 50, 250, np.inf], right=False, labels=tiers)
+    result = {}
+    for name, column in (("baseline", "gross_bps"), ("entry_lag_1bar", "lag_bps")):
+        trades = splits.loc[np.isfinite(splits[column])]
+        result[name] = {
+            "by_side": {s: _split_metrics(trades.loc[trades["side"] == s], column) for s in ("BUY", "SELL")},
+            "by_price_tier": {t: _split_metrics(trades.loc[trades["tier"] == t], column) for t in tiers},
+            "by_liquidity": {
+                half: _split_metrics(trades.loc[trades["liquidity"] == half], column)
+                for half in ("bottom_half", "top_half", "MISSING")
+            } if peers["prior_volume"].notna().any() else "MISSING",
+        }
+    return result
+
+
 def _robustness_summary(combined: dict[str, Any]) -> dict[str, Any]:
     coverage = combined["close_coverage"]
     trades = combined["robustness_trades"]
@@ -560,8 +682,12 @@ def _robustness_summary(combined: dict[str, Any]) -> dict[str, Any]:
         "sign_flip": {"seed": SIGN_FLIP_SEED, "permutations": SIGN_FLIP_PERMUTATIONS, "alternative": "greater"},
         "close_label_coverage": {
             "all": _close_coverage_summary(coverage),
-            "holdout": _close_coverage_summary(coverage.loc[coverage["holdout"]] if len(coverage) else coverage),
+            "holdout": _close_coverage_summary(
+                coverage.loc[coverage["holdout"]] if len(coverage) else coverage, holdout=True,
+            ),
         },
+        "entry_lag_1bar": _entry_lag_summary(combined["lagged"], empty) if horizons else {},
+        "by_side_and_price_tier": _tradability_summary(combined["splits"], coverage) if horizons else {},
         "by_horizon": {
             horizon: {
                 variant: {
@@ -805,10 +931,11 @@ def analyse(
             if ledger.empty:
                 skipped.append({"symbol": symbol, "reason": "empty_ledger"})
                 continue
-            closes = _frame(archive)["Close"].astype(float).sort_index()
+            bars = _frame(archive)
+            closes = bars["Close"].astype(float).sort_index()
             closes = closes[~closes.index.duplicated(keep="last")]
             partials.append(symbol_partials(
-                ledger, closes, holdout_sessions=holdout_set,
+                ledger, closes, holdout_sessions=holdout_set, bars=bars,
                 stable=(symbol in stable_symbols) if stable_symbols else True,
             ))
         except Exception as exc:  # noqa: BLE001 - isolate one symbol
