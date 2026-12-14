@@ -421,6 +421,8 @@ def symbol_partials(
         }), include_groups=False)
         .reset_index()
     )
+    if lead.empty:
+        lead = pd.DataFrame(columns=["session", "final_signal", "lead_minutes"])
     lead["bucket"] = lead["lead_minutes"].map(_lead_bucket)
     lead["symbol"] = str(frame["symbol"].iloc[0]) if len(frame) else ""
     close_coverage, robustness_trades, lagged, splits = _robustness_partials(frame, closes, holdout_mask, bars)
@@ -950,6 +952,15 @@ def analyse(
 
     combined = combine(partials)
     summary = summarise(combined, holdout=holdout, cost_bps=cost_bps, window_first=window_first)
+    # A market-wide missing close leaves no ledger rows. Keep it visible
+    # from the holdout start onward without inventing trades or prices.
+    if holdout_set:
+        excluded = sorted(day for day in set(hydration.get("partial_sessions_excluded") or []) - set(sessions)
+                          if day >= min(holdout_set))
+        coverage = summary["robustness"]["close_label_coverage"]["holdout"]
+        coverage["excluded_missing_close_sessions"] = excluded
+        zero = sorted(set(coverage["zero_coverage_sessions"]).union(excluded))
+        coverage.update(zero_coverage_sessions=zero, zero_coverage_session_count=len(zero))
     summary.update(
         {
             "ledger": {
