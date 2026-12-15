@@ -126,7 +126,8 @@ def test_positions_across_bars_and_unknown_exit():
     assert M.trade_metrics(chosen)["missing_outcomes"] == 1
 
 
-def test_candidate_cli_on_native_archive(tmp_path):
+@pytest.mark.parametrize("mode", ["fixed", "validation"])
+def test_candidate_cli_on_native_archive(tmp_path, mode):
     days = pd.bdate_range("2026-02-02", periods=38, tz=job.P.IST)
     x = bars(days)
     base = tmp_path / R.ARCHIVE_REL
@@ -141,7 +142,8 @@ def test_candidate_cli_on_native_archive(tmp_path):
     pd.DataFrame({"date": days, "symbol": "ABC", "pcr": 1.3}).to_parquet(fno_path)
     params = job.parse_args(["--drive-root", str(tmp_path), "--holdout-start", str(days[-2].date()),
                              "--holdout-end", str(days[-1].date()), "--holdout-sessions", "2",
-                             "--calibration-sessions", "4"])
+                             "--calibration-sessions", "4", "--threshold-mode", mode,
+                             "--threshold-validation-sessions", "5"])
     output = job.run(params)
     summary = json.loads((output / "summary.json").read_text())
     assert summary["mis_roster_source"] == "pit_liquidity_and_fno_available"
@@ -151,6 +153,18 @@ def test_candidate_cli_on_native_archive(tmp_path):
     assert probabilities["calibration"]["rows"] > 0
     assert probabilities["holdout"]["rows"] == summary["exit_label_coverage"]["total_rows"]
     assert probabilities["holdout"]["buy_actions_after_side_comparison"] >= 0
+    if mode == "validation":
+        splits = summary["leakage"]
+        assert splits["train_end"] < splits["calibration_start"]
+        assert splits["calibration_end"] < splits["threshold_validation_start"]
+        assert splits["threshold_validation_end"] < splits["holdout_start"]
+        assert probabilities["validation"]["rows"] > 0
+        assert probabilities["threshold_selection"]["status"] == "no_qualified_pair"
+        assert probabilities["buy_threshold"] is None and probabilities["sell_threshold"] is None
+        assert summary["horizons"]["session_exit"]["trades"] == 0
+        assert summary["horizons"]["k1"]["probability_diagnostics"]["threshold_selection"]["mode"] == "fixed"
+    else:
+        assert probabilities["buy_threshold"] == probabilities["sell_threshold"] == .50
     assert summary["verdict"] == "FAIL"  # only one symbol
     models = job.joblib.load(output / "candidate.joblib")
     assert "log_price" not in models["features"] and set(models["horizons"]) == set(M.HORIZONS)
@@ -171,3 +185,27 @@ def test_tick_tiers_and_effective_roster(tmp_path):
                              has_roster=True, min_adtv_cr=25, min_price=100)
     np.testing.assert_allclose(feat.tick_to_price_bps, np.array([.01, .05, .1, .5, 1., 5.]) / closes * 1e4)
     assert not feat.liquid_mis_ok.any()
+
+
+def test_validation_selects_separate_profitable_thresholds(tmp_path):
+    params = job.parse_args(["--drive-root", str(tmp_path), "--threshold-min-trades-per-side", "2"])
+    sessions = pd.bdate_range("2026-03-02 11:00", periods=12, tz=job.P.IST)
+    buy = np.r_[np.linspace(.31, .46, 6), np.full(6, .10)]
+    sell = np.r_[np.full(6, .10), np.linspace(.21, .36, 6)]
+    validation = pd.DataFrame({
+        "decision_ts": sessions, "symbol": "ABC", "entry_open": 100.,
+        "realized": [-.01, -.01, -.01, -.01, .01, .01, .01, .01, .01, .01, -.01, -.01],
+    })
+    buy_cutoff, sell_cutoff, report = job.select_thresholds(validation, buy, sell, params, "session_exit")
+    assert .40 < buy_cutoff <= .43
+    assert .30 < sell_cutoff <= .33
+    assert report["status"] == "selected"
+    assert report["selected"]["net_bps_35"] == 65
+    assert report["selected"]["by_side"]["BUY"]["trades"] == 2
+    assert report["selected"]["by_side"]["SELL"]["trades"] == 2
+
+    validation["realized"] = 0.
+    buy_cutoff, sell_cutoff, report = job.select_thresholds(validation, buy, sell, params, "session_exit")
+    assert np.isinf(buy_cutoff) and np.isinf(sell_cutoff)
+    assert report["status"] == "no_qualified_pair"
+    assert report["best_with_minimum_trades"]["net_bps_35"] == -35

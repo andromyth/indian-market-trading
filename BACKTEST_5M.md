@@ -210,6 +210,17 @@ sessions calibrate them, with earlier sessions used for model fitting. The
 default side thresholds are 0.50. Each horizon has its own five-position replay.
 Only the session-exit strategy in liquid mode can pass the verdict. The 15-
 and 30-minute results are reported alongside the advisory 5-minute result.
+Use `--threshold-mode validation` for per-horizon BUY and SELL thresholds.
+The default in this mode reserves the last 60 pre-holdout sessions for
+threshold selection, preceded by 30 sessions for calibration. The simulator
+evaluates a grid of directional score quantiles for each side. It selects the
+pair with the highest mean net return after 35 bps among pairs with positive
+net return and at least 50 executed trades on each side, plus complete trade
+outcomes. If no pair qualifies, the horizon abstains. The holdout uses the
+frozen pair. The summary records the split dates and selection results, and
+the candidate bundle records the thresholds or abstention. The advisory
+5-minute horizon keeps its fixed thresholds.
+
 An `all` ablation uses the same labels, split and simulator. The trade ledgers
 record probabilities and gross executed returns. The summary deducts round-trip
 costs of 20, 30, 35 and 40 bps and reports a trade-weighted, session-clustered

@@ -43,6 +43,9 @@ def parse_args(argv=None):
     p.add_argument("--max-concurrent-positions", type=int, default=5)
     p.add_argument("--buy-threshold", type=float, default=.50)
     p.add_argument("--sell-threshold", type=float, default=.50)
+    p.add_argument("--threshold-mode", choices=["fixed", "validation"], default="fixed")
+    p.add_argument("--threshold-validation-sessions", type=int, default=60)
+    p.add_argument("--threshold-min-trades-per-side", type=int, default=50)
     p.add_argument("--holdout-start", default="2026-05-07")
     p.add_argument("--holdout-end", default="2026-12-11")
     p.add_argument("--holdout-sessions", type=int, default=150)
@@ -51,6 +54,7 @@ def parse_args(argv=None):
     if not (0 <= a.min_price < np.inf and 0 <= a.min_adtv_cr < np.inf and 0 <= a.cost_hurdle_bps < 10000
             and a.max_concurrent_positions > 0 and a.last_entry_time < a.session_exit_time
             and a.holdout_sessions >= 1 and a.calibration_sessions >= 1
+            and a.threshold_validation_sessions >= 1 and a.threshold_min_trades_per_side >= 1
             and 0 <= a.buy_threshold <= 1 and 0 <= a.sell_threshold <= 1):
         p.error("invalid universe, horizon, threshold or split settings")
     return a
@@ -165,7 +169,51 @@ def build_panel(a, holdout):
     return table, features, info, audited
 
 
-def fit_horizon(table, features, a, horizon, train_mask, calibration_mask, hold_mask, dates):
+def select_thresholds(validation, buy, sell, a, horizon):
+    """Replay a small grid of directional score quantiles on the policy validation split."""
+    quantiles = (.70, .85, .90, .95, .975, .99)
+    buy_winners, sell_winners = buy[buy > sell], sell[sell > buy]
+    report = {"mode": "validation", "status": "no_qualified_pair", "pairs_evaluated": 0,
+              "min_trades_per_side": a.threshold_min_trades_per_side, "score_quantiles": quantiles,
+              "best_with_minimum_trades": None}
+    if not len(buy_winners) or not len(sell_winners):
+        return np.inf, np.inf, report
+
+    validation = validation.copy()
+    validation["edge"] = np.maximum(buy, sell)
+    best = best_qualified = None
+    for buy_threshold in np.unique(np.quantile(buy_winners, quantiles)):
+        for sell_threshold in np.unique(np.quantile(sell_winners, quantiles)):
+            validation["side"] = M.signals(buy, sell, buy_threshold, sell_threshold)
+            trades = M.allocate(validation, M.HORIZONS[horizon], a.session_exit_time, a.max_concurrent_positions)
+            metrics = M.trade_metrics(trades)
+            report["pairs_evaluated"] += 1
+            sides = metrics["by_side"].values()
+            if metrics["missing_outcomes"] or any(
+                side["trades"] < a.threshold_min_trades_per_side for side in sides
+            ):
+                continue
+            result = {"buy_threshold": float(buy_threshold), "sell_threshold": float(sell_threshold),
+                      "trades": metrics["trades"], "net_bps_35": metrics["net_bps_35"],
+                      "by_side": metrics["by_side"]}
+            rank = (result["net_bps_35"], result["trades"])
+            if best is None or rank > best[0]:
+                best = rank, result
+            if all(side["net_bps_35"] > 0 for side in sides) and (
+                best_qualified is None or rank > best_qualified[0]
+            ):
+                best_qualified = rank, result
+
+    if best is not None:
+        report["best_with_minimum_trades"] = best[1]
+    if best_qualified is None:
+        return np.inf, np.inf, report
+    selected = best_qualified[1]
+    report.update(status="selected", selected=selected)
+    return selected["buy_threshold"], selected["sell_threshold"], report
+
+
+def fit_horizon(table, features, a, horizon, train_mask, calibration_mask, validation_mask, hold_mask, dates):
     target = table[f"{a.target_mode}_{horizon}"]
     raw = table[f"raw_{horizon}"]
     # Missing ATR has no defined weight. It does not exclude holdout decision rows.
@@ -173,8 +221,10 @@ def fit_horizon(table, features, a, horizon, train_mask, calibration_mask, hold_
     cal = calibration_mask & np.isfinite(target)
     test = table.loc[hold_mask]
     fitted = {}
-    probabilities = []
     calibration_probabilities = []
+    validation_probabilities = []
+    validation = table.loc[validation_mask]
+    tune = a.threshold_mode == "validation" and horizon != "k1"
     if not use.any() or not cal.any():
         return None, None, None, "insufficient labelled training or calibration rows"
     w, median = M.sample_weights(table.loc[use, ["atr12b_pct", "log_rupee_vol"]], raw.loc[use], dates[use])
@@ -187,13 +237,29 @@ def fit_horizon(table, features, a, horizon, train_mask, calibration_mask, hold_
         model = HistGradientBoostingClassifier(max_iter=80, max_leaf_nodes=15, l2_regularization=1.,
                                                early_stopping=False, random_state=41)
         model.fit(X, y, sample_weight=w)
-        spec = P.fit_calibration(model.predict_proba(table.loc[cal, features])[:, 1], yc.to_numpy(), method="platt")
-        cal_prob = P.calibrate(model.predict_proba(table.loc[cal, features])[:, 1], spec)
-        prob = P.calibrate(model.predict_proba(test[features])[:, 1], spec) if len(test) else np.array([])
+        cal_raw = model.predict_proba(table.loc[cal, features])[:, 1]
+        spec = P.fit_calibration(cal_raw, yc.to_numpy(), method="platt")
         fitted[side] = {"model": model, "calibration": spec}
-        calibration_probabilities.append(cal_prob)
-        probabilities.append(prob)
-    buy, sell = probabilities
+        calibration_probabilities.append(P.calibrate(cal_raw, spec))
+        if tune:
+            validation_raw = model.predict_proba(validation[features])[:, 1]
+            validation_probabilities.append(P.calibrate(validation_raw, spec))
+
+    buy_threshold, sell_threshold = a.buy_threshold, a.sell_threshold
+    threshold_report = {"mode": "fixed", "status": "fixed"}
+    if tune:
+        selection_rows = validation[["decision_ts", "symbol", "entry_open"]].assign(
+            realized=validation[f"raw_{horizon}"]
+        )
+        buy_threshold, sell_threshold, threshold_report = select_thresholds(
+            selection_rows, *validation_probabilities, a, horizon
+        )
+
+    # Only score the holdout after the policy for this horizon is frozen.
+    buy, sell = [
+        P.calibrate(head["model"].predict_proba(test[features])[:, 1], head["calibration"])
+        if len(test) else np.array([]) for head in fitted.values()
+    ]
     cal_buy, cal_sell = calibration_probabilities
 
     def probability_report(p_buy, p_sell, buy_threshold, sell_threshold):
@@ -211,13 +277,18 @@ def fit_horizon(table, features, a, horizon, train_mask, calibration_mask, hold_
         }
 
     probability_diagnostics = {
-        "buy_threshold": a.buy_threshold,
-        "sell_threshold": a.sell_threshold,
-        "calibration": probability_report(cal_buy, cal_sell, a.buy_threshold, a.sell_threshold),
-        "holdout": probability_report(buy, sell, a.buy_threshold, a.sell_threshold),
+        "buy_threshold": buy_threshold,
+        "sell_threshold": sell_threshold,
+        "threshold_selection": threshold_report,
+        "calibration": probability_report(cal_buy, cal_sell, buy_threshold, sell_threshold),
+        "holdout": probability_report(buy, sell, buy_threshold, sell_threshold),
     }
+    if tune:
+        probability_diagnostics["validation"] = probability_report(
+            *validation_probabilities, buy_threshold, sell_threshold
+        )
     scored = test[["decision_ts", "symbol", "entry_open", "session_exit_ts"]].copy()
-    scored["side"] = M.signals(buy, sell, a.buy_threshold, a.sell_threshold)
+    scored["side"] = M.signals(buy, sell, buy_threshold, sell_threshold)
     scored["edge"] = np.maximum(buy, sell)
     scored["p_buy"], scored["p_sell"] = buy, sell
     scored["realized"] = raw.loc[hold_mask]
@@ -226,6 +297,9 @@ def fit_horizon(table, features, a, horizon, train_mask, calibration_mask, hold_
     if M.HORIZONS[horizon] is not None:
         selected["session_exit_ts"] = selected.decision_ts + M.HORIZONS[horizon] * M.BAR
     fitted["median_log_rupee_vol"] = median
+    fitted["thresholds"] = P._finite_report({
+        "buy": buy_threshold, "sell": sell_threshold, "status": threshold_report["status"]
+    })
     return fitted, selected, probability_diagnostics, None
 
 
@@ -260,18 +334,27 @@ def run(a):
         coverage = {"valid_exit_rows": int(labels.sum()), "total_rows": len(observed),
                     "zero_coverage_session_count": int(counts.eq(0).sum())}
         fallback = len(observed.loc[observed.exit_fallback & labels, ["symbol", "session_exit_ts"]].drop_duplicates())
-        if len(pre) > a.calibration_sessions:
-            cal_start = pre[-a.calibration_sessions]
+        validation_sessions = a.threshold_validation_sessions if a.threshold_mode == "validation" else 0
+        reserved_sessions = a.calibration_sessions + validation_sessions
+        if len(pre) > reserved_sessions:
+            cal_start = pre[-reserved_sessions]
+            validation_start = pre[-validation_sessions] if validation_sessions else holdout[0]
             train = day < cal_start
-            cal = (day >= cal_start) & (day < holdout[0])
+            cal = (day >= cal_start) & (day < validation_start)
+            validation = (day >= validation_start) & (day < holdout[0])
             leakage.update(train_end=str(day[train].max().date()), calibration_start=str(cal_start.date()),
                            calibration_end=str(day[cal].max().date()), holdout_start=str(holdout[0].date()))
             leakage["ok"] = bool(audit and all(audit.values()) and
-                                 day[train].max() < day[cal].min() <= day[cal].max() < holdout[0])
+                                 day[train].max() < day[cal].min() <= day[cal].max() < validation_start)
+            if validation_sessions:
+                validation_end = day[validation].max()
+                leakage.update(threshold_validation_start=str(validation_start.date()),
+                               threshold_validation_end=str(validation_end.date()))
+                leakage["ok"] = bool(leakage["ok"] and validation_start <= validation_end < holdout[0])
             dates = pd.DatetimeIndex(day.unique()).sort_values().get_indexer(day)
             for horizon in M.HORIZONS:
                 model, trades, probability_diagnostics, reason = fit_horizon(
-                    table, features, a, horizon, train, cal, hold, dates
+                    table, features, a, horizon, train, cal, validation, hold, dates
                 )
                 if reason:
                     results[horizon] = {"unavailable": reason}
@@ -281,6 +364,10 @@ def run(a):
                 results[horizon]["probability_diagnostics"] = probability_diagnostics
                 trades.to_parquet(out / f"trades_{horizon}.parquet", index=False)
                 results[horizon]["advisory_only"] = horizon == "k1"
+        else:
+            results = {horizon: {"unavailable": f"need more than {reserved_sessions} pre-holdout sessions "
+                                               "for training and validation"}
+                       for horizon in M.HORIZONS}
     metrics = results.get("session_exit", {})
     if "net_bps_35" not in metrics:
         empty = pd.DataFrame({"decision_ts": pd.Series([], dtype=f"datetime64[ns, {P.IST}]"),
