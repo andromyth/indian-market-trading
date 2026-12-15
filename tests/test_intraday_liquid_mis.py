@@ -168,6 +168,8 @@ def test_candidate_cli_on_native_archive(tmp_path, mode):
     assert summary["verdict"] == "FAIL"  # only one symbol
     models = job.joblib.load(output / "candidate.joblib")
     assert "log_price" not in models["features"] and set(models["horizons"]) == set(M.HORIZONS)
+    assert models["horizons"]["session_exit"]["architecture"] == "decomposed_move_dir"
+    assert "MOVE" in models["horizons"]["session_exit"]
     assert all((output / f"trades_{h}.parquet").is_file() for h in M.HORIZONS)
 
 
@@ -209,3 +211,65 @@ def test_validation_selects_separate_profitable_thresholds(tmp_path):
     assert np.isinf(buy_cutoff) and np.isinf(sell_cutoff)
     assert report["status"] == "no_qualified_pair"
     assert report["best_with_minimum_trades"]["net_bps_35"] == -35
+
+
+def test_min_margin_and_sorted_allocate_equivalence():
+    buy = np.array([.45, .42, .15, .55])
+    sell = np.array([.44, .15, .42, .46])
+    assert M.signals(buy, sell, .40, .40, min_margin=0.0).tolist() == [1, 1, -1, 1]
+    assert M.signals(buy, sell, .40, .40, min_margin=0.10).tolist() == [0, 1, -1, 0]
+
+    ts = pd.date_range("2026-05-07 09:20", periods=4, freq="5min", tz=job.P.IST)
+    rows = pd.DataFrame({
+        "decision_ts": ts.repeat(3),
+        "symbol": ["B", "A", "C"] * 4,
+        "side": [1, 1, -1, 1, 0, -1, 1, -1, 1, -1, 1, 1],
+        "edge": [.01, .27, .27, .12, .50, .15, .30, .20, .10, .05, .25, .18],
+        "entry_open": 100.,
+        "realized": .01,
+    })
+    unsorted_res = M.allocate(rows, None, 910, 2, sorted_candidates=False)
+    pre_sorted = rows.sort_values(["decision_ts", "edge", "symbol"], ascending=[True, False, True])
+    sorted_res = M.allocate(pre_sorted, None, 910, 2, sorted_candidates=True)
+    pd.testing.assert_frame_equal(unsorted_res, sorted_res)
+    # Top conviction (A, C at 09:20 with edge=0.27) wins over low-margin tie (B with edge=0.01).
+    assert list(unsorted_res["symbol"]) == ["A", "C"]
+
+
+def test_early_session_training_and_balanced_platt_fail_closed(tmp_path):
+    days = pd.bdate_range("2026-02-02", periods=18, tz=job.P.IST)
+    # Inverted probabilities must fail closed to 0.50 so BUY and SELL tie and emit HOLD.
+    inverted = job.fit_balanced_platt(np.array([.8, .9, .2, .1]), np.array([0, 0, 1, 1]))
+    assert inverted["slope"] < 0
+    calibrated = job.P.calibrate(np.array([.1, .5, .9]), inverted)
+    np.testing.assert_allclose(calibrated, [.5, .5, .5])
+
+    # Build a synthetic panel where ONLY pos < 12 (atr12b_pct is NaN) exists in training.
+    rows = []
+    for day in days:
+        for b in range(10):
+            stamp = day + pd.Timedelta(hours=9, minutes=20 + 5 * b)
+            sig = 0.0 if b < 4 else (1.0 if b % 2 == 0 else -1.0)
+            rows.append({
+                "decision_ts": stamp,
+                "symbol": "ABC",
+                "entry_open": 100.0,
+                "session_exit_ts": day + pd.Timedelta(hours=15, minutes=10),
+                "atr12b_pct": np.nan,
+                "range_pct": 0.004,
+                "log_rupee_vol": 15.0,
+                "raw_session_exit": 0.01 * sig,
+                "excess_session_exit": 0.01 * sig,
+                **{f: (sig if f in ("bar_pressure", "vwap_ratio") else 0.0) for f in M.FEATURES},
+            })
+    table = pd.DataFrame(rows)
+    day_norm = table["decision_ts"].dt.normalize()
+    train_mask = day_norm < days[14]
+    cal_mask = day_norm.isin(days[14:17])
+    hold_mask = day_norm == days[17]
+    dates = pd.DatetimeIndex(day_norm.unique()).sort_values().get_indexer(day_norm)
+    args = job.parse_args(["--drive-root", str(tmp_path), "--threshold-mode", "fixed"])
+    fitted, selected, diag, reason = job.fit_horizon(
+        table, M.FEATURES, args, "session_exit", train_mask, cal_mask, cal_mask, hold_mask, dates
+    )
+    assert reason is None and fitted is not None and len(selected) > 0, diag

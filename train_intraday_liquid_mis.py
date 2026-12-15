@@ -11,6 +11,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
 
 import features_5m as F
 import intraday_liquid_mis as M
@@ -43,6 +44,8 @@ def parse_args(argv=None):
     p.add_argument("--max-concurrent-positions", type=int, default=5)
     p.add_argument("--buy-threshold", type=float, default=.50)
     p.add_argument("--sell-threshold", type=float, default=.50)
+    p.add_argument("--min-probability-margin", type=float, default=0.0,
+                   help="Minimum |p_buy - p_sell| directional conviction margin (0 lets validation search)")
     p.add_argument("--threshold-mode", choices=["fixed", "validation"], default="fixed")
     p.add_argument("--threshold-validation-sessions", type=int, default=60)
     p.add_argument("--threshold-min-trades-per-side", type=int, default=50)
@@ -55,7 +58,8 @@ def parse_args(argv=None):
             and a.max_concurrent_positions > 0 and a.last_entry_time < a.session_exit_time
             and a.holdout_sessions >= 1 and a.calibration_sessions >= 1
             and a.threshold_validation_sessions >= 1 and a.threshold_min_trades_per_side >= 1
-            and 0 <= a.buy_threshold <= 1 and 0 <= a.sell_threshold <= 1):
+            and 0 <= a.buy_threshold <= 1 and 0 <= a.sell_threshold <= 1
+            and 0 <= a.min_probability_margin < 1):
         p.error("invalid universe, horizon, threshold or split settings")
     return a
 
@@ -169,40 +173,90 @@ def build_panel(a, holdout):
     return table, features, info, audited
 
 
+def _hgb_params(n_rows):
+    return dict(
+        max_iter=250,
+        learning_rate=0.04,
+        max_leaf_nodes=15,
+        min_samples_leaf=max(20, min(400, n_rows // 300)),
+        l2_regularization=10.0,
+        max_features=0.65,
+        early_stopping=False,
+        random_state=41,
+    )
+
+
+def fit_balanced_platt(p, y):
+    """Calibrate directional probability under a 50/50 prior so short-window drift cannot tilt BUY vs SELL."""
+    p = np.clip(np.asarray(p, float), 1e-6, 1 - 1e-6)
+    y = np.asarray(y, int)
+    xs = np.unique(np.concatenate([np.linspace(0.001, 0.999, 199), np.quantile(p, np.linspace(0.005, 0.995, 100))]))
+    if np.unique(y).size < 2:
+        ys = np.full(len(xs), 0.5)
+        return {"method": "isotonic", "x": xs.tolist(), "y": ys.tolist(),
+                "fit": "platt_balanced", "slope": 0.0, "intercept": 0.0}
+    lr = LogisticRegression(C=1e6, class_weight="balanced", max_iter=1000).fit(
+        P._logit(p).reshape(-1, 1), y
+    )
+    slope, icpt = float(lr.coef_[0][0]), float(lr.intercept_[0])
+    ys = 1.0 / (1.0 + np.exp(-(icpt + slope * P._logit(xs)))) if slope > 0 else np.full(len(xs), 0.5)
+    ys = np.maximum.accumulate(np.clip(ys, P.P_FLOOR, P.P_CEIL))
+    return {"method": "isotonic", "x": xs.tolist(), "y": ys.tolist(),
+            "fit": "platt_balanced", "slope": slope, "intercept": icpt}
+
+
 def select_thresholds(validation, buy, sell, a, horizon):
-    """Replay a small grid of directional score quantiles on the policy validation split."""
-    quantiles = (.70, .85, .90, .95, .975, .99)
+    """Replay a grid of directional score quantiles and margins on the policy validation split."""
+    quantiles = (.60, .70, .80, .85, .90, .93, .95, .97, .985, .992)
+    margins = (a.min_probability_margin,) if a.min_probability_margin > 0 else (0.0, 0.05, 0.10, 0.15)
     buy_winners, sell_winners = buy[buy > sell], sell[sell > buy]
     report = {"mode": "validation", "status": "no_qualified_pair", "pairs_evaluated": 0,
               "min_trades_per_side": a.threshold_min_trades_per_side, "score_quantiles": quantiles,
-              "best_with_minimum_trades": None}
+              "margins": margins, "best_with_minimum_trades": None}
     if not len(buy_winners) or not len(sell_winners):
         return np.inf, np.inf, report
 
-    validation = validation.copy()
-    validation["edge"] = np.maximum(buy, sell)
+    order = validation.assign(
+        edge=np.abs(buy - sell), _buy=buy, _sell=sell
+    ).sort_values(["decision_ts", "edge", "symbol"], ascending=[True, False, True])
+    ordered_buy = order["_buy"].to_numpy()
+    ordered_sell = order["_sell"].to_numpy()
+    buy_grid = np.unique(np.quantile(buy_winners, quantiles))
+    sell_grid = np.unique(np.quantile(sell_winners, quantiles))
     best = best_qualified = None
-    for buy_threshold in np.unique(np.quantile(buy_winners, quantiles)):
-        for sell_threshold in np.unique(np.quantile(sell_winners, quantiles)):
-            validation["side"] = M.signals(buy, sell, buy_threshold, sell_threshold)
-            trades = M.allocate(validation, M.HORIZONS[horizon], a.session_exit_time, a.max_concurrent_positions)
-            metrics = M.trade_metrics(trades)
-            report["pairs_evaluated"] += 1
-            sides = metrics["by_side"].values()
-            if metrics["missing_outcomes"] or any(
-                side["trades"] < a.threshold_min_trades_per_side for side in sides
-            ):
-                continue
-            result = {"buy_threshold": float(buy_threshold), "sell_threshold": float(sell_threshold),
-                      "trades": metrics["trades"], "net_bps_35": metrics["net_bps_35"],
-                      "by_side": metrics["by_side"]}
-            rank = (result["net_bps_35"], result["trades"])
-            if best is None or rank > best[0]:
-                best = rank, result
-            if all(side["net_bps_35"] > 0 for side in sides) and (
-                best_qualified is None or rank > best_qualified[0]
-            ):
-                best_qualified = rank, result
+    for margin in margins:
+        for buy_threshold in buy_grid:
+            for sell_threshold in sell_grid:
+                order["side"] = M.signals(ordered_buy, ordered_sell, buy_threshold, sell_threshold, margin)
+                trades = M.allocate(
+                    order, M.HORIZONS[horizon], a.session_exit_time, a.max_concurrent_positions, sorted_candidates=True
+                )
+                metrics = M.trade_metrics(trades)
+                report["pairs_evaluated"] += 1
+                sides = metrics["by_side"].values()
+                if metrics["missing_outcomes"] or any(
+                    side["trades"] < a.threshold_min_trades_per_side for side in sides
+                ):
+                    continue
+                t_stat = metrics["session_clustered_t_stat"]
+                t_score = float(t_stat) if t_stat is not None and np.isfinite(t_stat) else 0.0
+                result = {"buy_threshold": float(buy_threshold), "sell_threshold": float(sell_threshold),
+                          "min_margin": float(margin), "trades": metrics["trades"],
+                          "net_bps_35": metrics["net_bps_35"], "session_clustered_t_stat": t_score,
+                          "by_side": metrics["by_side"]}
+                base_rank = (result["net_bps_35"], t_score, result["trades"])
+                if best is None or base_rank > best[0]:
+                    best = base_rank, result
+                if all(side["net_bps_35"] > 0 for side in sides):
+                    qual_rank = (
+                        result["net_bps_35"] > 15.0 and t_score >= 2.5,
+                        result["net_bps_35"] > 15.0,
+                        result["net_bps_35"],
+                        t_score,
+                        result["trades"],
+                    )
+                    if best_qualified is None or qual_rank > best_qualified[0]:
+                        best_qualified = qual_rank, result
 
     if best is not None:
         report["best_with_minimum_trades"] = best[1]
@@ -216,37 +270,72 @@ def select_thresholds(validation, buy, sell, a, horizon):
 def fit_horizon(table, features, a, horizon, train_mask, calibration_mask, validation_mask, hold_mask, dates):
     target = table[f"{a.target_mode}_{horizon}"]
     raw = table[f"raw_{horizon}"]
-    # Missing ATR has no defined weight. It does not exclude holdout decision rows.
-    use = train_mask & np.isfinite(target) & table.atr12b_pct.notna() & table.log_rupee_vol.notna()
+    # Keep early-session bars (<10:20) in training using causal bar range where 12-bar ATR is still warming up.
+    use = (train_mask & np.isfinite(target) & np.isfinite(raw)
+           & (target.abs() <= 0.20) & (raw.abs() <= 0.20) & table.log_rupee_vol.notna())
     cal = calibration_mask & np.isfinite(target)
     test = table.loc[hold_mask]
-    fitted = {}
-    calibration_probabilities = []
-    validation_probabilities = []
     validation = table.loc[validation_mask]
     tune = a.threshold_mode == "validation" and horizon != "k1"
     if not use.any() or not cal.any():
         return None, None, None, "insufficient labelled training or calibration rows"
-    w, median = M.sample_weights(table.loc[use, ["atr12b_pct", "log_rupee_vol"]], raw.loc[use], dates[use])
-    train_y = M.hurdle_labels(target.loc[use], a.cost_hurdle_bps)
-    cal_y = M.hurdle_labels(target.loc[cal], a.cost_hurdle_bps)
-    X = table.loc[use, features]
-    for side, y, yc in zip(("BUY", "SELL"), train_y, cal_y):
+    weight_inputs = table.loc[use, ["atr12b_pct", "log_rupee_vol"]].copy()
+    weight_inputs["atr12b_pct"] = weight_inputs["atr12b_pct"].fillna(table.loc[use, "range_pct"]).fillna(0.003)
+    w, median = M.sample_weights(weight_inputs, raw.loc[use], dates[use])
+    train_buy, train_sell = M.hurdle_labels(target.loc[use], a.cost_hurdle_bps)
+    cal_buy_y, cal_sell_y = M.hurdle_labels(target.loc[cal], a.cost_hurdle_bps)
+    for side, y, yc in zip(("BUY", "SELL"), (train_buy, train_sell), (cal_buy_y, cal_sell_y)):
         if y.nunique() != 2 or yc.nunique() != 2:
             return None, None, None, f"{side} lacks both classes in training or calibration"
-        model = HistGradientBoostingClassifier(max_iter=80, max_leaf_nodes=15, l2_regularization=1.,
-                                               early_stopping=False, random_state=41)
-        model.fit(X, y, sample_weight=w)
-        cal_raw = model.predict_proba(table.loc[cal, features])[:, 1]
-        spec = P.fit_calibration(cal_raw, yc.to_numpy(), method="platt")
-        fitted[side] = {"model": model, "calibration": spec}
-        calibration_probabilities.append(P.calibrate(cal_raw, spec))
-        if tune:
-            validation_raw = model.predict_proba(validation[features])[:, 1]
-            validation_probabilities.append(P.calibrate(validation_raw, spec))
+
+    X = table.loc[use, features]
+    X_cal = table.loc[cal, features]
+    train_move = train_buy | train_sell
+    cal_move_y = cal_buy_y | cal_sell_y
+    move_model = HistGradientBoostingClassifier(**_hgb_params(len(X)))
+    move_model.fit(X, train_move, sample_weight=w)
+    cal_move_raw = move_model.predict_proba(X_cal)[:, 1]
+    if cal_move_y.nunique() == 2:
+        move_cal = P.fit_calibration(cal_move_raw, cal_move_y.to_numpy(), method="platt")
+    else:
+        base = float(cal_move_y.mean())
+        move_cal = {"method": "isotonic", "x": [0.001, 0.999], "y": [base, base], "fit": "constant"}
+
+    decisive = train_move.to_numpy()
+    w_dir = w[decisive].copy()
+    y_dir = train_buy.loc[decisive].to_numpy(bool)
+    pos_sum, neg_sum = w_dir[y_dir].sum(), w_dir[~y_dir].sum()
+    if pos_sum > 0 and neg_sum > 0:
+        w_dir[y_dir] *= 0.5 * (pos_sum + neg_sum) / pos_sum
+        w_dir[~y_dir] *= 0.5 * (pos_sum + neg_sum) / neg_sum
+    X_dir = X.loc[decisive]
+    dir_model = HistGradientBoostingClassifier(**_hgb_params(len(X_dir)))
+    dir_model.fit(X_dir, y_dir, sample_weight=w_dir)
+    cal_decisive = cal_move_y.to_numpy()
+    dir_cal = fit_balanced_platt(
+        dir_model.predict_proba(X_cal.loc[cal_decisive])[:, 1],
+        cal_buy_y.loc[cal_decisive].to_numpy(),
+    )
+
+    def predict_probs(frame):
+        if not len(frame):
+            return np.array([]), np.array([])
+        p_move = P.calibrate(move_model.predict_proba(frame)[:, 1], move_cal)
+        p_dir = P.calibrate(dir_model.predict_proba(frame)[:, 1], dir_cal)
+        return p_move * p_dir, p_move * (1.0 - p_dir)
+
+    fitted = {
+        "BUY": {"model": dir_model, "calibration": dir_cal},
+        "SELL": {"model": dir_model, "calibration": dir_cal},
+        "MOVE": {"model": move_model, "calibration": move_cal},
+        "architecture": "decomposed_move_dir",
+    }
+    cal_buy, cal_sell = predict_probs(X_cal)
+    validation_probabilities = predict_probs(validation[features]) if tune else None
 
     buy_threshold, sell_threshold = a.buy_threshold, a.sell_threshold
-    threshold_report = {"mode": "fixed", "status": "fixed"}
+    min_margin = a.min_probability_margin
+    threshold_report = {"mode": "fixed", "status": "fixed", "min_margin": float(min_margin)}
     if tune:
         selection_rows = validation[["decision_ts", "symbol", "entry_open"]].assign(
             realized=validation[f"raw_{horizon}"]
@@ -254,16 +343,14 @@ def fit_horizon(table, features, a, horizon, train_mask, calibration_mask, valid
         buy_threshold, sell_threshold, threshold_report = select_thresholds(
             selection_rows, *validation_probabilities, a, horizon
         )
+        if "selected" in threshold_report:
+            min_margin = threshold_report["selected"].get("min_margin", min_margin)
 
     # Only score the holdout after the policy for this horizon is frozen.
-    buy, sell = [
-        P.calibrate(head["model"].predict_proba(test[features])[:, 1], head["calibration"])
-        if len(test) else np.array([]) for head in fitted.values()
-    ]
-    cal_buy, cal_sell = calibration_probabilities
+    buy, sell = predict_probs(test[features])
 
-    def probability_report(p_buy, p_sell, buy_threshold, sell_threshold):
-        actions = M.signals(p_buy, p_sell, buy_threshold, sell_threshold)
+    def probability_report(p_buy, p_sell, buy_threshold, sell_threshold, margin):
+        actions = M.signals(p_buy, p_sell, buy_threshold, sell_threshold, margin)
         return {
             "rows": int(len(p_buy)),
             "p_buy_quantiles": {str(q): float(np.quantile(p_buy, q)) for q in (0, .5, .9, .95, .99, 1)}
@@ -279,17 +366,18 @@ def fit_horizon(table, features, a, horizon, train_mask, calibration_mask, valid
     probability_diagnostics = {
         "buy_threshold": buy_threshold,
         "sell_threshold": sell_threshold,
+        "min_margin": float(min_margin),
         "threshold_selection": threshold_report,
-        "calibration": probability_report(cal_buy, cal_sell, buy_threshold, sell_threshold),
-        "holdout": probability_report(buy, sell, buy_threshold, sell_threshold),
+        "calibration": probability_report(cal_buy, cal_sell, buy_threshold, sell_threshold, min_margin),
+        "holdout": probability_report(buy, sell, buy_threshold, sell_threshold, min_margin),
     }
     if tune:
         probability_diagnostics["validation"] = probability_report(
-            *validation_probabilities, buy_threshold, sell_threshold
+            *validation_probabilities, buy_threshold, sell_threshold, min_margin
         )
     scored = test[["decision_ts", "symbol", "entry_open", "session_exit_ts"]].copy()
-    scored["side"] = M.signals(buy, sell, buy_threshold, sell_threshold)
-    scored["edge"] = np.maximum(buy, sell)
+    scored["side"] = M.signals(buy, sell, buy_threshold, sell_threshold, min_margin)
+    scored["edge"] = np.abs(buy - sell)
     scored["p_buy"], scored["p_sell"] = buy, sell
     scored["realized"] = raw.loc[hold_mask]
     scored["r_excess"] = test["excess_" + horizon]
@@ -298,7 +386,8 @@ def fit_horizon(table, features, a, horizon, train_mask, calibration_mask, valid
         selected["session_exit_ts"] = selected.decision_ts + M.HORIZONS[horizon] * M.BAR
     fitted["median_log_rupee_vol"] = median
     fitted["thresholds"] = P._finite_report({
-        "buy": buy_threshold, "sell": sell_threshold, "status": threshold_report["status"]
+        "buy": buy_threshold, "sell": sell_threshold, "min_margin": min_margin,
+        "status": threshold_report["status"],
     })
     return fitted, selected, probability_diagnostics, None
 

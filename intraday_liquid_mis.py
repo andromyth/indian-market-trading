@@ -129,32 +129,45 @@ def sample_weights(train, raw, session_id):
     return weights.clip(0.2, 5.).to_numpy() * decay, median
 
 
-def signals(p_buy, p_sell, buy_threshold, sell_threshold):
-    return np.select([(p_buy >= buy_threshold) & (p_buy > p_sell),
-                      (p_sell >= sell_threshold) & (p_sell > p_buy)], [1, -1], default=0)
+def signals(p_buy, p_sell, buy_threshold, sell_threshold, min_margin=0.0):
+    diff = p_buy - p_sell
+    buy_ok = diff >= min_margin if min_margin > 0 else diff > 0
+    sell_ok = (-diff) >= min_margin if min_margin > 0 else (-diff) > 0
+    return np.select([(p_buy >= buy_threshold) & buy_ok,
+                      (p_sell >= sell_threshold) & sell_ok], [1, -1], default=0)
 
 
-def allocate(scored, k, exit_min, slots):
+def allocate(scored, k, exit_min, slots, sorted_candidates=False):
     """Select with only probabilities and scheduled exit times; mark outcomes afterwards."""
-    candidates = scored.loc[scored.side.ne(0)].sort_values(
-        ["decision_ts", "edge", "symbol"], ascending=[True, False, True])
+    candidates = scored.loc[scored.side.ne(0)]
+    if not sorted_candidates:
+        candidates = candidates.sort_values(["decision_ts", "edge", "symbol"], ascending=[True, False, True])
+    if candidates.empty:
+        return candidates.copy()
+    ts = pd.DatetimeIndex(candidates["decision_ts"]).as_unit("ns")
+    now_ns = ts.asi8
+    stop_ns = ts.normalize().asi8 + int(exit_min) * 60_000_000_000
+    end_ns = stop_ns if k is None else now_ns + int(k) * 300_000_000_000
+    syms = candidates["symbol"].to_numpy()
+    entries = candidates["entry_open"].to_numpy(dtype=float)
     active = {}
     chosen = []
-    exit_offset = pd.Timedelta(minutes=exit_min)
-    for now, group in candidates.groupby("decision_ts", sort=False):
-        stop = now.normalize() + exit_offset
-        end = stop if k is None else now + k * BAR
-        if end > stop:
+    last_now = -1
+    for i in range(len(candidates)):
+        now = now_ns[i]
+        if now != last_now:
+            last_now = now
+            if active:
+                active = {s: until for s, until in active.items() if until > now}
+        end = end_ns[i]
+        if end > stop_ns[i] or len(active) >= slots:
             continue
-        active = {s: until for s, until in active.items() if until > now}
-        for row in group.itertuples():
-            if len(active) >= slots:
-                break
-            if row.symbol in active or not np.isfinite(row.entry_open):
-                continue
-            active[row.symbol] = end
-            chosen.append(row.Index)
-    return candidates.loc[chosen].copy()
+        sym = syms[i]
+        if sym in active or not np.isfinite(entries[i]):
+            continue
+        active[sym] = end
+        chosen.append(i)
+    return candidates.iloc[chosen].copy()
 
 
 def trade_metrics(trades):
