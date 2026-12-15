@@ -5,7 +5,7 @@ on:
     inputs:
       mode:
         description: "Workflow mode"
-        default: "probe4"
+        default: "probe5"
 
 permissions:
   contents: read
@@ -22,13 +22,12 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install --disable-pip-version-check "pandas<3" "pyarrow<25" "numpy<2.3" google-api-python-client google-auth google-auth-oauthlib
-      - name: Probe archive and raw sector CSVs
+      - name: Probe archive schemas and NIFTY coverage
         shell: bash
         run: |
           set -euo pipefail
           python - <<'PY'
           import io, json, os
-          import numpy as np
           import pandas as pd
           from google.oauth2.credentials import Credentials
           from google.auth.transport.requests import Request
@@ -75,46 +74,6 @@ jobs:
                   _, done = dl.next_chunk()
               return buf.getvalue()
 
-          kag = descend("Kaggle_5m_Equity_Source")
-          kag_items = {x["name"]: x for x in children(kag)}
-          print("KAG_COUNT=" + str(len(kag_items)))
-          print("KAG_NAMES=" + json.dumps(sorted(kag_items)))
-
-          names = [
-              "NIFTY 50_5minute.csv", "NIFTY BANK_5minute.csv", "NIFTY IT_5minute.csv",
-              "NIFTY METAL_5minute.csv", "NIFTY PHARMA_5minute.csv", "NIFTY FIN SERVICE_5minute.csv",
-              "NIFTY FMCG_5minute.csv", "NIFTY AUTO_5minute.csv", "NIFTY ENERGY_5minute.csv",
-              "NIFTY OIL AND GAS_5minute.csv", "NIFTY CONSR DURBL_5minute.csv",
-              "NIFTY CHEMICALS_5minute.csv", "NIFTY REALTY_5minute.csv", "NIFTY MEDIA_5minute.csv",
-              "NIFTY CAPITAL MKT_5minute.csv", "NIFTY IND_DEFENCE_5minute.csv",
-              "NIFTY IND TOURISM_5minute.csv", "NIFTY MS IT TELCM_5minute.csv",
-              "NIFTY CONSUMPTION_5minute.csv", "NIFTY NEW CONSUMP_5minute.csv",
-          ]
-          for name in names:
-              it = kag_items.get(name)
-              if not it:
-                  print("KAG_MISSING=" + name)
-                  continue
-              df = pd.read_csv(io.BytesIO(read_bytes(it["id"])))
-              tcol = next((c for c in df.columns if str(c).lower() in ("date", "timestamp", "datetime")), None)
-              ts = pd.to_datetime(df[tcol], errors="coerce")
-              pre = df.loc[ts < CUT].copy()
-              pts = ts.loc[ts < CUT]
-              m24 = pts >= "2024-01-01"
-              smp = pre.loc[pts.dt.strftime("%Y-%m-%d") == "2026-05-06"].head(3)
-              print(f"KAG_CSV[{name}]=" + json.dumps({
-                  "cols": list(df.columns), "rows": int(len(df)), "rows_pre": int(len(pre)),
-                  "pre_first": str(pts.min()), "pre_last": str(pts.max()),
-                  "pre_sessions": int(pts.dt.date.nunique()),
-                  "rows_2024plus": int(m24.sum()),
-                  "sessions_2024plus": int(pts[m24].dt.date.nunique()),
-                  "first_2024plus": str(pts[m24].min()), "last_2024plus": str(pts[m24].max()),
-                  "times": [str(pts.dt.strftime("%H:%M").min()), str(pts.dt.strftime("%H:%M").max())],
-                  "nulls_pre": {c: int(pre[c].isna().sum()) for c in df.columns},
-                  "sample_head": df.head(2).to_dict(orient="records"),
-                  "sample_2026_05_06": smp.to_dict(orient="records"),
-              }, sort_keys=True, default=str)[:2600])
-
           syms_id = descend("production_data/nse_official/intraday_seed/olo_5m_archive/symbols")
           sym_folders = {x["name"]: x["id"] for x in children(syms_id) if x["mimeType"] == FOLDER}
           for sym in ["RELIANCE", "INFY", "ITC", "SBIN", "SUZLON", "20MICRONS"]:
@@ -123,13 +82,21 @@ jobs:
                   print(f"ARCH_MISSING[{sym}]")
                   continue
               files = children(fid)
+              print(f"ARCH_FILES[{sym}]=" + json.dumps([x["name"] for x in files]))
               parq = next((x for x in files if x["name"].endswith(".parquet")), None)
               if not parq:
-                  print(f"ARCH_NO_PARQUET[{sym}]=" + json.dumps([x["name"] for x in files]))
                   continue
-              df = pd.read_parquet(io.BytesIO(read_bytes(parq["id"])))
-              cols = list(df.columns)
-              tcol = next((c for c in cols if str(c).lower() in ("datetime", "timestamp", "date")), None)
+              try:
+                  df = pd.read_parquet(io.BytesIO(read_bytes(parq["id"])))
+              except Exception as exc:
+                  print(f"ARCH_READ_ERR[{sym}]={type(exc).__name__}: {exc}")
+                  continue
+              print(f"ARCH_COLS[{sym}]=" + json.dumps(list(df.columns)) + " idx=" + str(type(df.index)) + " " + str(df.index.name))
+              print(f"ARCH_HEAD[{sym}]=" + json.dumps(df.head(2).reset_index().to_dict(orient="records"), default=str))
+              tcol = next((c for c in df.columns if str(c).lower() in ("datetime", "timestamp", "date")), None)
+              if tcol is None:
+                  print(f"ARCH_NO_TIME[{sym}]=" + json.dumps(df.head(2).to_dict(orient="records"), default=str))
+                  continue
               ts = pd.to_datetime(df[tcol], errors="coerce")
               if getattr(ts.dt, "tz", None) is not None:
                   ts = ts.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
@@ -141,8 +108,7 @@ jobs:
               last_day = day.max()
               last_ts = pts.loc[day == last_day]
               print(f"ARCH_PROBE[{sym}]=" + json.dumps({
-                  "files": [x["name"] for x in files], "cols": cols, "rows_pre": int(len(pre)),
-                  "first": str(pts.min()), "last": str(pts.max()),
+                  "rows_pre": int(len(pre)), "first": str(pts.min()), "last": str(pts.max()),
                   "sessions": int(day.nunique()),
                   "sessions_2024_2025": int(day[day < "2026-01-01"].nunique()),
                   "sessions_2026_pre": int(day[day >= "2026-01-01"].nunique()),
@@ -150,10 +116,10 @@ jobs:
                   "max_bars": int(counts.max()),
                   "last_day": str(last_day.date()), "last_day_n": int(len(last_ts)),
                   "last_day_first_last": [str(last_ts.min()), str(last_ts.max())],
-                  "last_day_head": pre.loc[day == last_day].head(2).to_dict(orient="records"),
                   "null_ohlc_pre": {c: int(pd.to_numeric(pre[c], errors="coerce").isna().sum())
                                     for c in ("Open", "High", "Low", "Close", "Volume") if c in pre.columns},
-              }, sort_keys=True, default=str)[:3000])
+                  "neg_volume_pre": int((pd.to_numeric(pre["Volume"], errors="coerce") < 0).sum()) if "Volume" in pre.columns else None,
+              }, sort_keys=True, default=str)[:2000])
 
           nid = sym_folders.get("symbol=__NIFTY50__")
           if nid:
@@ -163,7 +129,8 @@ jobs:
                   if not it:
                       continue
                   df = pd.read_parquet(io.BytesIO(read_bytes(it["id"])))
-                  ts = pd.to_datetime(df["Timestamp"], errors="coerce")
+                  tcol = next((c for c in df.columns if str(c).lower() in ("timestamp", "datetime", "date")), None)
+                  ts = pd.to_datetime(df[tcol], errors="coerce")
                   if getattr(ts.dt, "tz", None) is not None:
                       ts = ts.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
                   keep = (ts < CUT).to_numpy()
@@ -181,12 +148,34 @@ jobs:
                       "sessions_2024plus": int(pts24.dt.date.nunique()),
                       "first_2024plus": str(pts24.min()), "last_2024plus": str(pts24.max()),
                       "nonnull_pre_2024plus": {c: int(pd.to_numeric(pre24[c], errors="coerce").notna().sum())
-                                              for c in df.columns if c != "Timestamp"},
+                                              for c in df.columns if c != tcol},
                       "bars_per_session_median": float(counts.median()),
                       "bars_per_session_min": int(counts.min()),
                       "times_2024plus": [str(pts24.dt.strftime("%H:%M").min()), str(pts24.dt.strftime("%H:%M").max())],
                       "sample_2026_05_06": pre24.loc[pts24.dt.strftime("%Y-%m-%d") == "2026-05-06"].head(3).to_dict(orient="records"),
-                  }, sort_keys=True, default=str)[:3000])
+                  }, sort_keys=True, default=str)[:2600])
+
+          # Raw NIFTY 50 CSV time-grid inspection for 2024+.
+          kag = descend("Kaggle_5m_Equity_Source")
+          kag_items = {x["name"]: x for x in children(kag)}
+          it = kag_items.get("NIFTY 50_5minute.csv")
+          if it:
+              df = pd.read_csv(io.BytesIO(read_bytes(it["id"])))
+              ts = pd.to_datetime(df["date"], errors="coerce")
+              pre = df.loc[(ts >= "2024-01-01") & (ts < CUT)].copy()
+              pts = ts.loc[(ts >= "2024-01-01") & (ts < CUT)]
+              times = pts.dt.strftime("%H:%M")
+              vc = times.value_counts()
+              weird = pre.loc[~times.isin([f"{h:02d}:{m:02d}" for h in range(9, 16) for m in range(0, 60, 5)])]
+              print("KAG_NIFTY2024=" + json.dumps({
+                  "rows": int(len(pre)), "sessions": int(pts.dt.date.nunique()),
+                  "times_n": int(len(vc)), "time_min": str(times.min()), "time_max": str(times.max()),
+                  "weird_rows": int(len(weird)),
+                  "weird_head": weird.head(3).to_dict(orient="records"),
+                  "counts_per_session": pts.dt.normalize().value_counts().value_counts().sort_index().to_dict(),
+                  "session_2026_05_06_times": pre.loc[pts.dt.strftime("%Y-%m-%d") == "2026-05-06", "date"].head(2).tolist() + pre.loc[pts.dt.strftime("%Y-%m-%d") == "2026-05-06", "date"].tail(2).tolist(),
+                  "duplicate_timestamps": int(pts.duplicated().sum()),
+              }, sort_keys=True, default=str))
 
           arch_id = descend("production_data/nse_official/intraday_seed/olo_5m_archive")
           for it in children(arch_id):
@@ -203,9 +192,4 @@ jobs:
                       "target_sessions_per_symbol", "timestamp_convention", "universe_source",
                   ]
                   print("MANIFEST_SEL=" + json.dumps({k: man.get(k) for k in keep_keys}, sort_keys=True, default=str))
-
-          min_id = descend("production_data/nse_official/intraday_seed/olo_minute_archive")
-          print("MINUTE_CHILDREN=" + json.dumps([
-              {"name": x["name"], "mimeType": x["mimeType"]} for x in children(min_id)
-          ]))
           PY
