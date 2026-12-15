@@ -174,23 +174,48 @@ def fit_horizon(table, features, a, horizon, train_mask, calibration_mask, hold_
     test = table.loc[hold_mask]
     fitted = {}
     probabilities = []
+    calibration_probabilities = []
     if not use.any() or not cal.any():
-        return None, None, "insufficient labelled training or calibration rows"
+        return None, None, None, "insufficient labelled training or calibration rows"
     w, median = M.sample_weights(table.loc[use, ["atr12b_pct", "log_rupee_vol"]], raw.loc[use], dates[use])
     train_y = M.hurdle_labels(target.loc[use], a.cost_hurdle_bps)
     cal_y = M.hurdle_labels(target.loc[cal], a.cost_hurdle_bps)
     X = table.loc[use, features]
     for side, y, yc in zip(("BUY", "SELL"), train_y, cal_y):
         if y.nunique() != 2 or yc.nunique() != 2:
-            return None, None, f"{side} lacks both classes in training or calibration"
+            return None, None, None, f"{side} lacks both classes in training or calibration"
         model = HistGradientBoostingClassifier(max_iter=80, max_leaf_nodes=15, l2_regularization=1.,
                                                early_stopping=False, random_state=41)
         model.fit(X, y, sample_weight=w)
         spec = P.fit_calibration(model.predict_proba(table.loc[cal, features])[:, 1], yc.to_numpy(), method="platt")
+        cal_prob = P.calibrate(model.predict_proba(table.loc[cal, features])[:, 1], spec)
         prob = P.calibrate(model.predict_proba(test[features])[:, 1], spec) if len(test) else np.array([])
         fitted[side] = {"model": model, "calibration": spec}
+        calibration_probabilities.append(cal_prob)
         probabilities.append(prob)
     buy, sell = probabilities
+    cal_buy, cal_sell = calibration_probabilities
+
+    def probability_report(p_buy, p_sell, buy_threshold, sell_threshold):
+        actions = M.signals(p_buy, p_sell, buy_threshold, sell_threshold)
+        return {
+            "rows": int(len(p_buy)),
+            "p_buy_quantiles": {str(q): float(np.quantile(p_buy, q)) for q in (0, .5, .9, .95, .99, 1)}
+                if len(p_buy) else {},
+            "p_sell_quantiles": {str(q): float(np.quantile(p_sell, q)) for q in (0, .5, .9, .95, .99, 1)}
+                if len(p_sell) else {},
+            "buy_above_threshold": int((p_buy >= buy_threshold).sum()),
+            "sell_above_threshold": int((p_sell >= sell_threshold).sum()),
+            "buy_actions_after_side_comparison": int((actions == 1).sum()),
+            "sell_actions_after_side_comparison": int((actions == -1).sum()),
+        }
+
+    probability_diagnostics = {
+        "buy_threshold": a.buy_threshold,
+        "sell_threshold": a.sell_threshold,
+        "calibration": probability_report(cal_buy, cal_sell, a.buy_threshold, a.sell_threshold),
+        "holdout": probability_report(buy, sell, a.buy_threshold, a.sell_threshold),
+    }
     scored = test[["decision_ts", "symbol", "entry_open", "session_exit_ts"]].copy()
     scored["side"] = M.signals(buy, sell, a.buy_threshold, a.sell_threshold)
     scored["edge"] = np.maximum(buy, sell)
@@ -201,7 +226,7 @@ def fit_horizon(table, features, a, horizon, train_mask, calibration_mask, hold_
     if M.HORIZONS[horizon] is not None:
         selected["session_exit_ts"] = selected.decision_ts + M.HORIZONS[horizon] * M.BAR
     fitted["median_log_rupee_vol"] = median
-    return fitted, selected, None
+    return fitted, selected, probability_diagnostics, None
 
 
 def run(a):
@@ -245,12 +270,15 @@ def run(a):
                                  day[train].max() < day[cal].min() <= day[cal].max() < holdout[0])
             dates = pd.DatetimeIndex(day.unique()).sort_values().get_indexer(day)
             for horizon in M.HORIZONS:
-                model, trades, reason = fit_horizon(table, features, a, horizon, train, cal, hold, dates)
+                model, trades, probability_diagnostics, reason = fit_horizon(
+                    table, features, a, horizon, train, cal, hold, dates
+                )
                 if reason:
                     results[horizon] = {"unavailable": reason}
                     continue
                 bundle["horizons"][horizon] = model
                 results[horizon] = M.trade_metrics(trades)
+                results[horizon]["probability_diagnostics"] = probability_diagnostics
                 trades.to_parquet(out / f"trades_{horizon}.parquet", index=False)
                 results[horizon]["advisory_only"] = horizon == "k1"
     metrics = results.get("session_exit", {})

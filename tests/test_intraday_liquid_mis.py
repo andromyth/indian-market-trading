@@ -147,6 +147,10 @@ def test_candidate_cli_on_native_archive(tmp_path):
     assert summary["mis_roster_source"] == "pit_liquidity_and_fno_available"
     assert summary["leakage"]["ok"] and summary["exit_label_coverage"]["zero_coverage_session_count"] == 0
     assert summary["post_filter_fno_coverage"]["fno_pcr"] == 1
+    probabilities = summary["horizons"]["session_exit"]["probability_diagnostics"]
+    assert probabilities["calibration"]["rows"] > 0
+    assert probabilities["holdout"]["rows"] == summary["exit_label_coverage"]["total_rows"]
+    assert probabilities["holdout"]["buy_actions_after_side_comparison"] >= 0
     assert summary["verdict"] == "FAIL"  # only one symbol
     models = job.joblib.load(output / "candidate.joblib")
     assert "log_price" not in models["features"] and set(models["horizons"]) == set(M.HORIZONS)
