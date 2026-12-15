@@ -82,8 +82,8 @@ jobs:
               df = pd.read_parquet(io.BytesIO(read_bytes(it["id"])))
               ts = pd.to_datetime(df.index)
               ts = ts.tz_convert("Asia/Kolkata").tz_localize(None) if ts.tz is not None else ts
-              pre = df.loc[(ts < CUT).to_numpy()].copy()
-              pts = ts[(ts < CUT).to_numpy()]
+              keep = (ts < CUT); pre = df.loc[keep].copy()
+              pts = ts[keep]
               day = pts.normalize()
               vc = day.value_counts()
               last_day = day.max()
