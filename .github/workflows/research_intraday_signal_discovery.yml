@@ -5,14 +5,13 @@ on:
     inputs:
       mode:
         description: "Workflow mode"
-        default: "explore"
+        default: "probe2"
 
 permissions:
   contents: read
 
 jobs:
-  explore:
-    if: github.event.inputs.mode == 'explore'
+  probe:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -23,13 +22,14 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install --disable-pip-version-check "pandas<3" "pyarrow<25" "numpy<2.3" google-api-python-client google-auth google-auth-oauthlib
-      - name: Inventory Drive datasets and schemas
+      - name: Probe schemas and coverage
         shell: bash
         run: |
           set -euo pipefail
           python - <<'PY'
           import io, json, os
           from pathlib import Path
+          import numpy as np
           import pandas as pd
           import pyarrow.parquet as pq
           from google.oauth2.credentials import Credentials
@@ -37,6 +37,7 @@ jobs:
           from googleapiclient.discovery import build
           from googleapiclient.http import MediaIoBaseDownload
 
+          CUT = pd.Timestamp("2026-05-07")
           creds = Credentials.from_authorized_user_info(
               json.loads(os.environ["GOOGLE_OAUTH_TOKEN_JSON"]),
               scopes=["https://www.googleapis.com/auth/drive"],
@@ -50,189 +51,200 @@ jobs:
           def children(fid):
               out, page = [], None
               while True:
-                  r = svc.files().list(
-                      q=f"'{fid}' in parents and trashed = false",
+                  r = svc.files().list(q=f"'{fid}' in parents and trashed = false",
                       pageSize=1000, pageToken=page,
-                      fields="nextPageToken,files(id,name,mimeType,size,modifiedTime)",
-                      supportsAllDrives=True, includeItemsFromAllDrives=True,
-                  ).execute()
+                      fields="nextPageToken,files(id,name,mimeType,size)",
+                      supportsAllDrives=True, includeItemsFromAllDrives=True).execute()
                   out.extend(r.get("files", []))
                   page = r.get("nextPageToken")
-                  if not page:
-                      return out
+                  if not page: return out
 
           def descend(parts):
               cur = ROOT
               for seg in [s for s in parts.strip("/").split("/") if s]:
                   hits = [x for x in children(cur) if x["name"] == seg and x["mimeType"] == FOLDER]
-                  if not hits:
-                      return None
+                  if not hits: return None
                   cur = hits[0]["id"]
               return cur
 
-          def read_bytes(item):
+          def read_df(fid, name):
               buf = io.BytesIO()
-              dl = MediaIoBaseDownload(buf, svc.files().get_media(fileId=item["id"], supportsAllDrives=True))
+              dl = MediaIoBaseDownload(buf, svc.files().get_media(fileId=fid, supportsAllDrives=True))
               done = False
               while not done:
                   _, done = dl.next_chunk()
-              return buf.getvalue()
+              buf.seek(0)
+              return pd.read_parquet(buf)
 
-          def find(folder_id, name):
-              if not folder_id:
-                  return None
-              return next((x for x in children(folder_id) if x["name"] == name), None)
+          def listing(fid):
+              return sorted([{"name": x["name"], "id": x["id"], "size": int(x.get("size") or 0),
+                               "mimeType": x["mimeType"]} for x in children(fid)], key=lambda z: z["name"])
 
-          def listing(folder_id):
-              return sorted(
-                  [{"name": x["name"], "mimeType": x["mimeType"], "size": int(x.get("size") or 0), "id": x["id"]}
-                   for x in children(folder_id)], key=lambda x: x["name"]
-              )
+          print("KAGGLE_DIR=" + json.dumps(listing(descend("Kaggle_5m_Equity_Source"))[:200]))
 
-          print("TOP_CHILDREN=" + json.dumps(listing(ROOT), sort_keys=True))
-          for path in [
-              "production_data/nse_official/fno",
-              "production_data/nse_official/context",
-              "production_data/nse_official/intraday_seed",
-              "production_data/nse_official/intraday_seed/olo_5m_archive",
-              "models/intraday_liquid_mis",
-          ]:
-              fid = descend(path)
-              print(f"LISTING[{path}]=" + json.dumps(listing(fid) if fid else None, sort_keys=True))
+          # Resolve index folder from the known INDEX__5minute search hits.
+          r = svc.files().list(q="name = 'INDEX__NIFTY_BANK__5minute.parquet' and trashed = false",
+                               fields="files(id,name,parents,size)", supportsAllDrives=True,
+                               includeItemsFromAllDrives=True).execute()
+          print("BANK_IDX=" + json.dumps(r.get("files", [])))
+          parents = [p for f in r.get("files", []) for p in f.get("parents", [])]
+          idx_folder = parents[0] if parents else None
+          if idx_folder:
+              idx_items = listing(idx_folder)
+              names5 = sorted(x["name"] for x in idx_items if x["name"].endswith("__5minute.parquet"))
+              print("IDX_FOLDER_COUNT=" + str(len(idx_items)))
+              print("IDX_5M_NAMES=" + json.dumps(names5))
+              # Probe selected index files: schema + pre-cutoff coverage.
+              probe_names = ["INDEX__NIFTY_50__5minute.parquet", "INDEX__NIFTY_BANK__5minute.parquet",
+                             "INDEX__NIFTY_IT__5minute.parquet", "INDEX__NIFTY_AUTO__5minute.parquet",
+                             "INDEX__NIFTY_PHARMA__5minute.parquet", "INDEX__NIFTY_FMCG__5minute.parquet",
+                             "INDEX__NIFTY_METAL__5minute.parquet", "INDEX__NIFTY_ENERGY__5minute.parquet"]
+              by_name = {x["name"]: x for x in idx_items}
+              for name in probe_names:
+                  it = by_name.get(name)
+                  if not it:
+                      print(f"IDX_MISSING[{name}]")
+                      continue
+                  df = read_df(it["id"], name)
+                  cols = list(df.columns)
+                  tcol = next((c for c in cols if str(c).lower() in ("timestamp", "datetime", "date")), None)
+                  ts = pd.to_datetime(df[tcol], errors="coerce") if tcol else None
+                  if ts is not None and getattr(ts.dt, "tz", None) is not None:
+                      ts = ts.dt.tz_localize(None)
+                  pre = df.loc[ts < CUT] if ts is not None else df.iloc[0:0]
+                  pts = ts.loc[ts < CUT] if ts is not None else pd.Series(dtype=object)
+                  print(f"IDX_PROBE[{name}]=" + json.dumps({
+                      "rows": int(len(df)), "cols": cols, "dtype": {c: str(df[c].dtype) for c in cols},
+                      "pre_rows": int(len(pre)), "pre_first": str(pts.min()), "pre_last": str(pts.max()),
+                      "pre_sessions": int(pts.dt.date.nunique()) if len(pts) else 0,
+                      "pre_nulls": {c: int(pre[c].isna().sum()) for c in cols if c in pre},
+                      "head_times": sorted(pts.dt.strftime("%H:%M").unique().tolist())[:5] if len(pts) else [],
+                      "tail_times": sorted(pts.dt.strftime("%H:%M").unique().tolist())[-3:] if len(pts) else [],
+                  }, sort_keys=True, default=str))
 
-          # Search Drive for index/intraday-related parquet files.
+          # Context files and roster presence.
+          ctx_id = descend("production_data/nse_official/context")
+          ctx_items = listing(ctx_id) if ctx_id else []
+          print("CONTEXT_ITEMS=" + json.dumps(ctx_items))
+          for it in ctx_items:
+              if it["name"] == "daily_context.parquet":
+                  df = read_df(it["id"], it["name"])
+                  tcol = next((c for c in df.columns if str(c).lower() in ("date", "timestamp", "session", "datetime")), None)
+                  print("DAILY_CONTEXT=" + json.dumps({
+                      "rows": int(len(df)), "cols": list(df.columns),
+                      "head": df.head(2).to_dict(orient="records"),
+                      "date_col": tcol,
+                      "pre_rows": int((pd.to_datetime(df[tcol], errors="coerce") < CUT).sum()) if tcol else None,
+                      "pre_min": str(pd.to_datetime(df[tcol], errors="coerce").min()) if tcol else None,
+                      "pre_max": str(pd.to_datetime(df[tcol], errors="coerce").max()) if tcol else None,
+                      "nunique": {c: int(df[c].nunique(dropna=True)) for c in df.columns if df[c].dtype == object or str(df[c].dtype).startswith("category")},
+                  }, sort_keys=True, default=str))
+          fno_id = descend("production_data/nse_official/fno")
+          for item in listing(fno_id):
+              if item["name"] in ("fno_current_underlyings_2026.parquet",):
+                  df = read_df(item["id"], item["name"])
+                  print("FNO_CURRENT=" + json.dumps({"rows": int(len(df)), "cols": list(df.columns), "head": df.head(5).to_dict(orient="records")}, sort_keys=True, default=str))
+
+          # FNO search for intraday files.
           for label, q in [
-              ("INDEX__5MINUTE", "name contains '5minute' and trashed = false"),
-              ("INDEX_NAME", "(name contains 'INDEX__' or name contains 'index__') and trashed = false"),
-              ("ROSTER", "(name contains 'roster' or name contains 'mis_' or name contains 'surveillance') and trashed = false"),
+              ("FNO_INTRADAY", "(name contains 'fno' or name contains 'FNO') and (name contains '5minute' or name contains '5m' or name contains 'minute' or name contains 'intraday' or name contains 'oi_snap') and trashed = false"),
+              ("OI_SNAP", "(name contains 'oi' or name contains 'OI') and (name contains 'snapshot' or name contains 'intraday' or name contains '5minute') and trashed = false"),
           ]:
               hits, page = [], None
               while True:
                   r = svc.files().list(q=q, pageSize=1000, pageToken=page,
-                                       fields="nextPageToken,files(id,name,mimeType,size,modifiedTime,parents)",
-                                       supportsAllDrives=True, includeItemsFromAllDrives=True).execute()
+                      fields="nextPageToken,files(id,name,mimeType,size,parents)",
+                      supportsAllDrives=True, includeItemsFromAllDrives=True).execute()
                   hits.extend(r.get("files", []))
                   page = r.get("nextPageToken")
-                  if not page:
-                      break
-              print(f"SEARCH[{label}]=" + json.dumps(
-                  [{"name": x["name"], "mimeType": x["mimeType"], "size": int(x.get("size") or 0), "parents": x.get("parents")}
-                   for x in hits], sort_keys=True, default=str))
+                  if not page: break
+              print(f"SEARCH2[{label}]=" + json.dumps(
+                  [{"name": x["name"], "parents": x.get("parents"), "size": int(x.get("size") or 0)} for x in hits],
+                  sort_keys=True, default=str))
 
-          archive_id = descend("production_data/nse_official/intraday_seed/olo_5m_archive/symbols")
-          arch_items = children(archive_id) if archive_id else []
-          arch_folders = sorted(x["name"] for x in arch_items if x["mimeType"] == FOLDER)
-          print("ARCHIVE_DIRECT_NONFOLDERS=" + json.dumps(
-              [{"name": x["name"], "size": int(x.get("size") or 0)} for x in arch_items if x["mimeType"] != FOLDER],
-              sort_keys=True))
-          print("ARCHIVE_FOLDER_COUNT=" + str(len(arch_folders)))
-          print("ARCHIVE_FOLDERS=" + json.dumps(arch_folders, sort_keys=True))
-          special = [x for x in arch_folders if "__" in x or "NIFTY" in x]
-          print("ARCHIVE_INDEX_FOLDERS=" + json.dumps(special, sort_keys=True))
-          for folder in arch_folders:
-              if "__" in folder or "NIFTY" in folder:
-                  sub = descend("production_data/nse_official/intraday_seed/olo_5m_archive/symbols/" + folder)
-                  print(f"INDEX_FILES[{folder}]=" + json.dumps(listing(sub) if sub else [], sort_keys=True))
+          min_dir = descend("production_data/nse_official/intraday_seed/olo_minute_archive")
+          if min_dir:
+              items = listing(min_dir)
+              print("MINUTE_ARCHIVE_COUNT=" + str(len(items)))
+              print("MINUTE_ARCHIVE_SAMPLE=" + json.dumps(items[:10], sort_keys=True))
 
-          fno_id = descend("production_data/nse_official/fno")
-          fno_files = {x["name"]: x for x in children(fno_id)} if fno_id else {}
-          fno_syms_by_file = {}
-          for name in ["fno_daily_features_2024_2026.parquet", "fno_daily_features_2026.parquet"]:
-              item = fno_files.get(name)
-              if not item:
-                  print("FNO_FILE_MISSING=" + name)
-                  continue
-              raw = read_bytes(item)
-              p = Path("/tmp") / name
-              p.write_bytes(raw)
-              pf = pq.ParquetFile(p)
-              print(f"FNO_SCHEMA[{name}]=" + json.dumps(pf.schema_arrow.names))
-              df = pd.read_parquet(p)
-              print(f"FNO_SHAPE[{name}]=" + json.dumps({"rows": len(df), "cols": list(df.columns),
-                                                          "nulls": {c: int(df[c].isna().sum()) for c in df.columns}},
-                                                         default=str))
-              if {"symbol", "date"} <= set(df.columns):
-                  d = pd.to_datetime(df["date"], errors="coerce")
-                  print(f"FNO_RANGE[{name}]=" + json.dumps({"min": str(d.min()), "max": str(d.max()),
-                                                             "dates": int(d.nunique()),
-                                                             "symbols_total": int(df["symbol"].nunique()),
-                                                             "symbols_2026": int(df.loc[d.dt.year == 2026, "symbol"].nunique()),
-                                                             "symbols_lt_2026_05_07": int(df.loc[d < "2026-05-07", "symbol"].nunique()),
-                                                             "rows_lt_2026_05_07": int((d < "2026-05-07").sum()),
-                                                             "symbols_lt_2026_05_07_list": sorted(df.loc[d < "2026-05-07", "symbol"].dropna().astype(str).str.upper().unique().tolist())},
-                                                           sort_keys=True, default=str))
-                  fno_syms_by_file[name] = sorted(df["symbol"].dropna().astype(str).str.strip().str.upper().unique().tolist())
-              print(f"FNO_HEAD[{name}]=" + df.head(3).to_json(orient="records", date_format="iso"))
+          # Archive manifest summary and a few eligible-symbol bar coverage checks (pre-cutoff only).
+          arch_id = descend("production_data/nse_official/intraday_seed/olo_5m_archive")
+          arch_items = listing(arch_id)
+          for it in arch_items:
+              if it["name"] == "backfill_manifest.json":
+                  buf = io.BytesIO()
+                  dl = MediaIoBaseDownload(buf, svc.files().get_media(fileId=it["id"], supportsAllDrives=True))
+                  done = False
+                  while not done: _, done = dl.next_chunk()
+                  man = json.loads(buf.getvalue().decode("utf-8"))
+                  if isinstance(man, dict):
+                      keys = list(man.keys())
+                      summary = {"type": "dict", "keys": keys[:20]}
+                      for k in ("symbols", "requested", "completed", "failed"):
+                          v = man.get(k)
+                          if isinstance(v, (list, dict)):
+                              summary[k] = len(v)
+                          elif v is not None:
+                              summary[k] = v
+                      print("MANIFEST=" + json.dumps(summary, default=str))
+                  else:
+                      print("MANIFEST=" + json.dumps({"type": type(man).__name__, "len": len(man), "head": man[:2] if isinstance(man, list) else None}, default=str))
 
-          nifty_folder = descend("production_data/nse_official/intraday_seed/olo_5m_archive/symbols/symbol=__NIFTY50__")
-          nifty_files = {x["name"]: x for x in children(nifty_folder)} if nifty_folder else {}
-          print("NIFTY_FILES=" + json.dumps(list(nifty_files), sort_keys=True))
-          for name, item in nifty_files.items():
-              if name.endswith(".parquet"):
-                  p = Path("/tmp") / ("nifty_" + name)
-                  p.write_bytes(read_bytes(item))
-                  pf = pq.ParquetFile(p)
-                  df = pd.read_parquet(p)
-                  col_info = {}
-                  for c in df.columns:
-                      col_info[c] = {"dtype": str(df[c].dtype), "nulls": int(df[c].isna().sum())}
-                  ts_col = next((c for c in df.columns if str(c).lower() in ("timestamp", "datetime", "date")), None)
-                  extra = {}
-                  if ts_col:
-                      ts = pd.to_datetime(df[ts_col], errors="coerce")
-                      extra = {"first": str(ts.min()), "last": str(ts.max()), "sessions": int(ts.dt.date.nunique())}
-                  print(f"NIFTY_PARQUET[{name}]=" + json.dumps(
-                      {"shape": list(df.shape), "schema": pf.schema_arrow.names, "cols": col_info, "range": extra},
-                      sort_keys=True, default=str))
-                  print(f"NIFTY_HEAD[{name}]=" + df.head(3).to_json(orient="records", date_format="iso"))
+          syms_id = descend("production_data/nse_official/intraday_seed/olo_5m_archive/symbols")
+          sym_folders = {x["name"]: x["id"] for x in children(syms_id) if x["mimeType"] == FOLDER}
+          for sym in ["RELIANCE", "INFY", "ITC", "SUZLON", "20MICRONS", "SBIN"]:
+              fid = sym_folders.get(f"symbol={sym}")
+              if not fid: continue
+              files = listing(fid)
+              parq = next((x for x in files if x["name"].endswith(".parquet")), None)
+              if not parq: continue
+              df = read_df(parq["id"], parq["name"])
+              tcol = next((c for c in df.columns if str(c).lower() in ("datetime", "timestamp", "date")), None)
+              ts = pd.to_datetime(df[tcol], errors="coerce")
+              if getattr(ts.dt, "tz", None) is not None:
+                  ts = ts.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+              keep = ts < CUT
+              pre = df.loc[keep]
+              pts = ts.loc[keep]
+              day = pts.dt.normalize()
+              counts = day.value_counts()
+              print(f"ARCH_PROBE[{sym}]=" + json.dumps({
+                  "files": [x["name"] for x in files], "rows_pre": int(len(pre)),
+                  "first": str(pts.min()), "last": str(pts.max()),
+                  "sessions": int(day.nunique()),
+                  "sessions_2024_2025": int(day[day < "2026-01-01"].nunique()),
+                  "sessions_2026_pre": int(day[day >= "2026-01-01"].nunique()),
+                  "median_bars": float(counts.median()) if len(counts) else 0,
+                  "min_bars": int(counts.min()) if len(counts) else 0,
+                  "max_bars": int(counts.max()) if len(counts) else 0,
+                  "first_time": str(pts.dt.strftime("%H:%M").min()) if len(pts) else None,
+                  "last_time": str(pts.dt.strftime("%H:%M").max()) if len(pts) else None,
+                  "null_ohlc_pre": {c: int(pd.to_numeric(pre[c], errors="coerce").isna().sum()) for c in ("Open","High","Low","Close","Volume") if c in pre.columns},
+              }, sort_keys=True, default=str))
 
-          # One archive equity sample schema and pre-holdout bar magnitude.
-          equity_folders = [x for x in arch_folders if x.startswith("symbol=") and "__" not in x and "NIFTY" not in x]
-          for folder in equity_folders[:2]:
-              fid = descend("production_data/nse_official/intraday_seed/olo_5m_archive/symbols/" + folder)
-              files_here = listing(fid)
-              print(f"SYMBOL_SAMPLE_FILES[{folder}]=" + json.dumps(files_here, sort_keys=True))
-              parq = next((x for x in files_here if x["name"].lower().endswith(".parquet")), None)
-              if parq:
-                  item = next(x for x in children(fid) if x["id"] == parq["id"])
-                  raw = read_bytes(item)
-                  p = Path("/tmp") / parq["name"]
-                  p.write_bytes(raw)
-                  pf = pq.ParquetFile(p)
-                  print(f"SYMBOL_SCHEMA[{folder}]=" + json.dumps(pf.schema_arrow.names))
-                  # Show metadata statistics only; never inspect holdout rows here.
-                  for rg_i in range(min(pf.num_row_groups, 3)):
-                      rg = pf.metadata.row_group(rg_i)
-                      stats = []
-                      for col_i in range(rg.num_columns):
-                          cc = rg.column(col_i)
-                          st = cc.statistics
-                          stats.append({"col": cc.path_in_schema,
-                                        "min": str(st.min) if st and st.has_min_max else None,
-                                        "max": str(st.max) if st and st.has_min_max else None})
-                      print(f"SYMBOL_STATS[{folder}][rg{rg_i}]=" + json.dumps(
-                          {"rows": rg.num_rows, "stats": stats}, sort_keys=True, default=str))
-                  print(f"SYMBOL_DL_BYTES[{folder}]=" + str(len(raw)))
-
-          # Compare archive symbols with FNO symbols under normalization variants.
-          def norm0(s): return str(s).strip().upper()
-          def norm1(s): return norm0(s).removesuffix(".NS").removesuffix(".BO")
-          def norm2(s):
-              s = norm1(s)
-              return "".join(ch for ch in s if ch.isalnum())
-          archive_symbols = sorted(
-              norm1(x.split("=", 1)[1]) for x in arch_folders
-              if x.startswith("symbol=") and "__" not in x and "NIFTY" not in x
-          )
-          print("ARCHIVE_EQUITY_SYMBOLS_COUNT=" + str(len(archive_symbols)))
-          print("ARCHIVE_EQUITY_SYMBOLS=" + json.dumps(archive_symbols, sort_keys=True))
-          for name, syms in fno_syms_by_file.items():
-              for label, fn in [("raw_upper", norm0), ("strip_exchange", norm1), ("alnum", norm2)]:
-                  a = {fn(x) for x in archive_symbols}
-                  f = {fn(x) for x in syms}
-                  inter = sorted(a & f)
-                  print(f"INTERSECTION[{name}][{label}]=" + json.dumps(
-                      {"archive": len(a), "fno": len(f), "intersection": len(inter),
-                       "only_fno_sample": sorted(f - a)[:40], "only_archive_sample": sorted(a - f)[:40]},
-                      sort_keys=True))
+          # NIFTY archive file pre-cutoff coverage.
+          nid = sym_folders.get("symbol=__NIFTY50__")
+          if nid:
+              nfiles = {x["name"]: x for x in children(nid)}
+              for name in ["nifty50_5m_merged_close_only.parquet", "nifty50_kaggle_5m_close_only.parquet"]:
+                  it = nfiles.get(name)
+                  if not it: continue
+                  df = read_df(it["id"], name)
+                  ts = pd.to_datetime(df["Timestamp"], errors="coerce")
+                  if getattr(ts.dt, "tz", None) is not None:
+                      ts = ts.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+                  pre = df.loc[ts < CUT].copy()
+                  pts = ts.loc[ts < CUT]
+                  day = pts.dt.normalize()
+                  print(f"NIFTY_PRE[{name}]=" + json.dumps({
+                      "rows_pre": int(len(pre)), "first": str(pts.min()), "last": str(pts.max()),
+                      "sessions": int(day.nunique()),
+                      "sessions_2024_2026pre": int(day[day >= "2024-01-01"].nunique()),
+                      "nonnull_ohlc_pre": {c: int(pd.to_numeric(pre[c], errors="coerce").notna().sum()) for c in ("Open","High","Low","Close","Volume") if c in pre.columns},
+                      "nonnull_ohlc_pre_2024plus": {c: int(pd.to_numeric(pre.loc[pts >= "2024-01-01", c], errors="coerce").notna().sum()) for c in ("Open","High","Low","Close","Volume") if c in pre.columns},
+                      "first_ohlc_date": str(pts[pd.to_numeric(pre.get("Open"), errors="coerce").notna()].min()) if "Open" in pre else None,
+                      "times": [str(pts.dt.strftime("%H:%M").min()), str(pts.dt.strftime("%H:%M").max())] if len(pts) else [],
+                  }, sort_keys=True, default=str))
           PY
+
