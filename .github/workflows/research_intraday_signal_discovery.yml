@@ -122,80 +122,106 @@ jobs:
                       "tail_times": sorted(pts.dt.strftime("%H:%M").unique().tolist())[-3:] if len(pts) else [],
                   }, sort_keys=True, default=str))
 
-          # Context files and roster presence.
-          ctx_id = descend("production_data/nse_official/context")
-          ctx_items = listing(ctx_id) if ctx_id else []
-          print("CONTEXT_ITEMS=" + json.dumps(ctx_items))
-          for it in ctx_items:
-              if it["name"] == "daily_context.parquet":
-                  df = read_df(it["id"], it["name"])
-                  tcol = next((c for c in df.columns if str(c).lower() in ("date", "timestamp", "session", "datetime")), None)
-                  print("DAILY_CONTEXT=" + json.dumps({
-                      "rows": int(len(df)), "cols": list(df.columns),
-                      "head": df.head(2).to_dict(orient="records"),
-                      "date_col": tcol,
-                      "pre_rows": int((pd.to_datetime(df[tcol], errors="coerce") < CUT).sum()) if tcol else None,
-                      "pre_min": str(pd.to_datetime(df[tcol], errors="coerce").min()) if tcol else None,
-                      "pre_max": str(pd.to_datetime(df[tcol], errors="coerce").max()) if tcol else None,
-                      "nunique": {c: int(df[c].nunique(dropna=True)) for c in df.columns if df[c].dtype == object or str(df[c].dtype).startswith("category")},
+          # Root NIFTY csv listing only.
+          root_items = listing(ROOT)
+          print("ROOT_NIFTY_FILES=" + json.dumps([x for x in root_items if "NIFTY" in x["name"].upper()]))
+
+          # Index folder day files and a 5m sample for semantics.
+          if idx_folder:
+              idx_items = listing(idx_folder)
+              print("IDX_DAY_NAMES=" + json.dumps(sorted(x["name"] for x in idx_items if x["name"].endswith("__day.parquet"))))
+              by_name = {x["name"]: x for x in idx_items}
+              for name in ["INDEX__NIFTY_BANK__5minute.parquet", "INDEX__NIFTY_METAL__5minute.parquet"]:
+                  it = by_name.get(name)
+                  if not it: continue
+                  df = read_df(it["id"], name)
+                  ts = pd.to_datetime(df["timestamp"], errors="coerce")
+                  pre = df.loc[ts < CUT].copy()
+                  pts = ts.loc[ts < CUT]
+                  # Take first two sessions of 2025-01 and last pre-cutoff session.
+                  days = sorted(pts.dt.normalize().unique())
+                  pick = [d for d in days if str(d)[:10] in ("2025-01-01", "2025-01-02", "2025-01-03")]
+                  if not pick:
+                      pick = days[:2]
+                  sample = pre.loc[pts.dt.normalize().isin(pick)].head(20)
+                  lastday = pre.loc[pts.dt.normalize() == days[-1]].head(8)
+                  print(f"IDX_SAMPLE[{name}]=" + json.dumps({
+                      "sessions_sample": [str(pd.Timestamp(d).date()) for d in pick],
+                      "first_session_head": sample.to_dict(orient="records"),
+                      "last_pre_session_head": lastday.to_dict(orient="records"),
+                      "category_values": df["category"].astype(str).unique().tolist()[:10],
+                      "instrument_values": df["instrument"].astype(str).unique().tolist()[:5],
+                      "timeframe_values": df["timeframe"].astype(str).unique().tolist()[:5],
+                      "source_values": df["source"].astype(str).unique().tolist()[:5],
                   }, sort_keys=True, default=str))
-          fno_id = descend("production_data/nse_official/fno")
-          for item in listing(fno_id):
-              if item["name"] in ("fno_current_underlyings_2026.parquet",):
-                  df = read_df(item["id"], item["name"])
-                  print("FNO_CURRENT=" + json.dumps({"rows": int(len(df)), "cols": list(df.columns), "head": df.head(5).to_dict(orient="records")}, sort_keys=True, default=str))
+              day_name = "INDEX__NIFTY_BANK__day.parquet"
+              it = by_name.get(day_name)
+              if it:
+                  df = read_df(it["id"], day_name)
+                  tcol = "timestamp" if "timestamp" in df.columns else next((c for c in df.columns if str(c).lower() in ("date","datetime")), None)
+                  ts = pd.to_datetime(df[tcol], errors="coerce")
+                  pre = df.loc[ts < CUT]
+                  print("IDX_DAY_PROBE=" + json.dumps({
+                      "cols": list(df.columns), "rows": int(len(df)), "pre_rows": int(len(pre)),
+                      "min": str(ts.min()), "pre_max": str(ts[ts < CUT].max()),
+                      "head": pre.tail(3).to_dict(orient="records"),
+                  }, sort_keys=True, default=str))
 
-          # FNO search for intraday files.
-          for label, q in [
-              ("FNO_INTRADAY", "(name contains 'fno' or name contains 'FNO') and (name contains '5minute' or name contains '5m' or name contains 'minute' or name contains 'intraday' or name contains 'oi_snap') and trashed = false"),
-              ("OI_SNAP", "(name contains 'oi' or name contains 'OI') and (name contains 'snapshot' or name contains 'intraday' or name contains '5minute') and trashed = false"),
-          ]:
-              hits, page = [], None
-              while True:
-                  r = svc.files().list(q=q, pageSize=1000, pageToken=page,
-                      fields="nextPageToken,files(id,name,mimeType,size,parents)",
-                      supportsAllDrives=True, includeItemsFromAllDrives=True).execute()
-                  hits.extend(r.get("files", []))
-                  page = r.get("nextPageToken")
-                  if not page: break
-              print(f"SEARCH2[{label}]=" + json.dumps(
-                  [{"name": x["name"], "parents": x.get("parents"), "size": int(x.get("size") or 0)} for x in hits],
-                  sort_keys=True, default=str))
+          # Root NIFTY csv pre-cutoff coverage.
+          for item in root_items:
+              if item["name"] == "NIFTY_50_5minute.csv":
+                  buf = io.BytesIO()
+                  dl = MediaIoBaseDownload(buf, svc.files().get_media(fileId=item["id"], supportsAllDrives=True))
+                  done = False
+                  while not done: _, done = dl.next_chunk()
+                  buf.seek(0)
+                  df = pd.read_csv(buf)
+                  print("ROOT_NIFTY_CSV=" + json.dumps({
+                      "cols": list(df.columns), "rows": int(len(df)), "head": df.head(2).to_dict(orient="records"),
+                      "tail": df.tail(2).to_dict(orient="records"),
+                  }, sort_keys=True, default=str))
+                  tcol = next((c for c in df.columns if str(c).lower() in ("timestamp","datetime","date")), None)
+                  if tcol:
+                      ts = pd.to_datetime(df[tcol], errors="coerce", utc=True).dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+                      pre = df.loc[ts < CUT]
+                      pts = ts.loc[ts < CUT]
+                      print("ROOT_NIFTY_CSV_PRE=" + json.dumps({
+                          "pre_rows": int(len(pre)), "first": str(pts.min()), "last": str(pts.max()),
+                          "sessions": int(pts.dt.normalize().nunique()),
+                          "first_2024plus": str(pts[pts >= "2024-01-01"].min()),
+                          "last_2024plus": str(pts[pts >= "2024-01-01"].max()),
+                          "sessions_2024plus": int(pts[pts >= "2024-01-01"].dt.normalize().nunique()),
+                          "nonnull_pre": {c: int(pre[c].notna().sum()) for c in df.columns},
+                          "times": [str(pts.dt.strftime("%H:%M").min()), str(pts.dt.strftime("%H:%M").max())] if len(pts) else [],
+                      }, sort_keys=True, default=str))
 
-          min_dir = descend("production_data/nse_official/intraday_seed/olo_minute_archive")
-          if min_dir:
-              items = listing(min_dir)
-              print("MINUTE_ARCHIVE_COUNT=" + str(len(items)))
-              print("MINUTE_ARCHIVE_SAMPLE=" + json.dumps(items[:10], sort_keys=True))
-
-          # Archive manifest summary and a few eligible-symbol bar coverage checks (pre-cutoff only).
+          # Archive manifest audit details and symbol probes.
           arch_id = descend("production_data/nse_official/intraday_seed/olo_5m_archive")
-          arch_items = listing(arch_id)
-          for it in arch_items:
+          for it in listing(arch_id):
               if it["name"] == "backfill_manifest.json":
                   buf = io.BytesIO()
                   dl = MediaIoBaseDownload(buf, svc.files().get_media(fileId=it["id"], supportsAllDrives=True))
                   done = False
                   while not done: _, done = dl.next_chunk()
                   man = json.loads(buf.getvalue().decode("utf-8"))
-                  if isinstance(man, dict):
-                      keys = list(man.keys())
-                      summary = {"type": "dict", "keys": keys[:20]}
-                      for k in ("symbols", "requested", "completed", "failed"):
-                          v = man.get(k)
-                          if isinstance(v, (list, dict)):
-                              summary[k] = len(v)
-                          elif v is not None:
-                              summary[k] = v
-                      print("MANIFEST=" + json.dumps(summary, default=str))
-                  else:
-                      print("MANIFEST=" + json.dumps({"type": type(man).__name__, "len": len(man), "head": man[:2] if isinstance(man, list) else None}, default=str))
+                  syms_req = man.get("symbols")
+                  print("MANIFEST2=" + json.dumps({
+                      "keys": sorted(man.keys()),
+                      "symbols_type": type(syms_req).__name__,
+                      "symbols_len": len(syms_req) if hasattr(syms_req, "__len__") else None,
+                      "requested": man.get("official_symbols_requested"),
+                      "audit": man.get("audit"),
+                      "latest_archive_timestamp_ist": man.get("latest_archive_timestamp_ist"),
+                      "sample_symbols": (list(syms_req)[:10] if isinstance(syms_req, dict) else syms_req[:10] if isinstance(syms_req, list) else None),
+                  }, sort_keys=True, default=str)[:4000])
 
           syms_id = descend("production_data/nse_official/intraday_seed/olo_5m_archive/symbols")
           sym_folders = {x["name"]: x["id"] for x in children(syms_id) if x["mimeType"] == FOLDER}
-          for sym in ["RELIANCE", "INFY", "ITC", "SUZLON", "20MICRONS", "SBIN"]:
+          for sym in ["RELIANCE", "INFY", "ITC", "SUZLON", "HZNBIO", "20MICRONS", "SBIN"]:
               fid = sym_folders.get(f"symbol={sym}")
-              if not fid: continue
+              if not fid:
+                  print(f"ARCH_MISSING[{sym}]")
+                  continue
               files = listing(fid)
               parq = next((x for x in files if x["name"].endswith(".parquet")), None)
               if not parq: continue
@@ -221,12 +247,13 @@ jobs:
                   "first_time": str(pts.dt.strftime("%H:%M").min()) if len(pts) else None,
                   "last_time": str(pts.dt.strftime("%H:%M").max()) if len(pts) else None,
                   "null_ohlc_pre": {c: int(pd.to_numeric(pre[c], errors="coerce").isna().sum()) for c in ("Open","High","Low","Close","Volume") if c in pre.columns},
-              }, sort_keys=True, default=str))
+                  "last_day_head": pre.loc[day == day.max()].head(3).to_dict(orient="records") if len(pre) else [],
+              }, sort_keys=True, default=str)[:2500])
 
-          # NIFTY archive file pre-cutoff coverage.
+          # NIFTY archive file pre-cutoff coverage (fixed null check).
           nid = sym_folders.get("symbol=__NIFTY50__")
           if nid:
-              nfiles = {x["name"]: x for x in children(nid)}
+              nfiles = {x["name"]: x for x in listing(nid)}
               for name in ["nifty50_5m_merged_close_only.parquet", "nifty50_kaggle_5m_close_only.parquet"]:
                   it = nfiles.get(name)
                   if not it: continue
@@ -234,17 +261,27 @@ jobs:
                   ts = pd.to_datetime(df["Timestamp"], errors="coerce")
                   if getattr(ts.dt, "tz", None) is not None:
                       ts = ts.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
-                  pre = df.loc[ts < CUT].copy()
-                  pts = ts.loc[ts < CUT]
+                  keep = ts < CUT
+                  pre = df.loc[keep].copy()
+                  pts = ts.loc[keep]
                   day = pts.dt.normalize()
+                  m2024 = pts >= "2024-01-01"
+                  pre24 = pre.loc[m2024.to_numpy()]
+                  pts24 = pts.loc[m2024]
+                  nonnull = {c: int(pd.to_numeric(pre[c], errors="coerce").notna().sum()) for c in ("Open","High","Low","Close","Volume") if c in pre.columns}
+                  nonnull24 = {c: int(pd.to_numeric(pre24[c], errors="coerce").notna().sum()) for c in ("Open","High","Low","Close","Volume") if c in pre24.columns}
+                  first_ohlc = None
+                  if "Open" in pre.columns:
+                      ok = pd.to_numeric(pre["Open"], errors="coerce").notna() & (pts < CUT)
+                      first_ohlc = str(pts[ok].min()) if ok.any() else None
                   print(f"NIFTY_PRE[{name}]=" + json.dumps({
                       "rows_pre": int(len(pre)), "first": str(pts.min()), "last": str(pts.max()),
                       "sessions": int(day.nunique()),
-                      "sessions_2024_2026pre": int(day[day >= "2024-01-01"].nunique()),
-                      "nonnull_ohlc_pre": {c: int(pd.to_numeric(pre[c], errors="coerce").notna().sum()) for c in ("Open","High","Low","Close","Volume") if c in pre.columns},
-                      "nonnull_ohlc_pre_2024plus": {c: int(pd.to_numeric(pre.loc[pts >= "2024-01-01", c], errors="coerce").notna().sum()) for c in ("Open","High","Low","Close","Volume") if c in pre.columns},
-                      "first_ohlc_date": str(pts[pd.to_numeric(pre.get("Open"), errors="coerce").notna()].min()) if "Open" in pre else None,
-                      "times": [str(pts.dt.strftime("%H:%M").min()), str(pts.dt.strftime("%H:%M").max())] if len(pts) else [],
+                      "sessions_2024plus": int(pts24.dt.normalize().nunique()),
+                      "rows_2024plus": int(m2024.sum()),
+                      "nonnull_pre": nonnull, "nonnull_pre_2024plus": nonnull24,
+                      "first_ohlc_date": first_ohlc,
+                      "times_pre": [str(pts.dt.strftime("%H:%M").min()), str(pts.dt.strftime("%H:%M").max())] if len(pts) else [],
                   }, sort_keys=True, default=str))
           PY
 
