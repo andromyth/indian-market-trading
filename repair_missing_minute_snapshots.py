@@ -325,7 +325,7 @@ def repair_slot_from_archive(
 ) -> dict[str, Any]:
     """Publish a canonical snapshot rebuilt from genuine archive bars."""
     minute = normalized_cycle_minute(minute)
-    quoted = int(len(frame))
+    quoted = int(frame.loc[frame["quote_status"].eq("PASS"), "symbol"].nunique())
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "source": ARCHIVE_REPAIR_SOURCE,
@@ -336,14 +336,14 @@ def repair_slot_from_archive(
         "worker_count": 1,
         "expected_symbol_count": int(roster_size),
         "selected_symbol_count": int(roster_size),
-        "row_count": quoted,
+        "row_count": len(frame),
         "quoted_symbol_count": quoted,
         "missing_quote_count": max(0, int(roster_size) - quoted),
         "complete_quote_symbol_count": quoted,
         "coverage_is_informational": True,
         "provenance_note": (
             "Canonical snapshot reconstructed from genuine NSE five-minute archive "
-            "bars because no live quote shard was persisted for this slot. Price is "
+            "bars for missing observations. Existing live quotes retain their row provenance. Recovered price is "
             "the archived candle close stamped at the slot; it is not a live tick."
         ),
     }
@@ -353,7 +353,7 @@ def repair_slot_from_archive(
     return {
         "status": "ARCHIVE_REPAIRED",
         "cycle_minute_ist": minute.isoformat(),
-        "row_count": quoted,
+        "row_count": len(frame),
         "quoted_symbol_count": quoted,
         "missing_quote_count": max(0, int(roster_size) - quoted),
         "source": ARCHIVE_REPAIR_SOURCE,

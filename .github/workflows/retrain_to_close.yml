@@ -92,6 +92,9 @@ jobs:
     # Pause the nightly run without editing code: set repo variable RETRAIN_SCHEDULE=off.
     if: github.event_name != 'schedule' || vars.RETRAIN_SCHEDULE != 'off'
     runs-on: ubuntu-latest
+    outputs:
+      candidate_run: ${{ steps.backfill.outputs.candidate_run }}
+      verified_session: ${{ steps.backfill.outputs.session }}
     timeout-minutes: 360
     env:
       PROJECT_ID: indian-market-trading
@@ -132,15 +135,25 @@ jobs:
       # A deferred run (HTTP 423) exits cleanly; the coverage gate below will
       # still block training if the archive is genuinely incomplete.
       - name: Collect same-day missing 5m bars
+        id: backfill
         if: ${{ !inputs.skip_gap_backfill }}
         shell: bash
-        continue-on-error: true
+        continue-on-error: ${{ github.event_name != 'schedule' }}
         env:
+          GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+          GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
           SESSION_DATE: ${{ inputs.session_date }}
           MAX_WAIT_MINUTES: "12"
         run: |
           set -euo pipefail
           args=(--max-wait-minutes "$MAX_WAIT_MINUTES")
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            SESSION_DATE=$(python -c 'from scripts.same_day_gap_backfill import resolve_session_date; print(resolve_session_date())')
+            echo "SESSION_DATE=$SESSION_DATE" >> "$GITHUB_ENV"
+            echo "session=$SESSION_DATE" >> "$GITHUB_OUTPUT"
+            echo "candidate_run=gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+            args+=(--strict-session)
+          fi
           if [ -n "${SESSION_DATE:-}" ]; then
             args+=(--date "$SESSION_DATE")
           fi
@@ -268,6 +281,7 @@ jobs:
           gcloud run jobs execute "$JOB" \
             --project="$PROJECT_ID" \
             --region="$REGION" \
+            --update-env-vars="RETRAIN_RUN_ID=gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --wait
           gcloud run jobs executions list \
             --job="$JOB" --project="$PROJECT_ID" --region="$REGION" \
@@ -284,3 +298,30 @@ jobs:
             --project="$PROJECT_ID" --limit=120 --order=desc \
             --format='value(timestamp,textPayload)' 2>/dev/null \
             | grep -aE "RETRAIN_STATUS|HORIZON_RETRAIN_STATUS|RETRAIN_CONSOLIDATION|RETRAIN_CONTEXT_FRESHNESS|CONTEXT_COLUMNS_DROPPED_LOW_COVERAGE|COVERAGE_REPORT|CONSOLIDATE_INCOMPLETE_SESSION|TRAIN_UNIVERSE|DATA_NOT_READY|TRAIN_FAILED|TRAINING_FAILED|Traceback|COMPLETED_|UPLOAD_FAILED" || true
+
+  promote:
+    needs: deploy-and-run
+    if: github.event_name == 'schedule'
+    concurrency:
+      group: to-close-champion
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    env:
+      SESSION_DATE: ${{ needs.deploy-and-run.outputs.verified_session }}
+      CANDIDATE_RUN: ${{ needs.deploy-and-run.outputs.candidate_run }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt "pyarrow<25"
+      - name: Promote passing candidates for the verified session
+        env:
+          GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+          GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+        run: |
+          set -euo pipefail
+          : "${SESSION_DATE:?missing verified session}"
+          args=(--run-id "${CANDIDATE_RUN:?missing training run}" --required-session "$SESSION_DATE")
+          python promote_to_close_candidate.py "${args[@]}"
+          python promote_to_close_candidate.py --horizon "${args[@]}"
