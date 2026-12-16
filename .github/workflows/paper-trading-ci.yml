@@ -53,7 +53,7 @@ jobs:
           python-version: "3.11"
           cache: pip
       - name: Install focused test dependencies
-        run: python -m pip install --upgrade pip pandas streamlit pytest
+        run: python -m pip install --upgrade pip pandas streamlit pytest duckdb pyarrow
       - name: Compile application and simulator
         run: python -m compileall -q app.py paper_trading.py ui_charts.py scripts/paper_trading_memory.py sync_paper_trading_memory.py blend_ma10_mom60_paper_bridge.py
       - name: Verify paper-trading memory is not published
