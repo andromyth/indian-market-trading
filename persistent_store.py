@@ -1054,13 +1054,28 @@ class GoogleDriveStore:
             if missing_ok:
                 return {"status": "MISSING", "remote_path": remote}
             raise FileNotFoundError(remote)
-        _drive_execute_with_retry(
-            "file_delete",
-            lambda: write_service.files().delete(
-                fileId=file_item["id"],
-                supportsAllDrives=True,
-            ).execute(),
-        )
+        try:
+            _drive_execute_with_retry(
+                "file_delete",
+                lambda: write_service.files().delete(
+                    fileId=file_item["id"],
+                    supportsAllDrives=True,
+                ).execute(),
+            )
+        except Exception as exc:
+            detail = str(exc)
+            if "insufficientFilePermissions" not in detail and "403" not in detail:
+                raise
+            # Editors / Content Managers on shared folders cannot hard-delete
+            # owner-created files; fall back to moving the file to Trash.
+            _drive_execute_with_retry(
+                "file_trash",
+                lambda: write_service.files().update(
+                    fileId=file_item["id"],
+                    body={"trashed": True},
+                    supportsAllDrives=True,
+                ).execute(),
+            )
         return {"status": "OK", "remote_path": remote, "file_id": file_item["id"]}
 
 

@@ -299,13 +299,18 @@ with tab_paper:
                     create_fresh=create_fresh_acct,
                     initial_cash=float(capital_inr) + 5_000.0,
                 )
-                st.session_state.pop("paper_memory_hydrated", None)
+                if del_res.get("drive_error") and not create_fresh_acct:
+                    st.session_state["paper_memory_hydrated"] = True
+                else:
+                    st.session_state.pop("paper_memory_hydrated", None)
                 st.session_state.pop("paper_memory_last_sync_sig", None)
                 st.session_state.pop("basket_wipe_confirm", None)
                 if del_res.get("drive_error"):
                     st.session_state["basket_wipe_feedback"] = (
                         "warning",
-                        f"Local memory wiped, Drive deletion failed: {del_res['drive_error']}",
+                        "Local memory wiped, but Google Drive could not be cleared with the current runtime credentials. "
+                        "Run the 'Wipe Paper-Trading Memory & Restart Fresh' GitHub workflow (uses owner OAuth). "
+                        f"Detail: {del_res['drive_error']}",
                     )
                 elif not del_res.get("drive_configured"):
                     st.session_state["basket_wipe_feedback"] = (

@@ -924,11 +924,24 @@ def _download_drive_memory_payload() -> tuple[dict | None, str | None]:
         return None, f"{type(exc).__name__}: {exc}"
 
 
+def _is_drive_permission_error(exc: Exception) -> bool:
+    detail = f"{type(exc).__name__}: {exc}".lower()
+    return (
+        "insufficientfilepermissions" in detail
+        or "insufficient permissions" in detail
+        or "cannotdelete" in detail
+        or "http 403" in detail
+        or "httperror 403" in detail
+        or "<httperror 403" in detail
+    )
+
+
 def _delete_drive_memory_file(sync_drive: bool | None = None) -> dict:
-    """Delete the durable paper-trading memory file from Google Drive."""
+    """Delete or tombstone-overwrite the durable paper-trading memory file on Google Drive."""
     result = {
         "drive_configured": False,
         "drive_deleted": False,
+        "drive_wipe_method": None,
         "drive_error": None,
     }
     if not _drive_sync_enabled(sync_drive):
@@ -937,10 +950,41 @@ def _delete_drive_memory_file(sync_drive: bool | None = None) -> dict:
     try:
         from persistent_store import GoogleDriveStore
 
-        delete = GoogleDriveStore().delete_file(REMOTE_MEMORY_PATH)
-        result["drive_deleted"] = delete.get("status") in {"OK", "MISSING"}
-        if not result["drive_deleted"]:
-            result["drive_error"] = str(delete)
+        store = GoogleDriveStore()
+        try:
+            delete = store.delete_file(REMOTE_MEMORY_PATH)
+            result["drive_deleted"] = delete.get("status") in {"OK", "MISSING"}
+            if result["drive_deleted"]:
+                result["drive_wipe_method"] = "deleted"
+            else:
+                result["drive_error"] = str(delete)
+        except Exception as exc:
+            if not _is_drive_permission_error(exc):
+                raise
+            # Service accounts with Editor access on a user-owned Drive folder
+            # cannot hard-delete or trash owner-created files, but can overwrite
+            # the existing file contents with an explicit wiped tombstone.
+            tombstone = {
+                "version": 1,
+                "wiped": True,
+                "wiped_at_ist": _now_ist(),
+                "account": None,
+                "fills": [],
+                "daily_history": [],
+            }
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tombstone_path = Path(tmp_dir) / _memory_snapshot_path().name
+                tombstone_path.write_text(json.dumps(tombstone, indent=2), encoding="utf-8")
+                upload = store.upload_or_update(
+                    tombstone_path,
+                    REMOTE_MEMORY_PATH,
+                    mime_type="application/json",
+                )
+            if upload.get("status") == "OK":
+                result["drive_deleted"] = True
+                result["drive_wipe_method"] = "overwritten_tombstone"
+            else:
+                result["drive_error"] = f"{type(exc).__name__}: {exc} (fallback upload returned {upload})"
     except Exception as exc:
         result["drive_error"] = f"{type(exc).__name__}: {exc}"
     return result
@@ -961,8 +1005,13 @@ def import_account_memory(payload: dict, mode: str = "merge_if_newer") -> dict:
     """Restore or merge exported account memory into SQLite."""
     if mode not in {"merge_if_newer", "replace"}:
         raise ValueError("Import mode must be 'merge_if_newer' or 'replace'.")
-    if not isinstance(payload, dict) or not isinstance(payload.get("account"), dict):
+    if not isinstance(payload, dict):
         return {"imported": False, "reason": "NO_ACCOUNT_IN_PAYLOAD"}
+    if payload.get("wiped") or not isinstance(payload.get("account"), dict):
+        return {
+            "imported": False,
+            "reason": "WIPED_ON_REMOTE" if payload.get("wiped") else "NO_ACCOUNT_IN_PAYLOAD",
+        }
 
     remote_account = dict(payload["account"])
     remote_fills = [dict(row) for row in (payload.get("fills") or []) if isinstance(row, dict)]
@@ -2598,13 +2647,20 @@ def _render_wipe_memory_controls(account: dict, *, key_prefix: str) -> None:
                 slippage_bps=float(account["slippage_bps"]),
                 intraday_margin_multiplier=float(account.get("intraday_margin_multiplier") or 1.0),
             )
-            st.session_state.pop("paper_memory_hydrated", None)
+            if delete_res.get("drive_error") and not restart_fresh:
+                # Keep hydration marked complete for this session so an un-wiped
+                # Drive file is not immediately re-imported into the wiped local desk.
+                st.session_state["paper_memory_hydrated"] = True
+            else:
+                st.session_state.pop("paper_memory_hydrated", None)
             st.session_state.pop("paper_memory_last_sync_sig", None)
             st.session_state.pop(confirm_key, None)
             if delete_res.get("drive_error"):
                 st.session_state["paper_desk_feedback"] = (
                     "warning",
-                    f"Local memory wiped, but Drive deletion failed: {delete_res['drive_error']}",
+                    "Local memory wiped, but Google Drive could not be cleared with the current runtime credentials. "
+                    "Run the 'Wipe Paper-Trading Memory & Restart Fresh' GitHub workflow (uses owner OAuth) or grant Editor access to the Drive service account. "
+                    f"Detail: {delete_res['drive_error']}",
                 )
             elif not delete_res.get("drive_configured"):
                 st.session_state["paper_desk_feedback"] = (

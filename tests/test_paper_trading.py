@@ -1694,3 +1694,116 @@ def test_render_paper_trading_exposes_wipe_memory_controls_and_preserves_feedbac
     )
     assert any("Local paper memory wiped" in w for w in rerun_st.warnings)
     assert any("Create a virtual trading account" in i for i in rerun_st.infos)
+
+
+def test_google_drive_store_delete_file_trashes_on_403():
+    import persistent_store
+
+    store = object.__new__(persistent_store.GoogleDriveStore)
+    store.root_id = "root"
+    store._write_service = None
+    store.cfg = {"auth_method": "service_account"}
+
+    trashed: list[tuple[str, dict]] = []
+
+    class FakeFiles:
+        def delete(self, **kwargs):
+            class Request:
+                def execute(self):
+                    raise RuntimeError(
+                        "<HttpError 403 when requesting files/file-1 returned "
+                        '"The user does not have sufficient permissions for this file." '
+                        "insufficientFilePermissions>"
+                    )
+
+            return Request()
+
+        def update(self, **kwargs):
+            trashed.append((kwargs["fileId"], kwargs["body"]))
+
+            class Request:
+                def execute(self):
+                    return {"id": kwargs["fileId"], "trashed": True}
+
+            return Request()
+
+    class FakeService:
+        def files(self):
+            return FakeFiles()
+
+    store.service = FakeService()
+    store._find_child = lambda parent, name, mime_type=None, service=None: {"id": "file-1"}
+
+    out = store.delete_file(paper.REMOTE_MEMORY_PATH)
+    assert out["status"] == "OK"
+    assert trashed == [("file-1", {"trashed": True})]
+
+
+def test_delete_account_memory_falls_back_to_tombstone_overwrite_on_403(tmp_path, monkeypatch):
+    import json
+    import persistent_store
+
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper.sqlite3"))
+    monkeypatch.setenv("PAPER_TRADING_MEMORY_PATH", str(tmp_path / "paper_mem.json"))
+
+    remote_files: dict[str, bytes] = {}
+
+    class EditorOnlyDriveStore:
+        root_id = "root"
+        service = object()
+
+        def _find_child(self, parent, name, mime_type=None, service=None):
+            if mime_type == "application/vnd.google-apps.folder":
+                return {"id": f"dir-{name}"}
+            if paper.REMOTE_MEMORY_PATH in remote_files:
+                return {"id": "11F8twPjMuS0UySkOSlEmXAQ7LdzP65Ys"}
+            return None
+
+        def delete_file(self, remote_relative_path, *, missing_ok=True):
+            raise RuntimeError(
+                "<HttpError 403 when requesting files/11F8twPjMuS0UySkOSlEmXAQ7LdzP65Ys "
+                'returned "The user does not have sufficient permissions for this file." '
+                "insufficientFilePermissions>"
+            )
+
+        def upload_or_update(self, local_path, remote_relative_path, mime_type="application/json"):
+            remote_files[remote_relative_path] = local_path.read_bytes()
+            return {"status": "OK", "remote_path": remote_relative_path}
+
+    monkeypatch.setattr(persistent_store, "GoogleDriveStore", EditorOnlyDriveStore)
+    monkeypatch.setattr(persistent_store, "gdrive_config", lambda: {"configured": True})
+    monkeypatch.setattr(
+        paper,
+        "_download_drive_memory_payload",
+        lambda: (json.loads(remote_files[paper.REMOTE_MEMORY_PATH].decode("utf-8")), None)
+        if paper.REMOTE_MEMORY_PATH in remote_files
+        else (None, None),
+    )
+
+    paper.init_db()
+    paper.create_account(100_000, fee_bps=0, slippage_bps=0)
+    paper.place_order("SBIN", "BUY", 10, 100, paper.get_account(), segment="INTRADAY")
+    paper.sync_account_memory(sync_drive=True)
+    assert paper.REMOTE_MEMORY_PATH in remote_files
+
+    # 1. Leave uninitialized: overwrites remote file with wiped tombstone on 403.
+    res_uninit = paper.delete_account_memory(create_fresh=False, sync_drive=True)
+    assert res_uninit["drive_deleted"] is True
+    assert res_uninit["drive_wipe_method"] == "overwritten_tombstone"
+    assert res_uninit["drive_error"] is None
+    tombstone = json.loads(remote_files[paper.REMOTE_MEMORY_PATH].decode("utf-8"))
+    assert tombstone["wiped"] is True
+    assert tombstone["account"] is None
+
+    # Re-hydrating must NOT resurrect the deleted account from Drive.
+    hydrated = paper.hydrate_account_memory(force=True, sync_drive=True)
+    assert hydrated["hydrated"] is False
+    assert paper.get_account(hydrate=False) is None
+
+    # 2. Restart fresh: overwrites remote file with clean fresh account on 403.
+    res_fresh = paper.delete_account_memory(create_fresh=True, initial_cash=250_000.0, sync_drive=True)
+    assert res_fresh["drive_deleted"] is True
+    assert res_fresh["drive_error"] is None
+    fresh_remote = json.loads(remote_files[paper.REMOTE_MEMORY_PATH].decode("utf-8"))
+    assert fresh_remote["account"]["initial_cash"] == pytest.approx(250_000.0)
+    assert fresh_remote["fills"] == []
