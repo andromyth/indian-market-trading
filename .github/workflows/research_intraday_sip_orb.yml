@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Execution mode: phase0_audit or discover"
+        description: "Execution mode: phase0_audit, phase0_deep, or discover"
         required: false
-        default: "phase0_audit"
+        default: "phase0_deep"
       run_id:
         description: "Optional run_id (default: UTC timestamp)"
         required: false
@@ -52,7 +52,7 @@ jobs:
         id: run
         shell: bash
         env:
-          MODE: ${{ github.event.inputs.mode || 'phase0_audit' }}
+          MODE: ${{ github.event.inputs.mode || 'phase0_deep' }}
           INPUT_RUN_ID: ${{ github.event.inputs.run_id || '' }}
           UPLOAD_TO_DRIVE: ${{ github.event.inputs.upload_to_drive || 'true' }}
         run: |
@@ -145,6 +145,124 @@ jobs:
 
           meta_dir = drive_root / "research_meta"
           meta_dir.mkdir(parents=True, exist_ok=True)
+
+          # Phase 0 deep Drive inventory (fast metadata-only check, no 504-parquet download)
+          if mode == "phase0_deep":
+              deep = {}
+              # 1. KAGGLE_DATA_QUALITY_AUDIT.csv full summary
+              root_items = children(ROOT_ID)
+              kdqa = next((x for x in root_items if x["name"] == "KAGGLE_DATA_QUALITY_AUDIT.csv"), None)
+              if kdqa:
+                  rows = list(csv.DictReader(io.StringIO(read_bytes(kdqa["id"]).decode("utf-8", "replace"))))
+                  cats = {}
+                  tfs = {}
+                  eq_files = []
+                  for r in rows:
+                      c = r.get("category", "")
+                      t = r.get("timeframe", "")
+                      cats[c] = cats.get(c, 0) + 1
+                      tfs[t] = tfs.get(t, 0) + 1
+                      if c not in ("INDEX", "BOND", "VOLATILITY") or t == "5minute" and not r.get("file", "").startswith(("BHARATBOND", "NIFTY", "INDIA VIX")):
+                          eq_files.append({"file": r.get("file"), "instrument": r.get("instrument"), "category": c, "timeframe": t, "sessions": r.get("sessions"), "first_date": r.get("first_date"), "last_date": r.get("last_date")})
+                  deep["kaggle_quality_summary"] = {"total": len(rows), "categories": cats, "timeframes": tfs, "non_bond_index_sample": eq_files[:50], "non_bond_index_count": len(eq_files)}
+
+              # 2. List all files in Kaggle_5m_Equity_Source (check non-NIFTY/BOND prefixes)
+              kag_id = descend("Kaggle_5m_Equity_Source")
+              if kag_id:
+                  kag_all = children(kag_id)
+                  prefixes = sorted({x["name"].split("_")[0] for x in kag_all})
+                  non_nb = [x["name"] for x in kag_all if not x["name"].startswith(("BHARATBOND", "NIFTY", "INDIA VIX"))]
+                  deep["kaggle_folder"] = {"total_files": len(kag_all), "unique_prefixes_count": len(prefixes), "non_nifty_bond_files": non_nb[:100]}
+
+              # 3. Inspect raw/2018_2025, raw/2026, raw/2026_expansion, production_data/intraday_1m
+              def quick_list(rel_path: str, limit: int = 100):
+                  fid = descend(rel_path)
+                  if not fid:
+                      return {"exists": False}
+                  items = children(fid)
+                  return {"exists": True, "count": len(items), "sample": [{"name": x["name"], "is_folder": x["mimeType"] == FOLDER, "size": int(x.get("size") or 0)} for x in sorted(items, key=lambda r: r["name"])[:limit]]}
+
+              deep["raw_subdirs"] = {
+                  p: quick_list(p) for p in ("raw/2018_2025", "raw/2026", "raw/2026_expansion", "production_data/intraday_1m")
+              }
+              # Check first child inside production_data/intraday_1m if folder
+              i1m_id = descend("production_data/intraday_1m")
+              if i1m_id:
+                  i1m_items = children(i1m_id)
+                  sub = {}
+                  for it in sorted(i1m_items, key=lambda r: r["name"])[:5]:
+                      if it["mimeType"] == FOLDER:
+                          sub_c = children(it["id"])
+                          sub[it["name"]] = {"count": len(sub_c), "sample": [x["name"] for x in sorted(sub_c, key=lambda r: r["name"])[:10]]}
+                  deep["intraday_1m_nested"] = sub
+
+              # 4. Inspect olo_minute_archive manifests, FNO overlap, and actual timestamp column range
+              fno_id = descend("production_data/nse_official/fno")
+              fno_syms = set()
+              if fno_id:
+                  for it in children(fno_id):
+                      if it["name"] == "fno_daily_features_2024_2026.parquet":
+                          df_fno = pd.read_parquet(io.BytesIO(read_bytes(it["id"])))
+                          d_fno = pd.to_datetime(df_fno["date"], errors="coerce").dt.tz_localize(None)
+                          df_fno = df_fno.loc[d_fno < pd.Timestamp("2026-05-07")]
+                          fno_syms = set(df_fno["symbol"].astype(str).str.strip().str.upper().str.replace(".NS", "", regex=False))
+
+              min_rel = "production_data/nse_official/intraday_seed/olo_minute_archive"
+              min_id = descend(min_rel)
+              min_deep = {"exists": bool(min_id)}
+              if min_id:
+                  top_min = children(min_id)
+                  for mf in ("SEED_MANIFEST.json", "SEED_PARTITION_MANIFEST.json"):
+                      hit = next((x for x in top_min if x["name"] == mf), None)
+                      if hit:
+                          min_deep[mf] = json.loads(read_bytes(hit["id"]).decode("utf-8", "replace"))
+                  sym_dir = next((x for x in top_min if x["name"] == "symbols" and x["mimeType"] == FOLDER), None)
+                  if sym_dir:
+                      sym_children = children(sym_dir["id"])
+                      min_syms = {x["name"].split("=", 1)[1].strip().upper() for x in sym_children if x["name"].startswith("symbol=")}
+                      min_deep["symbols_count"] = len(min_syms)
+                      min_deep["fno_overlap_count"] = len(min_syms & fno_syms)
+                      min_deep["fno_missing_from_1m_count"] = len(fno_syms - min_syms)
+                      # Sample 5 FNO symbols (both in olo_5m and missing from olo_5m)
+                      by_sym_folder = {x["name"].split("=", 1)[1].strip().upper(): x for x in sym_children if x["name"].startswith("symbol=")}
+                      samples = []
+                      for sym in ("360ONE", "ABB", "ADANIENT", "HDFCBANK", "RELIANCE", "20MICRONS"):
+                          sf = by_sym_folder.get(sym)
+                          if not sf:
+                              samples.append({"symbol": sym, "present": False})
+                              continue
+                          files = [f for f in children(sf["id"]) if f["name"].endswith(".parquet")]
+                          if not files:
+                              samples.append({"symbol": sym, "present": True, "parquet": False})
+                              continue
+                          df_m = pd.read_parquet(io.BytesIO(read_bytes(files[0]["id"])))
+                          tcol = next((c for c in df_m.columns if str(c).lower() in ("timestamp", "datetime", "date")), None)
+                          ts = pd.to_datetime(df_m[tcol] if tcol else df_m.index, errors="coerce")
+                          ts = pd.DatetimeIndex(ts)
+                          ts = ts.tz_localize("Asia/Kolkata") if ts.tz is None else ts.tz_convert("Asia/Kolkata")
+                          pre = ts[ts < pd.Timestamp("2026-05-07", tz="Asia/Kolkata")]
+                          samples.append({
+                              "symbol": sym, "present": True, "rows_total": int(len(df_m)),
+                              "rows_pre_cutoff": int(len(pre)),
+                              "min_pre": str(pre.min()) if len(pre) else None,
+                              "max_pre": str(pre.max()) if len(pre) else None,
+                              "sessions_pre": int(pre.normalize().nunique()) if len(pre) else 0,
+                              "sources": df_m["source"].value_counts().to_dict() if "source" in df_m.columns else None,
+                          })
+                      min_deep["fno_samples"] = samples
+              deep["olo_minute_archive"] = min_deep
+
+              # 5. Also inspect olo_5m_archive/backfill_manifest.json top-level keys (excluding huge symbols list)
+              arch_base = descend("production_data/nse_official/intraday_seed/olo_5m_archive")
+              if arch_base:
+                  bm = next((x for x in children(arch_base) if x["name"] == "backfill_manifest.json"), None)
+                  if bm:
+                      bdata = json.loads(read_bytes(bm["id"]).decode("utf-8", "replace"))
+                      deep["olo_5m_backfill_manifest"] = {k: v for k, v in bdata.items() if k != "symbols"}
+
+              (Path("/tmp/sip_orb_outputs") / "phase0_deep_inventory.json").write_text(json.dumps(deep, indent=2))
+              print("PHASE0_DEEP_DONE", flush=True)
+              sys.exit(0)
 
           # Phase 0 Drive inventory (read-only)
           if mode == "phase0_audit":
@@ -301,7 +419,9 @@ jobs:
                       print(f"  downloaded {done}/{len(tasks)}", flush=True)
           PY
 
-          if [ "$MODE" = "phase0_audit" ]; then
+          if [ "$MODE" = "phase0_deep" ]; then
+            ls -lh "$OUT_DIR"
+          elif [ "$MODE" = "phase0_audit" ]; then
             python -u scripts/audit_sip_orb_inventory.py \
               --drive-root "$DRIVE_ROOT" \
               --output-dir "$OUT_DIR"
@@ -313,6 +433,6 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: intraday-sip-orb-${{ github.event.inputs.mode || 'phase0_audit' }}-${{ steps.run.outputs.run_id }}
+          name: intraday-sip-orb-${{ github.event.inputs.mode || 'phase0_deep' }}-${{ steps.run.outputs.run_id }}
           path: /tmp/sip_orb_outputs
           retention-days: 30
