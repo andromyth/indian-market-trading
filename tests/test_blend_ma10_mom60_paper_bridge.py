@@ -44,6 +44,12 @@ def test_plan_and_execute_sell_first_basket_rebalance(tmp_path, monkeypatch):
     assert res1["failed_count"] == 0
     assert res1["total_charges_inr"] > 0
 
+    # Immediate re-plan with unchanged weights must not churn tiny 1-share fee drift
+    orders_noop, summary_noop = plan_basket_paper_orders(t1, reserve_pct=0.015)
+    assert orders_noop.empty
+    assert summary_noop["sell_count"] == 0
+    assert summary_noop["buy_count"] == 0
+
     # Rotate out of BBB into CCC + skip DDD due to circuit lock
     t2 = pd.DataFrame(
         {

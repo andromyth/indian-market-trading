@@ -48,6 +48,7 @@ def plan_basket_paper_orders(
     reserve_pct: float = 0.015,
     skip_circuit_locked: bool = True,
     min_trade_notional_inr: float = 100.0,
+    min_trade_delta_wt: float = 0.0025,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Compute SELL-first whole-share orders to align paper DELIVERY book with `targets_df`."""
     paper_trading.init_db()
@@ -94,7 +95,12 @@ def plan_basket_paper_orders(
         side = "BUY" if delta_qty > 0 else "SELL"
         qty = abs(delta_qty)
         is_full_exit = tgt is None and cur_qty > 0
-        if not is_full_exit and qty * ref_px < min_trade_notional_inr:
+        is_reweight = cur_qty > 0 and tgt is not None
+        cur_wt = (cur_qty * ref_px) / deployable_equity if deployable_equity > 0 else 0.0
+        if not is_full_exit and (
+            qty * ref_px < min_trade_notional_inr
+            or (is_reweight and abs(tgt_wt - cur_wt) < min_trade_delta_wt)
+        ):
             continue
 
         circuit_locked = bool(tgt.get("is_circuit_locked", False)) if tgt is not None else False
