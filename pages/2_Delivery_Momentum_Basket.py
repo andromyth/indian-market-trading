@@ -18,6 +18,7 @@ from blend_ma10_mom60_paper_bridge import (
     execute_basket_paper_orders,
     plan_basket_paper_orders,
 )
+import paper_trading
 from generate_blend_ma10_mom60_targets import (
     DEFAULT_STATE_PATH,
     REMOTE_NSE_OFFICIAL,
@@ -214,40 +215,51 @@ with tab_paper:
     p_col1, p_col2 = st.columns(2)
     reserve_pct = p_col1.slider("Cash Fee Reserve (%)", min_value=0.5, max_value=5.0, value=1.5, step=0.25) / 100.0
     skip_circuit = p_col2.checkbox("Skip circuit-locked symbols (`high <= low`)", value=True)
-    try:
-        planned_df, plan_summary = plan_basket_paper_orders(
-            targets_df,
-            reserve_pct=reserve_pct,
-            skip_circuit_locked=skip_circuit,
+    paper_trading.init_db()
+    paper_account = paper_trading.get_account()
+    if paper_account is None:
+        st.info(
+            "No local/Drive paper-trading account exists yet. Initialize one below using your chosen sidebar capital "
+            f"(₹{capital_inr:,.0f} Delivery + ₹5,000 Intraday reserve), or open the **Paper Trading** page."
         )
-        m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Delivery Equity", f"₹{plan_summary.get('delivery_equity_before', 0.0):,.0f}")
-        m2.metric("Cash Before", f"₹{plan_summary.get('delivery_cash_before', 0.0):,.0f}")
-        m3.metric("Planned Orders (S/B)", f"{plan_summary.get('sell_count', 0)} / {plan_summary.get('buy_count', 0)}")
-        m4.metric("Est. Statutory Fees", f"₹{plan_summary.get('est_total_charges_inr', 0.0):,.2f}")
-        m5.metric("Projected Cash After", f"₹{plan_summary.get('projected_cash_after', 0.0):,.0f}")
-
-        if planned_df.empty:
-            st.success("Delivery paper book is already aligned with the latest Top-50 target weights (or book equity is too small for whole shares).")
-        else:
-            st.dataframe(planned_df, use_container_width=True, hide_index=True)
-            confirm_exec = st.checkbox(
-                f"Confirm booking {plan_summary.get('sell_count', 0)} SELL + {plan_summary.get('buy_count', 0)} BUY orders into the DELIVERY paper ledger",
-                value=False,
+        if st.button(f"Initialize Paper Trading Account (₹{capital_inr:,.0f} Delivery)"):
+            paper_trading.create_account(initial_cash=capital_inr + 5_000.0)
+            st.rerun()
+    else:
+        try:
+            planned_df, plan_summary = plan_basket_paper_orders(
+                targets_df,
+                reserve_pct=reserve_pct,
+                skip_circuit_locked=skip_circuit,
             )
-            if st.button("Execute SELL -> BUY Basket in Delivery Paper Book", disabled=not confirm_exec, type="primary"):
-                exec_res = execute_basket_paper_orders(planned_df, targets_df, signal_date=sig_date_str)
-                if exec_res["failed_count"] == 0:
-                    st.success(
-                        f"Booked {exec_res['filled_count']} fills in DELIVERY book "
-                        f"(charges ₹{exec_res['total_charges_inr']:,.2f} | ending cash ₹{exec_res['delivery_cash_after']:,.2f})."
-                    )
-                else:
-                    st.warning(
-                        f"Booked {exec_res['filled_count']} fills, {exec_res['failed_count']} failed: {exec_res['errors'][:3]}"
-                    )
-    except Exception as exc:
-        st.error(f"Unable to load Delivery paper book: {exc}")
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("Delivery Equity", f"₹{plan_summary.get('delivery_equity_before', 0.0):,.0f}")
+            m2.metric("Cash Before", f"₹{plan_summary.get('delivery_cash_before', 0.0):,.0f}")
+            m3.metric("Planned Orders (S/B)", f"{plan_summary.get('sell_count', 0)} / {plan_summary.get('buy_count', 0)}")
+            m4.metric("Est. Statutory Fees", f"₹{plan_summary.get('est_total_charges_inr', 0.0):,.2f}")
+            m5.metric("Projected Cash After", f"₹{plan_summary.get('projected_cash_after', 0.0):,.0f}")
+
+            if planned_df.empty:
+                st.success("Delivery paper book is already aligned with the latest Top-50 target weights (or book equity is too small for whole shares).")
+            else:
+                st.dataframe(planned_df, use_container_width=True, hide_index=True)
+                confirm_exec = st.checkbox(
+                    f"Confirm booking {plan_summary.get('sell_count', 0)} SELL + {plan_summary.get('buy_count', 0)} BUY orders into the DELIVERY paper ledger",
+                    value=False,
+                )
+                if st.button("Execute SELL -> BUY Basket in Delivery Paper Book", disabled=not confirm_exec, type="primary"):
+                    exec_res = execute_basket_paper_orders(planned_df, targets_df, signal_date=sig_date_str)
+                    if exec_res["failed_count"] == 0:
+                        st.success(
+                            f"Booked {exec_res['filled_count']} fills in DELIVERY book "
+                            f"(charges ₹{exec_res['total_charges_inr']:,.2f} | ending cash ₹{exec_res['delivery_cash_after']:,.2f})."
+                        )
+                    else:
+                        st.warning(
+                            f"Booked {exec_res['filled_count']} fills, {exec_res['failed_count']} failed: {exec_res['errors'][:3]}"
+                        )
+        except Exception as exc:
+            st.error(f"Unable to load Delivery paper book: {exc}")
 
 with tab_health:
     if not health:
@@ -298,7 +310,7 @@ with tab_health:
 
 with tab_bench:
     st.markdown(
-        """
+        r"""
         **Research Sample (`2016-01-01` .. `2026-05-06`, net of 35 bps RT, `open_t1 -> open_{t+1+h}`):**
         - `h=10d`: **37.66% CAGR** (Univ `18.39%`, Nifty `12.36%`), **Sharpe 1.51**, **Sortino 2.50**, **MaxDD -32.3%**, **$\text{IR}_{\text{Nifty}}$ 1.22**
         - `h=20d`: **34.97% CAGR** (Univ `17.95%`, Nifty `12.58%`), **Sharpe 1.34**, **Sortino 2.27**, **MaxDD -31.7%**, **$\text{IR}_{\text{Nifty}}$ 1.21**
