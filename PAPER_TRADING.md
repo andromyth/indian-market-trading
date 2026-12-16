@@ -38,6 +38,8 @@ Brokerage is an editable estimate and is not asserted to match a particular brok
 
 ## Ledger, Daily History Consolidation, and Account Memory
 
+For the permanent-memory layout, backup/restore/verify commands, Google Drive setup and the public-repository privacy rules, see [`PAPER_TRADING_MEMORY.md`](PAPER_TRADING_MEMORY.md).
+
 The account, settings, immutable simulated fills, and consolidated daily balance & P&L snapshots (`paper_daily_history`) are stored in SQLite, independently of the production prediction and actuals ledgers. Each fill has a `segment` tag (`INTRADAY`, `DELIVERY`, or `LEGACY`). A schema-only migration adds that tag to an existing database; previous untagged rows receive `LEGACY` and remain intact, and unrecorded fill dates are automatically backfilled into daily history.
 
 Every IST trading day's consolidated opening balance, ending cash, long market value, short liability, net equity (ending balance), daily/cumulative realised P&L, unrealised P&L, daily/total P&L, turnover, and charges are tracked both per book (`INTRADAY`, `DELIVERY`, `LEGACY`) and `COMBINED`. Whenever a paper trade is executed or the paper trading desk/memory is fetched (`get_account_memory`, `get_daily_history`, `consolidate_daily_history`, or opening the Paper Trading UI), today's daily consolidation is updated and saved to a portable JSON memory snapshot (`data/paper_trading_memory.json` by default, or `PAPER_TRADING_MEMORY_PATH`).
