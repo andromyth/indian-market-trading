@@ -23,7 +23,9 @@ import streamlit as st
 
 from ui_charts import (
     build_daily_history_chart,
+    build_delivery_basket_holdings_chart,
     build_delivery_candlestick_forecast_chart,
+    build_delivery_vs_universe_chart,
     build_intraday_price_chart,
     build_portfolio_allocation_chart,
     build_realised_equity_curve_chart,
@@ -2502,6 +2504,18 @@ def _st_fragment_with_direct_call(func):
 # mutations rerun only this desk via ``st.rerun(scope="fragment")``. The
 # compatibility wrapper applies st.fragment during real Streamlit runs.
 @_st_fragment_with_direct_call
+@st.cache_data(ttl=120, show_spinner=False)
+def _cached_delivery_strategy_context(refresh_revision: int = 0) -> dict:
+    """Load latest blend_ma10_mom60 targets, health summary, and state cleanly."""
+    del refresh_revision
+    try:
+        from blend_ma10_mom60_paper_bridge import load_delivery_strategy_context
+
+        return load_delivery_strategy_context()
+    except Exception:
+        return {"targets_df": pd.DataFrame(), "health": {}, "state": {}, "signal_date": "", "source": "Unavailable"}
+
+
 def render_paper_trading(
     snapshot_loader,
     delivery_prediction_loader=None,
@@ -2599,7 +2613,7 @@ def render_paper_trading(
             format_func=lambda value: (
                 "⚡ Intraday · 5m Session-Close"
                 if value == "INTRADAY"
-                else "📦 Delivery · 7-Session OHLC"
+                else "📦 Delivery · blend_ma10_mom60 Top-50"
             ),
         ) or "INTRADAY"
     with refresh_col:
@@ -2611,6 +2625,12 @@ def render_paper_trading(
             st.session_state.pop("paper_memory_last_sync_sig", None)
             st.rerun(scope="fragment")
     revision = int(st.session_state.get("paper_refresh_revision", 0))
+    delivery_ctx = _cached_delivery_strategy_context(revision)
+    delivery_targets_df = delivery_ctx.get("targets_df")
+    if not isinstance(delivery_targets_df, pd.DataFrame):
+        delivery_targets_df = pd.DataFrame()
+    delivery_health = delivery_ctx.get("health") or {}
+    delivery_signal_date = str(delivery_ctx.get("signal_date") or "")
 
     # Resolve symbol & fetch current snapshot / forecast early so Top KPI Strip and Order Ticket share live marks.
     symbol_input_raw = str(st.session_state.get("paper_symbol_input") or "SBIN")
@@ -2638,25 +2658,50 @@ def render_paper_trading(
     if segment == "INTRADAY":
         selected_prediction, prediction_status, prediction_unavailable_reason = _session_close_prediction(snapshot)
     else:
+        basket_row = None
+        if not delivery_targets_df.empty and symbol and "symbol" in delivery_targets_df.columns:
+            hit = delivery_targets_df[
+                delivery_targets_df["symbol"].astype(str).str.strip().str.upper() == symbol
+            ]
+            if not hit.empty:
+                basket_row = hit.iloc[0].to_dict()
+
         delivery_rows = delivery_forecast.get("forecasts", []) or []
-        selected_prediction = {
-            "signal": "7-SESSION OHLC" if delivery_forecast.get("status") == "CALCULATED" and delivery_rows else "UNAVAILABLE",
-            "probability_up": None,
-            "expected_return": None,
-            "predicted_price": _finite_or_none(delivery_rows[-1].get("close")) if delivery_rows else None,
-            "model_version": delivery_forecast.get("model") or "7-session daily OHLC model",
-            "decision_timestamp": delivery_forecast.get("as_of_date") or "",
-            "reason": delivery_forecast.get("reason") or "",
-        }
-        prediction_status = str(delivery_forecast.get("status") or "UNAVAILABLE").upper()
-        prediction_unavailable_reason = (
-            delivery_forecast.get("reason")
-            or f"Seven-session OHLC forecast status: {prediction_status}."
-        )
+        if basket_row is not None:
+            selected_prediction = {
+                "signal": f"TOP-50 RANK #{int(basket_row['rank'])}" if pd.notna(basket_row.get("rank")) else "TOP-50 BUY",
+                "probability_up": _finite_or_none(basket_row.get("blend_ma10_mom60")),
+                "expected_return": _finite_or_none(basket_row.get("ret_60")),
+                "predicted_price": _finite_or_none(basket_row.get("close")),
+                "model_version": "blend_ma10_mom60_top50_v1",
+                "decision_timestamp": delivery_signal_date,
+                "reason": "",
+            }
+            prediction_status = "BASKET_MEMBER"
+            prediction_unavailable_reason = ""
+        else:
+            selected_prediction = {
+                "signal": "7-SESSION OHLC" if delivery_forecast.get("status") == "CALCULATED" and delivery_rows else "OUTSIDE TOP-50",
+                "probability_up": None,
+                "expected_return": None,
+                "predicted_price": _finite_or_none(delivery_rows[-1].get("close")) if delivery_rows else None,
+                "model_version": delivery_forecast.get("model") or "blend_ma10_mom60_top50_v1",
+                "decision_timestamp": delivery_signal_date or delivery_forecast.get("as_of_date") or "",
+                "reason": delivery_forecast.get("reason") or "",
+            }
+            prediction_status = str(delivery_forecast.get("status") or "OUTSIDE_BASKET").upper()
+            prediction_unavailable_reason = (
+                delivery_forecast.get("reason")
+                or f"{symbol or 'Symbol'} is not in the current blend_ma10_mom60 Top-50 Delivery basket."
+            )
 
     # Load existing fills & mark-to-market book summary for the Top Margin & P&L Strip
     fills = list_fills()
     market_prices = _fetch_live_market_marks(fills, snapshot, snapshot_loader, revision)
+    if not delivery_targets_df.empty:
+        from blend_ma10_mom60_paper_bridge import enrich_delivery_marks_from_targets
+
+        market_prices = enrich_delivery_marks_from_targets(market_prices, delivery_targets_df)
     segment_capitals = _segment_capitals_from_account(account)
     segment_margins = _segment_margins_from_account(account)
     active_leverage = float(segment_margins[segment])
@@ -2983,7 +3028,7 @@ def render_paper_trading(
               <div style="text-align:right;">
                 <div class="terminal-label">Active Strategy Book</div>
                 <div style="font-weight:750;color:#0f172a;">{html.escape(segment)}</div>
-                <div class="terminal-sub">{'5m Session-Close Model' if segment == 'INTRADAY' else '7-Session Daily OHLC Model'}</div>
+                <div class="terminal-sub">{'5m Session-Close Model' if segment == 'INTRADAY' else 'blend_ma10_mom60 Top-50 Delivery Momentum'}</div>
               </div>
             </div>
             """,
@@ -3058,43 +3103,96 @@ def render_paper_trading(
                 if slot_predictions:
                     render_slot_predictions_table(slot_predictions, symbol)
         else:
+            health_status = str(delivery_health.get("status") or "UNKNOWN")
+            p_live = (delivery_health.get("performance") or {}).get("since_inception") or {}
+            ic_live = ((delivery_health.get("ic_10d_fwd") or {}).get("blend_ma10_mom60") or {}).get("since_inception") or {}
+            deliv_state = delivery_ctx.get("state") or {}
+            last_reb = str(deliv_state.get("last_rebalance_date") or delivery_signal_date or "N/A")
+
+            # Live blend_ma10_mom60 Top-50 Delivery Momentum Status Card
+            if delivery_targets_df.empty and not delivery_health:
+                st.info("Latest `blend_ma10_mom60` Delivery basket & health files are not cached locally/in Drive yet.")
+            else:
+                st.markdown(
+                    f"""
+                    <div class="terminal-card {'terminal-card-pos' if health_status == 'HEALTHY' else 'terminal-card-info'}">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:.65rem;flex-wrap:wrap;">
+                        <div>
+                          <span class="terminal-label" style="margin:0;">Active Delivery Strategy · blend_ma10_mom60 Top-50 (10d Cadence)</span>
+                          <div style="font-weight:750;color:#0f172a;margin-top:.2rem;">
+                            Signal <code>{html.escape(delivery_signal_date or 'N/A')}</code> · Last Rebalance <code>{html.escape(last_reb)}</code>
+                          </div>
+                        </div>
+                        <span class="pill {'pill-buy' if health_status == 'HEALTHY' else 'pill-hold'}">{html.escape(health_status)}</span>
+                      </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                dc1, dc2, dc3, dc4 = st.columns(4)
+                dc1.metric(
+                    "Model Live Return",
+                    f"{p_live.get('net_ret_pct', '—')}%" if p_live.get("net_ret_pct") is not None else "—",
+                    f"{p_live.get('excess_ret_pct'):+}% vs Univ" if p_live.get("excess_ret_pct") is not None else None,
+                )
+                dc2.metric("Model Sharpe", f"{p_live.get('ann_sharpe', '—')}")
+                dc3.metric("Current / Max DD", f"{p_live.get('current_dd_pct', '—')}% / {p_live.get('max_dd_pct', '—')}%")
+                dc4.metric("Live 10d IC", f"{ic_live.get('mean_ic', '—')}", f"t={ic_live.get('t_stat', '—')}")
+
+                if not delivery_targets_df.empty and symbol and "symbol" in delivery_targets_df.columns:
+                    sym_hit = delivery_targets_df[
+                        delivery_targets_df["symbol"].astype(str).str.strip().str.upper() == symbol
+                    ]
+                    if not sym_hit.empty:
+                        sr = sym_hit.iloc[0]
+                        st.success(
+                            f"**{symbol}** is Rank **#{int(sr['rank'])}** in the Top-50 Delivery Basket · "
+                            f"Target Wt **{float(sr['target_weight']) * 100:.2f}%** · "
+                            f"10d Deliv MA **{float(sr['deliv_ma10']):.1f}%** · "
+                            f"60d Return **{float(sr['ret_60']) * 100:+.1f}%** · "
+                            f"Score **{float(sr['blend_ma10_mom60']):.4f}**"
+                        )
+                    else:
+                        st.caption(f"`{symbol}` is outside the current Top-50 `blend_ma10_mom60` Delivery basket ({delivery_signal_date}).")
+
             forecasts = delivery_forecast.get("forecasts", []) or []
             target_dates = delivery_forecast.get("target_sessions", []) or []
-            if prediction_status == "CALCULATED" and forecasts:
-                if daily_history_loader is not None and symbol:
-                    try:
-                        daily_hist = daily_history_loader(f"{symbol}.NS", revision)
-                    except Exception:
-                        daily_hist = pd.DataFrame()
-                    candle_fig = build_delivery_candlestick_forecast_chart(daily_hist, delivery_forecast)
-                    if candle_fig is not None:
-                        st.altair_chart(candle_fig, width="stretch")
-                rows = []
-                for index, item in enumerate(forecasts):
-                    skill = _finite_or_none(item.get("mean_mae_skill_vs_median"))
-                    rows.append({
-                        "Horizon": f"+{int(item.get('horizon', index + 1))}d",
-                        "Session": target_dates[index] if index < len(target_dates) else "—",
-                        "Open": _finite_or_none(item.get("open")),
-                        "High": _finite_or_none(item.get("high")),
-                        "Low": _finite_or_none(item.get("low")),
-                        "Close": _finite_or_none(item.get("close")),
-                        "Skill (%)": float(skill) * 100.0 if skill is not None else None,
-                    })
-                st.dataframe(
-                    pd.DataFrame(rows),
-                    use_container_width=True,
-                    hide_index=True,
-                    column_config={
-                        "Open": st.column_config.NumberColumn(format="₹%.2f"),
-                        "High": st.column_config.NumberColumn(format="₹%.2f"),
-                        "Low": st.column_config.NumberColumn(format="₹%.2f"),
-                        "Close": st.column_config.NumberColumn(format="₹%.2f"),
-                        "Skill (%)": st.column_config.NumberColumn(format="%+.1f%%"),
-                    },
-                )
-            else:
-                st.warning(f"7-session outlook unavailable: {prediction_unavailable_reason}")
+            with st.expander("Legacy Single-Stock 7-Session OHLC Outlook", expanded=False):
+                if prediction_status == "CALCULATED" and forecasts:
+                    if daily_history_loader is not None and symbol:
+                        try:
+                            daily_hist = daily_history_loader(f"{symbol}.NS", revision)
+                        except Exception:
+                            daily_hist = pd.DataFrame()
+                        candle_fig = build_delivery_candlestick_forecast_chart(daily_hist, delivery_forecast)
+                        if candle_fig is not None:
+                            st.altair_chart(candle_fig, width="stretch")
+                    rows = []
+                    for index, item in enumerate(forecasts):
+                        skill = _finite_or_none(item.get("mean_mae_skill_vs_median"))
+                        rows.append({
+                            "Horizon": f"+{int(item.get('horizon', index + 1))}d",
+                            "Session": target_dates[index] if index < len(target_dates) else "—",
+                            "Open": _finite_or_none(item.get("open")),
+                            "High": _finite_or_none(item.get("high")),
+                            "Low": _finite_or_none(item.get("low")),
+                            "Close": _finite_or_none(item.get("close")),
+                            "Skill (%)": float(skill) * 100.0 if skill is not None else None,
+                        })
+                    st.dataframe(
+                        pd.DataFrame(rows),
+                        use_container_width=True,
+                        hide_index=True,
+                        column_config={
+                            "Open": st.column_config.NumberColumn(format="₹%.2f"),
+                            "High": st.column_config.NumberColumn(format="₹%.2f"),
+                            "Low": st.column_config.NumberColumn(format="₹%.2f"),
+                            "Close": st.column_config.NumberColumn(format="₹%.2f"),
+                            "Skill (%)": st.column_config.NumberColumn(format="%+.1f%%"),
+                        },
+                    )
+                else:
+                    st.caption(f"7-session outlook unavailable: {prediction_unavailable_reason}")
 
         # Open Position Strip for Selected Symbol (with 1-click Square Off / Reverse)
         sym_pos = selected_book_state["positions"].get(symbol) if symbol else None
@@ -3371,9 +3469,11 @@ def render_paper_trading(
 
     # ---- Bottom Broker Workspace Tabs ----
     st.divider()
-    tab_positions, tab_history, tab_ledger, tab_watchlist, tab_settings = st.tabs(
+    delivery_book_state = state["segments"]["DELIVERY"]
+    tab_positions, tab_delivery, tab_history, tab_ledger, tab_watchlist, tab_settings = st.tabs(
         [
             f"Positions ({len(selected_book_state['positions'])})",
+            f"Delivery Strategy & Charts ({len(delivery_book_state['positions'])})",
             f"Daily History ({len(combined_daily_history)}d)",
             f"Order Book / Ledger ({len(fills)})",
             "Live Watchlist",
@@ -3416,13 +3516,21 @@ def render_paper_trading(
         else:
             st.info(f"No open positions in the {segment.title()} track.")
 
-        alloc_fig = build_portfolio_allocation_chart(selected_positions_df)
+        alloc_fig = (
+            build_delivery_basket_holdings_chart(selected_positions_df, targets_df=delivery_targets_df, top_n=20)
+            if segment == "DELIVERY"
+            else build_portfolio_allocation_chart(selected_positions_df)
+        )
         turn_fig = build_realised_equity_curve_chart(book_fills_only, selected_book_capital)
         if alloc_fig is not None or turn_fig is not None:
             g1, g2 = st.columns(2, gap="large")
             with g1:
                 if alloc_fig is not None:
-                    st.markdown("**Portfolio Exposure Split**")
+                    st.markdown(
+                        "**Delivery Top-20 Exposure vs Target Weight**"
+                        if segment == "DELIVERY"
+                        else "**Portfolio Exposure Split**"
+                    )
                     st.altair_chart(alloc_fig, width="stretch")
             with g2:
                 if turn_fig is not None:
@@ -3468,6 +3576,107 @@ def render_paper_trading(
                     if "(₹)" in col
                 },
             )
+
+    with tab_delivery:
+        deliv_cap = float(segment_capitals["DELIVERY"])
+        deliv_pnl = _money(float(delivery_book_state["realised_pnl"]) + float(delivery_book_state["unrealised_pnl"]))
+        deliv_ret_pct = (deliv_pnl / deliv_cap * 100.0) if deliv_cap > 0 else 0.0
+        deliv_only_history = get_daily_history(segment="DELIVERY", consolidate=False)
+        deliv_health_status = str(delivery_health.get("status") or "N/A")
+
+        d1, d2, d3, d4, d5 = st.columns(5)
+        d1.metric("Delivery Equity", f"₹{float(delivery_book_state['equity']):,.2f}", f"{deliv_ret_pct:+.2f}%")
+        d2.metric("Delivery Free Cash", f"₹{float(delivery_book_state['available_cash']):,.2f}")
+        d3.metric("Long Market Value", f"₹{float(delivery_book_state['long_market_value']):,.2f}")
+        d4.metric("Delivery Total P&L", f"₹{deliv_pnl:+,.2f}", f"Unrealised ₹{float(delivery_book_state['unrealised_pnl']):+,.2f}")
+        d5.metric(
+            "blend_ma10_mom60 Health",
+            deliv_health_status,
+            f"Signal {delivery_signal_date}" if delivery_signal_date else None,
+        )
+
+        # Build Delivery positions marked cleanly against official basket closes when live quotes are absent
+        deliv_rows_ui = []
+        deliv_total_val = max(float(delivery_book_state["long_market_value"]), 1.0)
+        tgt_lookup = (
+            delivery_targets_df.assign(_sym=delivery_targets_df["symbol"].astype(str).str.strip().str.upper())
+            .drop_duplicates("_sym")
+            .set_index("_sym")
+            .to_dict("index")
+            if not delivery_targets_df.empty and "symbol" in delivery_targets_df.columns
+            else {}
+        )
+        for dsym, pos in sorted(delivery_book_state["positions"].items()):
+            sqty = int(pos["quantity"])
+            qty = abs(sqty)
+            avg_c = float(pos["average_cost"])
+            mark_px = float(market_prices.get(dsym) or pos.get("mark_price") or avg_c)
+            mval = qty * mark_px
+            upnl = (mark_px - avg_c) * qty if sqty > 0 else (avg_c - mark_px) * qty
+            uret = (upnl / float(pos["cost_basis"]) * 100.0) if pos.get("cost_basis") else 0.0
+            act_wt = (mval / float(delivery_book_state["equity"]) * 100.0) if float(delivery_book_state["equity"]) > 0 else 0.0
+            tinfo = tgt_lookup.get(dsym.upper(), {})
+            tgt_wt = float(tinfo["target_weight"]) * 100.0 if tinfo.get("target_weight") is not None else 0.0
+            deliv_rows_ui.append(
+                {
+                    "Symbol": dsym,
+                    "Position": "LONG" if sqty > 0 else "SHORT",
+                    "Quantity": qty,
+                    "Average entry": round(avg_c, 2),
+                    "Mark price": round(mark_px, 2),
+                    "Long market value": round(mval, 2) if sqty > 0 else 0.0,
+                    "Short liability": round(mval, 2) if sqty < 0 else 0.0,
+                    "Actual Wt %": round(act_wt, 2),
+                    "Target Wt %": round(tgt_wt, 2),
+                    "Drift %": round(act_wt - tgt_wt, 2),
+                    "Rank": int(tinfo["rank"]) if pd.notna(tinfo.get("rank")) else None,
+                    "Deliv MA10": round(float(tinfo["deliv_ma10"]), 2) if pd.notna(tinfo.get("deliv_ma10")) else None,
+                    "60d Ret %": round(float(tinfo["ret_60"]) * 100.0, 2) if pd.notna(tinfo.get("ret_60")) else None,
+                    "Unrealised P&L": round(upnl, 2),
+                    "Unrealised return %": round(uret, 2),
+                }
+            )
+        deliv_positions_df = pd.DataFrame(deliv_rows_ui)
+
+        # Two separate Delivery-specific charts
+        ch_left, ch_right = st.columns(2, gap="large")
+        with ch_left:
+            st.markdown("**Delivery Book Equity & Daily P&L (Isolated)**")
+            deliv_eq_fig = build_daily_history_chart(deliv_only_history)
+            if deliv_eq_fig is not None:
+                st.altair_chart(deliv_eq_fig, width="stretch")
+            else:
+                st.info("No Delivery daily history consolidated yet.")
+        with ch_right:
+            st.markdown("**blend_ma10_mom60 Live Return vs Non-F&O Benchmark**")
+            deliv_bench_fig = build_delivery_vs_universe_chart(delivery_health)
+            if deliv_bench_fig is not None:
+                st.altair_chart(deliv_bench_fig, width="stretch")
+            else:
+                st.info("Strategy benchmark comparison chart awaits `blend_ma10_mom60_health_latest.json`.")
+
+        deliv_bar_fig = build_delivery_basket_holdings_chart(deliv_positions_df, targets_df=delivery_targets_df, top_n=25)
+        if deliv_bar_fig is not None:
+            st.markdown("**Delivery Top-25 Holdings Weight (%) vs Target (Diamond) & Unrealised Return**")
+            st.altair_chart(deliv_bar_fig, width="stretch")
+
+        if not deliv_positions_df.empty:
+            st.markdown("**Delivery Book Holdings vs `blend_ma10_mom60` Target Portfolio**")
+            st.dataframe(
+                deliv_positions_df.sort_values(["Actual Wt %", "Symbol"], ascending=[False, True]),
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Average entry": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Mark price": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Long market value": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Short liability": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Unrealised P&L": st.column_config.NumberColumn(format="₹%.2f"),
+                    "Unrealised return %": st.column_config.NumberColumn(format="%.2f%%"),
+                },
+            )
+        else:
+            st.info("No open Delivery positions yet. Use the **Delivery Momentum Basket** page to stage/book your Top-50 basket.")
 
     with tab_history:
         mem_col1, mem_col2 = st.columns([3.0, 1.0])

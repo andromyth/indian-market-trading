@@ -1168,6 +1168,146 @@ def render_slot_predictions_grid(slot_predictions: dict[str, Any], selected_symb
     )
 
 
+def build_delivery_basket_holdings_chart(
+    positions_df: pd.DataFrame | None,
+    targets_df: pd.DataFrame | None = None,
+    *,
+    top_n: int = 25,
+) -> alt.Chart | None:
+    """Horizontal bar chart of top DELIVERY positions with Unrealised Return & Target Weight ticks."""
+    if not isinstance(positions_df, pd.DataFrame) or positions_df.empty:
+        return None
+    work = positions_df.copy()
+    long_val = pd.to_numeric(work.get("Long market value"), errors="coerce").fillna(0.0)
+    short_val = pd.to_numeric(work.get("Short liability"), errors="coerce").fillna(0.0)
+    work["Exposure"] = long_val + short_val
+    work = work[work["Exposure"] > 0].copy()
+    if work.empty:
+        return None
+    total_exp = float(work["Exposure"].sum())
+    work["Actual Wt %"] = (work["Exposure"] / total_exp * 100.0) if total_exp > 0 else 0.0
+    work["Unrealised P&L"] = pd.to_numeric(work.get("Unrealised P&L"), errors="coerce").fillna(0.0)
+    work["Unrealised return %"] = pd.to_numeric(work.get("Unrealised return %"), errors="coerce").fillna(0.0)
+    work["P&L Status"] = np.where(
+        work["Unrealised P&L"] > 0.01,
+        "Gain",
+        np.where(work["Unrealised P&L"] < -0.01, "Loss", "Flat"),
+    )
+
+    if isinstance(targets_df, pd.DataFrame) and not targets_df.empty and {"symbol", "target_weight"}.issubset(targets_df.columns):
+        tmap = targets_df.copy()
+        tmap["Symbol"] = tmap["symbol"].astype(str).str.strip().str.upper()
+        tmap["Target Wt %"] = pd.to_numeric(tmap["target_weight"], errors="coerce") * 100.0
+        work["Symbol_key"] = work["Symbol"].astype(str).str.strip().str.upper()
+        work = work.merge(
+            tmap[["Symbol", "Target Wt %"]].drop_duplicates("Symbol"),
+            left_on="Symbol_key",
+            right_on="Symbol",
+            how="left",
+            suffixes=("", "_tgt"),
+        )
+        if "Symbol_tgt" in work.columns:
+            work = work.drop(columns=["Symbol_tgt"])
+    else:
+        work["Target Wt %"] = np.nan
+
+    top = work.sort_values("Exposure", ascending=False).head(max(1, int(top_n))).copy()
+    order = top["Symbol"].tolist()
+    height = max(240, 22 * len(top) + 40)
+
+    bars = (
+        alt.Chart(top)
+        .mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4)
+        .encode(
+            y=alt.Y("Symbol:N", sort=order, title=None),
+            x=alt.X("Actual Wt %:Q", title="Portfolio Exposure Weight (%)"),
+            color=alt.Color(
+                "P&L Status:N",
+                scale=alt.Scale(domain=["Gain", "Flat", "Loss"], range=["#10b981", "#64748b", "#ef4444"]),
+                legend=alt.Legend(orient="top", title=None),
+            ),
+            tooltip=[
+                alt.Tooltip("Symbol:N", title="Symbol"),
+                alt.Tooltip("Actual Wt %:Q", title="Actual Wt %", format=".2f"),
+                alt.Tooltip("Target Wt %:Q", title="Target Wt %", format=".2f"),
+                alt.Tooltip("Exposure:Q", title="Value (₹)", format=",.2f"),
+                alt.Tooltip("Unrealised P&L:Q", title="Unrealised P&L (₹)", format="+,.2f"),
+                alt.Tooltip("Unrealised return %:Q", title="Return %", format="+.2f"),
+            ],
+        )
+    )
+    layers: list[alt.Chart] = [bars]
+    if top["Target Wt %"].notna().any():
+        ticks = (
+            alt.Chart(top.dropna(subset=["Target Wt %"]))
+            .mark_point(shape="diamond", filled=True, size=64, color="#0f172a")
+            .encode(
+                y=alt.Y("Symbol:N", sort=order),
+                x=alt.X("Target Wt %:Q"),
+                tooltip=[
+                    alt.Tooltip("Symbol:N", title="Symbol"),
+                    alt.Tooltip("Target Wt %:Q", title="Target Wt %", format=".2f"),
+                ],
+            )
+        )
+        layers.append(ticks)
+
+    return (
+        alt.layer(*layers)
+        .properties(height=height)
+        .configure_axis(gridColor="#e2e8f0", gridOpacity=0.55, domainColor="#cbd5e1")
+        .configure_view(strokeWidth=0)
+    )
+
+
+def build_delivery_vs_universe_chart(health_report: dict[str, Any] | None) -> alt.Chart | None:
+    """Grouped bar chart comparing live blend_ma10_mom60 net return vs Non-F&O benchmark."""
+    if not isinstance(health_report, dict) or not health_report:
+        return None
+    perf = health_report.get("performance") or {}
+    rows: list[dict[str, Any]] = []
+    for label, key in (
+        ("1M (21d)", "trailing_1m_21d"),
+        ("3M (63d)", "trailing_3m_63d"),
+        (f"Since {health_report.get('inception_date', '2026-05-07')}", "since_inception"),
+    ):
+        w = perf.get(key) or {}
+        net_ret = pd.to_numeric(w.get("net_ret_pct"), errors="coerce")
+        univ_ret = pd.to_numeric(w.get("univ_ret_pct"), errors="coerce")
+        if pd.notna(net_ret):
+            rows.append({"Window": label, "Series": "blend_ma10_mom60 (Net %)", "Return %": float(net_ret)})
+        if pd.notna(univ_ret):
+            rows.append({"Window": label, "Series": "Non-F&O Equal-Wt Univ (%)", "Return %": float(univ_ret)})
+    if not rows:
+        return None
+    df = pd.DataFrame(rows)
+    return (
+        alt.Chart(df)
+        .mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
+        .encode(
+            x=alt.X("Window:N", sort=["1M (21d)", "3M (63d)", f"Since {health_report.get('inception_date', '2026-05-07')}"], title=None),
+            xOffset=alt.XOffset("Series:N"),
+            y=alt.Y("Return %:Q", title="Return (%)"),
+            color=alt.Color(
+                "Series:N",
+                scale=alt.Scale(
+                    domain=["blend_ma10_mom60 (Net %)", "Non-F&O Equal-Wt Univ (%)"],
+                    range=["#0f766e", "#94a3b8"],
+                ),
+                legend=alt.Legend(orient="top", title=None),
+            ),
+            tooltip=[
+                alt.Tooltip("Window:N", title="Window"),
+                alt.Tooltip("Series:N", title="Portfolio"),
+                alt.Tooltip("Return %:Q", title="Return (%)", format="+.2f"),
+            ],
+        )
+        .properties(height=230)
+        .configure_axis(gridColor="#e2e8f0", gridOpacity=0.55, domainColor="#cbd5e1")
+        .configure_view(strokeWidth=0)
+    )
+
+
 def render_slot_predictions_table(slot_predictions: dict[str, Any], selected_symbol: str) -> None:
     """Backward-compatible combined renderer used by the paper-trading view."""
     render_slot_predictions_head(slot_predictions, selected_symbol)

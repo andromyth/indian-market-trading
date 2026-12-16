@@ -1,12 +1,104 @@
 """Bridge between blend_ma10_mom60 target baskets and the paper_trading DELIVERY book."""
 from __future__ import annotations
 
+import io
+import json
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from nse_corporate_actions_layer import DEFAULT_CACHE_DIR
 import paper_trading
+
+REMOTE_NSE_OFFICIAL = "production_data/nse_official"
+FOLDER_MIME = "application/vnd.google-apps.folder"
+
+
+def _read_drive_bytes(filename: str) -> bytes | None:
+    try:
+        from persistent_store import GoogleDriveStore, gdrive_config
+
+        if not gdrive_config().get("configured"):
+            return None
+        store = GoogleDriveStore()
+        parent = store.root_id
+        for part in REMOTE_NSE_OFFICIAL.split("/"):
+            hit = store._find_child(parent, part, FOLDER_MIME)
+            if not hit:
+                return None
+            parent = hit["id"]
+        item = store._find_child(parent, filename)
+        if not item:
+            return None
+        raw = store.service.files().get_media(fileId=item["id"]).execute()
+        return raw.read() if hasattr(raw, "read") else bytes(raw)
+    except Exception:
+        return None
+
+
+def load_delivery_strategy_context(cache_dir: Path = DEFAULT_CACHE_DIR) -> dict[str, Any]:
+    """Load latest blend_ma10_mom60 targets, health report, and portfolio state."""
+    targets_name = "targets_blend_ma10_mom60_latest.csv"
+    health_name = "blend_ma10_mom60_health_latest.json"
+    state_name = "blend_ma10_mom60_portfolio_state.json"
+
+    sources: list[str] = []
+    targets_df = pd.DataFrame()
+    t_local = cache_dir / targets_name
+    if t_local.exists() and t_local.stat().st_size > 0:
+        targets_df = pd.read_csv(t_local)
+        sources.append("Local cache")
+    else:
+        raw = _read_drive_bytes(targets_name)
+        if raw:
+            targets_df = pd.read_csv(io.BytesIO(raw))
+            sources.append("Google Drive")
+
+    def _load_json(name: str) -> dict[str, Any]:
+        p = cache_dir / name
+        if p.exists() and p.stat().st_size > 0:
+            return json.loads(p.read_text(encoding="utf-8"))
+        raw = _read_drive_bytes(name)
+        if raw:
+            return json.loads(raw.decode("utf-8"))
+        return {}
+
+    health = _load_json(health_name)
+    state = _load_json(state_name)
+    signal_date = ""
+    if not targets_df.empty and "date" in targets_df.columns:
+        signal_date = str(pd.to_datetime(targets_df["date"]).max().date())
+    elif health.get("as_of_date"):
+        signal_date = str(health["as_of_date"])
+    elif state.get("last_rebalance_date"):
+        signal_date = str(state["last_rebalance_date"])
+
+    return {
+        "targets_df": targets_df,
+        "health": health,
+        "state": state,
+        "signal_date": signal_date,
+        "source": sources[0] if sources else ("Google Drive" if health or state else "Unavailable"),
+    }
+
+
+def enrich_delivery_marks_from_targets(
+    market_prices: dict[str, float],
+    targets_df: pd.DataFrame | None,
+) -> dict[str, float]:
+    """Fill missing mark prices using latest blend_ma10_mom60 target closes without overwriting live marks."""
+    enriched = dict(market_prices or {})
+    if not isinstance(targets_df, pd.DataFrame) or targets_df.empty:
+        return enriched
+    if not {"symbol", "close"}.issubset(targets_df.columns):
+        return enriched
+    for sym, px in zip(targets_df["symbol"], targets_df["close"]):
+        norm = paper_trading.normalize_symbol(str(sym))
+        if norm and norm not in enriched and pd.notna(px) and float(px) > 0:
+            enriched[norm] = float(px)
+    return enriched
 
 
 def _extract_book_inputs(account: dict, market_prices: dict[str, float]) -> dict[str, Any]:

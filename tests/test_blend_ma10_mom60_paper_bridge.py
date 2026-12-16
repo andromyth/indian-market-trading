@@ -72,3 +72,35 @@ def test_plan_and_execute_sell_first_basket_rebalance(tmp_path, monkeypatch):
     assert res2["failed_count"] == 0
     assert res2["filled_count"] == summary2["sell_count"] + summary2["buy_count"]
     assert res2["delivery_cash_after"] > 0
+
+
+def test_delivery_context_loader_and_mark_enrichment(tmp_path):
+    import json
+    from blend_ma10_mom60_paper_bridge import (
+        enrich_delivery_marks_from_targets,
+        load_delivery_strategy_context,
+    )
+
+    targets = pd.DataFrame(
+        [
+            {"symbol": "AAA", "date": "2026-12-15", "close": 120.0, "target_weight": 0.5, "rank": 1},
+            {"symbol": "BBB", "date": "2026-12-15", "close": 220.0, "target_weight": 0.5, "rank": 2},
+        ]
+    )
+    targets.to_csv(tmp_path / "targets_blend_ma10_mom60_latest.csv", index=False)
+    (tmp_path / "blend_ma10_mom60_health_latest.json").write_text(
+        json.dumps({"status": "HEALTHY", "as_of_date": "2026-12-15"}), encoding="utf-8"
+    )
+    (tmp_path / "blend_ma10_mom60_portfolio_state.json").write_text(
+        json.dumps({"last_rebalance_date": "2026-12-15"}), encoding="utf-8"
+    )
+
+    ctx = load_delivery_strategy_context(cache_dir=tmp_path)
+    assert ctx["signal_date"] == "2026-12-15"
+    assert ctx["health"]["status"] == "HEALTHY"
+    assert len(ctx["targets_df"]) == 2
+
+    enriched = enrich_delivery_marks_from_targets({"AAA": 125.0}, ctx["targets_df"])
+    # Existing live mark for AAA must be preserved; missing BBB gets target close
+    assert enriched["AAA"] == 125.0
+    assert enriched["BBB"] == 220.0

@@ -472,3 +472,35 @@ def test_slot_head_and_grid_render_independently(monkeypatch):
     ui_charts.render_slot_predictions_grid({"status": "DRIVE_UNAVAILABLE"}, "SBIN")
     assert events == []
 
+
+def test_delivery_basket_and_benchmark_charts():
+    assert ui_charts.build_delivery_basket_holdings_chart(pd.DataFrame()) is None
+    pos_df = pd.DataFrame(
+        [
+            {"Symbol": "AAA", "Long market value": 500_000.0, "Short liability": 0.0, "Unrealised P&L": 10_000.0, "Unrealised return %": 2.0},
+            {"Symbol": "BBB", "Long market value": 400_000.0, "Short liability": 0.0, "Unrealised P&L": -5_000.0, "Unrealised return %": -1.2},
+        ]
+    )
+    tgt_df = pd.DataFrame(
+        [
+            {"symbol": "AAA", "target_weight": 0.55},
+            {"symbol": "BBB", "target_weight": 0.45},
+        ]
+    )
+    bar_fig = ui_charts.build_delivery_basket_holdings_chart(pos_df, targets_df=tgt_df, top_n=10)
+    assert bar_fig is not None and "layer" in bar_fig.to_dict()
+
+    assert ui_charts.build_delivery_vs_universe_chart({}) is None
+    bench_fig = ui_charts.build_delivery_vs_universe_chart(
+        {
+            "inception_date": "2026-05-07",
+            "performance": {
+                "trailing_1m_21d": {"net_ret_pct": -0.1, "univ_ret_pct": -1.19},
+                "trailing_3m_63d": {"net_ret_pct": -3.49, "univ_ret_pct": -4.02},
+                "since_inception": {"net_ret_pct": 13.24, "univ_ret_pct": 7.23},
+            },
+        }
+    )
+    assert bench_fig is not None and "mark" in bench_fig.to_dict()
+
+
