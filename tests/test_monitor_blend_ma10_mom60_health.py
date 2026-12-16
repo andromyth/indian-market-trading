@@ -68,6 +68,8 @@ def test_run_health_check_on_synthetic_panel(tmp_path):
                     "date": d,
                     "series": "EQ",
                     "open": open_p,
+                    "high": max(open_p, price),
+                    "low": min(open_p, price),
                     "close": price,
                     "adj_open": open_p,
                     "adj_close": price,

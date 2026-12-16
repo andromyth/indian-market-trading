@@ -112,10 +112,13 @@ def build_trade_blotter(
     *,
     capital_inr: float,
     min_trade_delta_wt: float = 0.0025,
+    upcoming_ca_map: dict[str, str] | None = None,
+    adv_warn_pct: float = 5.0,
 ) -> pd.DataFrame:
-    """Compute BUY/SELL/REWEIGHT/HOLD orders from current_weights to target_df."""
+    """Compute BUY/SELL/REWEIGHT/HOLD orders with SELL-first sequencing and pre-trade guards."""
     target_map = target_df.set_index("security_uid").to_dict("index")
     all_uids = sorted(set(current_weights.keys()) | set(target_map.keys()))
+    ca_map = upcoming_ca_map or {}
 
     rows = []
     for uid in all_uids:
@@ -127,12 +130,16 @@ def build_trade_blotter(
 
         if cur_w == 0.0 and tgt_w > 0.0:
             action = "BUY"
+            exec_seq = "4_BUY_NEW"
         elif cur_w > 0.0 and tgt_w == 0.0:
             action = "SELL"
+            exec_seq = "1_SELL_EXIT"
         elif abs(delta_w) >= min_trade_delta_wt:
             action = "REWEIGHT"
+            exec_seq = "2_SELL_TRIM" if delta_w < 0 else "3_BUY_ADD"
         else:
             action = "HOLD"
+            exec_seq = "9_HOLD"
 
         ref = tgt_info if tgt_info is not None else cur_info
         symbol = str(ref.get("symbol", uid.split("_", 1)[-1]))
@@ -145,12 +152,24 @@ def build_trade_blotter(
             if np.isfinite(adv_inr) and adv_inr > 0
             else np.nan
         )
+        circuit_locked = bool(tgt_info.get("is_circuit_locked", False)) if tgt_info else bool(cur_info.get("is_circuit_locked", False))
+        ca_note = ca_map.get(uid) or ca_map.get(symbol, "")
+
+        flags: list[str] = []
+        if action != "HOLD":
+            if circuit_locked:
+                flags.append("CIRCUIT_LOCK_RISK")
+            if np.isfinite(pct_of_adv) and pct_of_adv > adv_warn_pct:
+                flags.append(f"PCT_OF_ADV_GT_{adv_warn_pct:g}")
+        if ca_note:
+            flags.append(f"UPCOMING_CA({ca_note})")
 
         rows.append(
             {
                 "security_uid": uid,
                 "symbol": symbol,
                 "action": action,
+                "exec_sequence": exec_seq,
                 "rank": int(tgt_info["rank"]) if tgt_info is not None else np.nan,
                 "current_wt_%": round(cur_w * 100.0, 2),
                 "target_wt_%": round(tgt_w * 100.0, 2),
@@ -160,6 +179,8 @@ def build_trade_blotter(
                 "est_shares": est_shares,
                 "adv_cr": round(adv_inr / 1e7, 2) if np.isfinite(adv_inr) else np.nan,
                 "pct_of_adv": round(pct_of_adv, 2) if np.isfinite(pct_of_adv) else np.nan,
+                "is_circuit_locked": circuit_locked,
+                "pre_trade_flag": "; ".join(flags) if flags else "OK",
                 "deliv_ma10": round(float(tgt_info["deliv_ma10"]), 2) if tgt_info else np.nan,
                 "ret_60_%": round(float(tgt_info["ret_60"]) * 100.0, 2) if tgt_info else np.nan,
                 "score": round(float(tgt_info["blend_ma10_mom60"]), 4) if tgt_info else np.nan,
@@ -167,10 +188,35 @@ def build_trade_blotter(
         )
 
     blotter = pd.DataFrame(rows)
-    order_priority = {"SELL": 0, "BUY": 1, "REWEIGHT": 2, "HOLD": 3}
-    blotter["_ord"] = blotter["action"].map(order_priority)
-    blotter = blotter.sort_values(["_ord", "rank", "symbol"]).drop(columns=["_ord"]).reset_index(drop=True)
+    blotter = blotter.sort_values(["exec_sequence", "rank", "symbol"]).reset_index(drop=True)
     return blotter
+
+
+def _load_upcoming_ca_warnings(signal_date: pd.Timestamp, ca_path: Path = CA_FULL_PATH, horizon_days: int = 7) -> dict[str, str]:
+    """Return symbol -> summary string for corporate actions ex within `horizon_days` after `signal_date`."""
+    if not ca_path.exists() or ca_path.stat().st_size == 0:
+        return {}
+    try:
+        ca = pd.read_parquet(ca_path)
+    except Exception:
+        return {}
+    if ca.empty or "ex_date" not in ca.columns or "symbol" not in ca.columns:
+        return {}
+    ca = ca.copy()
+    ca["ex_dt"] = pd.to_datetime(ca["ex_date"], errors="coerce").dt.normalize()
+    lo = signal_date.normalize()
+    hi = lo + pd.Timedelta(days=horizon_days)
+    win = ca[(ca["ex_dt"] > lo) & (ca["ex_dt"] <= hi)].sort_values("ex_dt")
+    out: dict[str, str] = {}
+    for _, r in win.iterrows():
+        sym = str(r.get("symbol", "")).strip().upper()
+        if not sym or sym in out:
+            continue
+        subj = str(r.get("subject", "CA")).strip()
+        if len(subj) > 38:
+            subj = subj[:35] + "..."
+        out[sym] = f"{r['ex_dt'].date().isoformat()} {subj}"
+    return out
 
 
 def _drive_store_if_ready(*, require_write: bool = False):
@@ -470,6 +516,8 @@ def load_eligible_signal_panel(
             a.security_uid,
             a.symbol,
             a.date,
+            a.high,
+            a.low,
             a.close,
             a.adj_close,
             a.adv_20d_inr,
@@ -495,6 +543,9 @@ def load_eligible_signal_panel(
     con.close()
 
     df["date"] = pd.to_datetime(df["date"]).dt.normalize()
+    hi_px = pd.to_numeric(df["high"], errors="coerce") if "high" in df.columns else pd.Series(np.nan, index=df.index)
+    lo_px = pd.to_numeric(df["low"], errors="coerce") if "low" in df.columns else pd.Series(np.nan, index=df.index)
+    df["is_circuit_locked"] = (hi_px.gt(0) & lo_px.gt(0) & hi_px.le(lo_px)).fillna(False)
     g = df.groupby("security_uid", sort=False)
 
     step_clean = (
@@ -636,8 +687,17 @@ def main() -> None:
     target_df = select_top_n_with_hysteresis(day_df, list(current_holdings.keys()))
     target_df["target_weight"] = compute_inv_vol_weights(target_df["vol_20d"])
 
-    blotter = build_trade_blotter(target_df, current_holdings, capital_inr=args.capital)
+    upcoming_ca = _load_upcoming_ca_warnings(signal_date)
+    blotter = build_trade_blotter(
+        target_df,
+        current_holdings,
+        capital_inr=args.capital,
+        upcoming_ca_map=upcoming_ca,
+    )
     one_way_to = 0.5 * (blotter["delta_wt_%"].abs().sum() / 100.0)
+    sell_proceeds = float(-blotter.loc[blotter["notional_inr"] < 0, "notional_inr"].sum())
+    buy_notional = float(blotter.loc[blotter["notional_inr"] > 0, "notional_inr"].sum())
+    flagged_n = int((blotter["pre_trade_flag"] != "OK").sum())
 
     tag = signal_date.strftime("%Y%m%d")
     targets_csv = DEFAULT_CACHE_DIR / f"targets_blend_ma10_mom60_{tag}.csv"
@@ -657,9 +717,10 @@ def main() -> None:
     if sessions_elapsed is not None:
         print(f"Cadence check     : {sessions_elapsed}/{args.horizon} sessions since {last_reb_str} | due={cadence_due}")
     print(f"Action counts     : {blotter['action'].value_counts().to_dict()}")
+    print(f"Cash sequencing   : Sell proceeds INR {sell_proceeds:,.0f} -> Buy notional INR {buy_notional:,.0f} (Flagged orders: {flagged_n})")
     print(f"Saved targets CSV : {targets_csv}")
     print(f"Saved blotter CSV : {trades_csv}")
-    print("\n--- TOP-20 ACTIONABLE ORDERS (BY PRIORITY: SELL / BUY / REWEIGHT) ---")
+    print("\n--- TOP-20 ACTIONABLE ORDERS (SELLS FIRST -> BUYS) ---")
     print(blotter[blotter["action"] != "HOLD"].head(20).to_string(index=False))
 
     if args.commit_state and cadence_due:

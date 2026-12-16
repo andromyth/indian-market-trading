@@ -55,6 +55,8 @@ def test_build_trade_blotter_classifies_buy_sell_reweight_hold():
     blotter = build_trade_blotter(target_df, current, capital_inr=1_000_000.0, min_trade_delta_wt=0.0025)
     actions = dict(zip(blotter["security_uid"], blotter["action"]))
     assert actions == {"U1": "BUY", "U2": "HOLD", "U3": "REWEIGHT", "U4": "SELL"}
+    seqs = blotter[blotter["action"] != "HOLD"]["exec_sequence"].tolist()
+    assert seqs == ["1_SELL_EXIT", "2_SELL_TRIM", "4_BUY_NEW"]
 
 
 def test_normalize_udiff_cash_rows_filters_ine01_and_deduplicates():
@@ -98,6 +100,8 @@ def test_load_eligible_signal_panel_handles_missing_fno_hist(tmp_path):
                     "symbol": sym,
                     "date": d,
                     "series": "EQ",
+                    "high": 102.0 + i,
+                    "low": 98.0 + i,
                     "close": 100.0 + i,
                     "adj_close": 100.0 + i,
                     "adv_20d_inr": 50_000_000.0,
@@ -128,3 +132,30 @@ def test_load_eligible_signal_panel_handles_missing_fno_hist(tmp_path):
     )
     last_syms = set(elig[elig["date"] == dates[-1]]["symbol"])
     assert last_syms == {"AAA"}
+
+
+def test_pre_trade_guards_flag_circuit_adv_and_ca():
+    target_df = pd.DataFrame(
+        {
+            "security_uid": ["U1", "U2"],
+            "symbol": ["CIRC", "HIGHADV"],
+            "rank": [1, 2],
+            "close": [100.0, 100.0],
+            "adv_20d_inr": [25_000_000.0, 20_000_000.0],
+            "deliv_ma10": [65.0, 62.0],
+            "ret_60": [0.25, 0.20],
+            "blend_ma10_mom60": [0.95, 0.90],
+            "target_weight": [0.50, 0.50],
+            "is_circuit_locked": [True, False],
+        }
+    )
+    blotter = build_trade_blotter(
+        target_df,
+        {},
+        capital_inr=10_000_000.0,
+        upcoming_ca_map={"HIGHADV": "2026-12-20 Split"},
+    )
+    flags = dict(zip(blotter["symbol"], blotter["pre_trade_flag"]))
+    assert "CIRCUIT_LOCK_RISK" in flags["CIRC"]
+    assert "PCT_OF_ADV_GT_5" in flags["HIGHADV"]
+    assert "UPCOMING_CA(2026-12-20 Split)" in flags["HIGHADV"]

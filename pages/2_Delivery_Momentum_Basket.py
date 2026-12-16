@@ -14,6 +14,10 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from blend_ma10_mom60_paper_bridge import (
+    execute_basket_paper_orders,
+    plan_basket_paper_orders,
+)
 from generate_blend_ma10_mom60_targets import (
     DEFAULT_STATE_PATH,
     REMOTE_NSE_OFFICIAL,
@@ -158,8 +162,14 @@ c3.metric("Max Target Wt", f"{targets_df['target_weight'].max() * 100:.2f}%")
 c4.metric("1-Way Turnover", f"{one_way_to:.1f}%")
 c5.metric("Orders (S / B / R)", f"{sells} / {buys} / {rews}")
 
-tab_blotter, tab_targets, tab_health, tab_bench = st.tabs(
-    ["Rebalance Blotter", "Top-50 Target Holdings", "Live Health & Drawdown", "Validated Backtest & Holdout"]
+tab_blotter, tab_targets, tab_paper, tab_health, tab_bench = st.tabs(
+    [
+        "Rebalance Blotter",
+        "Top-50 Target Holdings",
+        "Paper Trading Execution",
+        "Live Health & Drawdown",
+        "Validated Backtest & Holdout",
+    ]
 )
 
 with tab_blotter:
@@ -167,6 +177,10 @@ with tab_blotter:
         st.info("Trade blotter not available.")
     else:
         view = scaled_trades[scaled_trades["action"].isin(action_filter)].copy()
+        if "pre_trade_flag" in view.columns:
+            flagged = view[view["pre_trade_flag"] != "OK"]
+            if not flagged.empty:
+                st.warning(f"{len(flagged)} order(s) have pre-trade execution flags (circuit / ADV / upcoming CA). Review `pre_trade_flag` before routing.")
         st.dataframe(view, use_container_width=True, hide_index=True)
         st.download_button(
             "Download Rebalance Blotter CSV",
@@ -184,7 +198,7 @@ with tab_targets:
     tview["deliv_ma10"] = tview["deliv_ma10"].round(2)
     tview["score"] = tview["blend_ma10_mom60"].round(4)
     cols = [
-        c for c in ("rank", "symbol", "was_held", "close", "target_wt_%", "target_inr", "adv_cr", "deliv_ma10", "ret_60_%", "score")
+        c for c in ("rank", "symbol", "was_held", "close", "target_wt_%", "target_inr", "adv_cr", "deliv_ma10", "ret_60_%", "score", "is_circuit_locked")
         if c in tview.columns
     ]
     st.dataframe(tview[cols], use_container_width=True, hide_index=True)
@@ -194,6 +208,46 @@ with tab_targets:
         file_name=f"targets_blend_ma10_mom60_{sig_date_str.replace('-', '')}.csv",
         mime="text/csv",
     )
+
+with tab_paper:
+    st.caption("Stages SELL -> BUY orders against your live **DELIVERY** paper-trading book with 2026 NSE delivery statutory charges (`0.1%` STT, `0.015%` stamp, GST & exchange fees).")
+    p_col1, p_col2 = st.columns(2)
+    reserve_pct = p_col1.slider("Cash Fee Reserve (%)", min_value=0.5, max_value=5.0, value=1.5, step=0.25) / 100.0
+    skip_circuit = p_col2.checkbox("Skip circuit-locked symbols (`high <= low`)", value=True)
+    try:
+        planned_df, plan_summary = plan_basket_paper_orders(
+            targets_df,
+            reserve_pct=reserve_pct,
+            skip_circuit_locked=skip_circuit,
+        )
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Delivery Equity", f"₹{plan_summary.get('delivery_equity_before', 0.0):,.0f}")
+        m2.metric("Cash Before", f"₹{plan_summary.get('delivery_cash_before', 0.0):,.0f}")
+        m3.metric("Planned Orders (S/B)", f"{plan_summary.get('sell_count', 0)} / {plan_summary.get('buy_count', 0)}")
+        m4.metric("Est. Statutory Fees", f"₹{plan_summary.get('est_total_charges_inr', 0.0):,.2f}")
+        m5.metric("Projected Cash After", f"₹{plan_summary.get('projected_cash_after', 0.0):,.0f}")
+
+        if planned_df.empty:
+            st.success("Delivery paper book is already aligned with the latest Top-50 target weights (or book equity is too small for whole shares).")
+        else:
+            st.dataframe(planned_df, use_container_width=True, hide_index=True)
+            confirm_exec = st.checkbox(
+                f"Confirm booking {plan_summary.get('sell_count', 0)} SELL + {plan_summary.get('buy_count', 0)} BUY orders into the DELIVERY paper ledger",
+                value=False,
+            )
+            if st.button("Execute SELL -> BUY Basket in Delivery Paper Book", disabled=not confirm_exec, type="primary"):
+                exec_res = execute_basket_paper_orders(planned_df, targets_df, signal_date=sig_date_str)
+                if exec_res["failed_count"] == 0:
+                    st.success(
+                        f"Booked {exec_res['filled_count']} fills in DELIVERY book "
+                        f"(charges ₹{exec_res['total_charges_inr']:,.2f} | ending cash ₹{exec_res['delivery_cash_after']:,.2f})."
+                    )
+                else:
+                    st.warning(
+                        f"Booked {exec_res['filled_count']} fills, {exec_res['failed_count']} failed: {exec_res['errors'][:3]}"
+                    )
+    except Exception as exc:
+        st.error(f"Unable to load Delivery paper book: {exc}")
 
 with tab_health:
     if not health:
