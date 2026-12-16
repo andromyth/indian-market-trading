@@ -82,3 +82,49 @@ def test_normalize_udiff_cash_rows_filters_ine01_and_deduplicates():
     assert out.iloc[0]["symbol"] == "ABC"
     assert out.iloc[0]["series"] == "EQ"
     assert out.iloc[0]["security_uid"] == "INE123A01_ABC"
+
+
+def test_load_eligible_signal_panel_handles_missing_fno_hist(tmp_path):
+    from generate_blend_ma10_mom60_targets import load_eligible_signal_panel
+
+    dates = pd.bdate_range("2026-01-02", periods=65)
+    adj_rows = []
+    deliv_rows = []
+    for uid, sym in [("INE111A01_AAA", "AAA"), ("INE222A01_BBB", "BBB")]:
+        for i, d in enumerate(dates):
+            adj_rows.append(
+                {
+                    "security_uid": uid,
+                    "symbol": sym,
+                    "date": d,
+                    "series": "EQ",
+                    "close": 100.0 + i,
+                    "adj_close": 100.0 + i,
+                    "adv_20d_inr": 50_000_000.0,
+                    "prev_trade_gap_days": 1,
+                    "is_demerger_ex": False,
+                    "is_rights_ex": False,
+                    "is_return_clean": True,
+                    "ret_total": 0.01,
+                }
+            )
+            deliv_rows.append({"symbol": sym, "date": d, "delivery_pct": 60.0})
+
+    adj_p = tmp_path / "adj.parquet"
+    deliv_p = tmp_path / "deliv.parquet"
+    fno_2026_p = tmp_path / "fno_2026.parquet"
+    pd.DataFrame(adj_rows).to_parquet(adj_p, index=False)
+    pd.DataFrame(deliv_rows).to_parquet(deliv_p, index=False)
+    pd.DataFrame(
+        {"symbol": ["BBB"], "date": [dates[-1]], "fno_available": [1]}
+    ).to_parquet(fno_2026_p, index=False)
+
+    elig = load_eligible_signal_panel(
+        lookback_days=200,
+        adj_path=adj_p,
+        deliv_path=deliv_p,
+        fno_hist_path=tmp_path / "missing_fno_hist.parquet",
+        fno_2026_path=fno_2026_p,
+    )
+    last_syms = set(elig[elig["date"] == dates[-1]]["symbol"])
+    assert last_syms == {"AAA"}

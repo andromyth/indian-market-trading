@@ -269,6 +269,7 @@ def refresh_incremental_data(
     _ensure_local_from_drive(store, adj_path, f"{REMOTE_NSE_OFFICIAL}/{adj_path.name}")
     _ensure_local_from_drive(store, deliv_path, f"{REMOTE_NSE_OFFICIAL}/{deliv_path.name}")
     _ensure_local_from_drive(store, ca_path, f"{REMOTE_NSE_OFFICIAL}/{ca_path.name}")
+    _ensure_local_from_drive(store, FNO_HIST_PATH, f"{REMOTE_NSE_OFFICIAL}/fno/{FNO_HIST_PATH.name}")
     _ensure_local_from_drive(store, FNO_2026_PATH, f"{REMOTE_NSE_OFFICIAL}/fno/{FNO_2026_PATH.name}")
     _ensure_local_from_drive(store, FNO_CUR_PATH, f"{REMOTE_NSE_OFFICIAL}/fno/{FNO_CUR_PATH.name}")
 
@@ -414,8 +415,38 @@ def load_eligible_signal_panel(
         start_d = pd.Timestamp(ref_date) - pd.Timedelta(days=lookback_days)
         min_d_clause = f"AND a.date >= DATE '{start_d.date().isoformat()}'"
 
+    # Build PIT F&O exclusion CTE safely even if historical or current parquet is absent locally
+    fno_selects: list[str] = []
+    if fno_hist_path.exists():
+        fno_selects.append(
+            f"""
+            SELECT DISTINCT UPPER(TRIM(CAST(symbol AS VARCHAR))) AS symbol,
+                   CAST(TRY_CAST(date AS DATE) AS DATE) AS date
+            FROM read_parquet('{h_sql}')
+            WHERE TRY_CAST(date AS DATE) < DATE '2026-01-01' AND COALESCE(fno_available, 0) > 0
+            """
+        )
+    if fno_2026_path.exists():
+        fno_selects.append(
+            f"""
+            SELECT DISTINCT UPPER(TRIM(CAST(symbol AS VARCHAR))) AS symbol,
+                   CAST(TRY_CAST(date AS DATE) AS DATE) AS date
+            FROM read_parquet('{c_sql}')
+            WHERE TRY_CAST(date AS DATE) >= DATE '2026-01-01' AND COALESCE(fno_available, 0) > 0
+            """
+        )
+    fno_cte_body = (
+        "\n            UNION\n".join(fno_selects)
+        if fno_selects
+        else "SELECT CAST(NULL AS VARCHAR) AS symbol, CAST(NULL AS DATE) AS date WHERE FALSE"
+    )
+
     # Include current F&O list fallback for any dates newer than max date in fno_2026_path
-    fno_c_max = con.execute(f"SELECT MAX(TRY_CAST(date AS DATE)) FROM read_parquet('{c_sql}')").fetchone()[0]
+    fno_c_max = (
+        con.execute(f"SELECT MAX(TRY_CAST(date AS DATE)) FROM read_parquet('{c_sql}')").fetchone()[0]
+        if fno_2026_path.exists()
+        else None
+    )
     cur_fno_cte = ""
     cur_fno_join = ""
     if FNO_CUR_PATH.exists() and fno_c_max is not None:
@@ -432,15 +463,7 @@ def load_eligible_signal_panel(
     df = con.execute(
         f"""
         WITH fno AS (
-            SELECT DISTINCT UPPER(TRIM(CAST(symbol AS VARCHAR))) AS symbol,
-                   CAST(TRY_CAST(date AS DATE) AS DATE) AS date
-            FROM read_parquet('{h_sql}')
-            WHERE TRY_CAST(date AS DATE) < DATE '2026-01-01' AND COALESCE(fno_available, 0) > 0
-            UNION
-            SELECT DISTINCT UPPER(TRIM(CAST(symbol AS VARCHAR))) AS symbol,
-                   CAST(TRY_CAST(date AS DATE) AS DATE) AS date
-            FROM read_parquet('{c_sql}')
-            WHERE TRY_CAST(date AS DATE) >= DATE '2026-01-01' AND COALESCE(fno_available, 0) > 0
+            {fno_cte_body}
         )
         {cur_fno_cte}
         SELECT
@@ -564,6 +587,12 @@ def main() -> None:
         raise RuntimeError("No eligible rows found.")
 
     signal_date = pd.Timestamp(elig["date"].max()).normalize()
+    if (args.refresh or args.sync_drive) and not args.seed_continuous_state and not args.state_path.exists():
+        _ensure_local_from_drive(
+            _drive_store_if_ready(require_write=False),
+            args.state_path,
+            f"{REMOTE_NSE_OFFICIAL}/{args.state_path.name}",
+        )
     state = load_portfolio_state(args.state_path)
 
     if args.seed_continuous_state:
