@@ -24,6 +24,7 @@ from persistent_store import GoogleDriveStore
 
 LOCAL_TARGETS_LATEST = DEFAULT_CACHE_DIR / "targets_blend_ma10_mom60_latest.csv"
 LOCAL_TRADES_LATEST = DEFAULT_CACHE_DIR / "trades_blend_ma10_mom60_latest.csv"
+LOCAL_HEALTH_LATEST = DEFAULT_CACHE_DIR / "blend_ma10_mom60_health_latest.json"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 
 st.set_page_config(page_title="Delivery + Momentum Top-50 Basket", layout="wide")
@@ -66,15 +67,19 @@ def _load_csv_local_or_drive(local_path: Path, filename: str) -> tuple[pd.DataFr
     return pd.DataFrame(), "Unavailable"
 
 
-def _load_state_local_or_drive() -> tuple[dict[str, Any], str]:
-    if DEFAULT_STATE_PATH.exists() and DEFAULT_STATE_PATH.stat().st_size > 0:
-        return json.loads(DEFAULT_STATE_PATH.read_text(encoding="utf-8")), "Local cache"
+def _load_json_local_or_drive(local_path: Path, filename: str) -> tuple[dict[str, Any], str]:
+    if local_path.exists() and local_path.stat().st_size > 0:
+        return json.loads(local_path.read_text(encoding="utf-8")), "Local cache"
     store = _drive_store()
     if store is not None:
-        raw = _read_drive_file(store, DEFAULT_STATE_PATH.name)
+        raw = _read_drive_file(store, filename)
         if raw:
             return json.loads(raw.decode("utf-8")), "Google Drive"
     return {}, "Unavailable"
+
+
+def _load_state_local_or_drive() -> tuple[dict[str, Any], str]:
+    return _load_json_local_or_drive(DEFAULT_STATE_PATH, DEFAULT_STATE_PATH.name)
 
 
 st.title("Non-F&O Delivery + Momentum Top-50 Basket (`blend_ma10_mom60`)")
@@ -87,6 +92,7 @@ st.caption(
 targets_df, targets_src = _load_csv_local_or_drive(LOCAL_TARGETS_LATEST, "targets_blend_ma10_mom60_latest.csv")
 trades_df, trades_src = _load_csv_local_or_drive(LOCAL_TRADES_LATEST, "trades_blend_ma10_mom60_latest.csv")
 state, state_src = _load_state_local_or_drive()
+health, health_src = _load_json_local_or_drive(LOCAL_HEALTH_LATEST, LOCAL_HEALTH_LATEST.name)
 
 with st.sidebar:
     st.subheader("Portfolio Sizing")
@@ -152,8 +158,8 @@ c3.metric("Max Target Wt", f"{targets_df['target_weight'].max() * 100:.2f}%")
 c4.metric("1-Way Turnover", f"{one_way_to:.1f}%")
 c5.metric("Orders (S / B / R)", f"{sells} / {buys} / {rews}")
 
-tab_blotter, tab_targets, tab_bench = st.tabs(
-    ["Rebalance Blotter", "Top-50 Target Holdings", "Validated Backtest & Holdout"]
+tab_blotter, tab_targets, tab_health, tab_bench = st.tabs(
+    ["Rebalance Blotter", "Top-50 Target Holdings", "Live Health & Drawdown", "Validated Backtest & Holdout"]
 )
 
 with tab_blotter:
@@ -188,6 +194,53 @@ with tab_targets:
         file_name=f"targets_blend_ma10_mom60_{sig_date_str.replace('-', '')}.csv",
         mime="text/csv",
     )
+
+with tab_health:
+    if not health:
+        st.info(
+            "No `blend_ma10_mom60_health_latest.json` found locally or in Drive. "
+            "Run `python monitor_blend_ma10_mom60_health.py` to generate it."
+        )
+    else:
+        status = health.get("status", "UNKNOWN")
+        reasons = "; ".join(health.get("reasons", []))
+        if status == "HEALTHY":
+            st.success(f"Status: **{status}** (as of `{health.get('as_of_date')}`, source: {health_src}) — {reasons}")
+        elif status == "WATCH":
+            st.warning(f"Status: **{status}** (as of `{health.get('as_of_date')}`, source: {health_src}) — {reasons}")
+        else:
+            st.error(f"Status: **{status}** (as of `{health.get('as_of_date')}`, source: {health_src}) — {reasons}")
+
+        p_live = health.get("performance", {}).get("since_inception", {})
+        ic_live = health.get("ic_10d_fwd", {}).get("blend_ma10_mom60", {}).get("since_inception", {})
+        h1, h2, h3, h4, h5 = st.columns(5)
+        h1.metric("Live Net Return", f"{p_live.get('net_ret_pct', 'N/A')}%", f"{p_live.get('excess_ret_pct', 'N/A')}% vs Univ")
+        h2.metric("Live Sharpe", f"{p_live.get('ann_sharpe', 'N/A')}")
+        h3.metric("Current DD", f"{p_live.get('current_dd_pct', 'N/A')}%")
+        h4.metric("Max Daily DD", f"{p_live.get('max_dd_pct', 'N/A')}%")
+        h5.metric("Live 10d Rank IC", f"{ic_live.get('mean_ic', 'N/A')}", f"t={ic_live.get('t_stat', 'N/A')}")
+
+        perf_rows = []
+        for lbl, k in (
+            ("1M (21d)", "trailing_1m_21d"),
+            ("3M (63d)", "trailing_3m_63d"),
+            (f"Since {health.get('inception_date', '2026-05-07')}", "since_inception"),
+        ):
+            w = health.get("performance", {}).get(k, {})
+            ic_w = health.get("ic_10d_fwd", {}).get("blend_ma10_mom60", {}).get(k, {})
+            perf_rows.append(
+                {
+                    "Window": lbl,
+                    "Net Ret %": w.get("net_ret_pct"),
+                    "Univ Ret %": w.get("univ_ret_pct"),
+                    "Excess %": w.get("excess_ret_pct"),
+                    "Sharpe": w.get("ann_sharpe"),
+                    "Max DD %": w.get("max_dd_pct"),
+                    "Mean 10d IC": ic_w.get("mean_ic"),
+                    "IC Pos %": ic_w.get("pos_pct"),
+                }
+            )
+        st.dataframe(pd.DataFrame(perf_rows), use_container_width=True, hide_index=True)
 
 with tab_bench:
     st.markdown(

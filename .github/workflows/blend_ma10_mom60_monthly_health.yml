@@ -1,0 +1,80 @@
+name: Blend MA10 Mom60 Monthly Health Audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      fail_on_alert:
+        description: 'Exit non-zero if strategy health triggers ALERT'
+        required: false
+        default: 'true'
+  # Runs at 20:30 IST (15:00 UTC) on days 1-3 Mon-Fri; Python guard runs only on the 1st weekday of each month.
+  schedule:
+    - cron: '0 15 1-3 * 1-5'
+
+concurrency:
+  group: blend-ma10-mom60-monthly-health
+  cancel-in-progress: false
+
+jobs:
+  monthly-health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check first-weekday-of-month gate (IST)
+        id: gate
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          now = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+          is_schedule = os.environ.get("GITHUB_EVENT_NAME") == "schedule"
+          # Run on 1st weekday of month (day <= 3 and no earlier weekday in this month)
+          earlier_weekday = any(now.replace(day=d).weekday() < 5 for d in range(1, now.day))
+          should_run = (not is_schedule) or (now.weekday() < 5 and not earlier_weekday)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"should_run={'true' if should_run else 'false'}\n")
+          print(f"date_ist={now} should_run={should_run}")
+          PY
+
+      - name: Install dependencies
+        if: steps.gate.outputs.should_run == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Verify Google Drive authentication
+        if: steps.gate.outputs.should_run == 'true'
+        env:
+          GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+        run: |
+          python - <<'PY'
+          from persistent_store import drive_status
+          status = drive_status(require_write=True)
+          print(status)
+          if not status.get("configured") or status.get("reachable") is False or status.get("write_ready") is False:
+              raise SystemExit("Google Drive read/write preflight failed: " + str(status.get("reason", "write authorization is not ready")))
+          PY
+
+      - name: Run formal monthly IC, drawdown & integrity audit
+        if: steps.gate.outputs.should_run == 'true'
+        env:
+          GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+          FAIL_ON_ALERT: ${{ inputs.fail_on_alert }}
+        run: |
+          EXTRA=""
+          if [ "${FAIL_ON_ALERT:-true}" = "true" ]; then
+            EXTRA="--fail-on-alert"
+          fi
+          python -u monitor_blend_ma10_mom60_health.py --pull-drive --sync-drive $EXTRA
