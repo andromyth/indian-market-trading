@@ -214,6 +214,15 @@ with tab_targets:
     )
 
 with tab_paper:
+    basket_wipe_fb = st.session_state.pop("basket_wipe_feedback", None)
+    if isinstance(basket_wipe_fb, tuple) and len(basket_wipe_fb) == 2:
+        fb_kind, fb_text = basket_wipe_fb
+        if fb_kind == "success":
+            st.success(fb_text)
+        elif fb_kind == "warning":
+            st.warning(fb_text)
+        else:
+            st.info(fb_text)
     st.caption("Stages SELL -> BUY orders against your live **DELIVERY** paper-trading book with 2026 NSE delivery statutory charges (`0.1%` STT, `0.015%` stamp, GST & exchange fees).")
     p_col1, p_col2 = st.columns(2)
     reserve_pct = p_col1.slider("Cash Fee Reserve (%)", min_value=0.5, max_value=5.0, value=1.5, step=0.25) / 100.0
@@ -294,13 +303,20 @@ with tab_paper:
                 st.session_state.pop("paper_memory_last_sync_sig", None)
                 st.session_state.pop("basket_wipe_confirm", None)
                 if del_res.get("drive_error"):
-                    st.warning(f"Local memory wiped, Drive deletion failed: {del_res['drive_error']}")
+                    st.session_state["basket_wipe_feedback"] = (
+                        "warning",
+                        f"Local memory wiped, Drive deletion failed: {del_res['drive_error']}",
+                    )
                 elif not del_res.get("drive_configured"):
-                    st.warning(
-                        "Local memory wiped. Google Drive is not configured here — trigger the 'Wipe Paper-Trading Memory & Restart Fresh' GitHub workflow if Drive also holds memory."
+                    st.session_state["basket_wipe_feedback"] = (
+                        "warning",
+                        "Local memory wiped. Google Drive is not configured here — trigger the 'Wipe Paper-Trading Memory & Restart Fresh' GitHub workflow if Drive also holds memory.",
                     )
                 else:
-                    st.success("Paper-trading memory wiped locally and on Google Drive.")
+                    st.session_state["basket_wipe_feedback"] = (
+                        "success",
+                        "Paper-trading memory wiped locally and on Google Drive.",
+                    )
                 st.rerun()
 
 with tab_health:

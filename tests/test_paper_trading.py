@@ -1506,3 +1506,191 @@ def test_friction_entry_filter_computes_break_even_and_blocks_insufficient_edge(
     )
     assert strict_3x["passed"] is False
     assert strict_3x["required_return"] > 0.010
+
+
+def test_render_paper_trading_exposes_wipe_memory_controls_and_preserves_feedback(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper_wipe_ui.sqlite3"))
+    monkeypatch.setenv("PAPER_TRADING_MEMORY_PATH", str(tmp_path / "paper_wipe_ui.json"))
+    monkeypatch.setenv("PAPER_TRADING_DRIVE_SYNC", "0")
+    paper.init_db()
+    paper.create_account(100_000.0, fee_bps=10.0, slippage_bps=5.0)
+
+    class _Ctx:
+        def __init__(self, st_obj):
+            self._st = st_obj
+
+        def __enter__(self):
+            return self._st
+
+        def __exit__(self, *exc):
+            return False
+
+        def __getattr__(self, name):
+            return getattr(self._st, name)
+
+    class _ColumnConfig:
+        @staticmethod
+        def TextColumn(*args, **kwargs):
+            return ("TextColumn", args, kwargs)
+
+        @staticmethod
+        def NumberColumn(*args, **kwargs):
+            return ("NumberColumn", args, kwargs)
+
+        @staticmethod
+        def ProgressColumn(*args, **kwargs):
+            return ("ProgressColumn", args, kwargs)
+
+    class _FakeSt:
+        def __init__(self, trigger_top_wipe: bool = False):
+            self.session_state = {
+                "paper_memory_hydrated": True,
+                "paper_trading_segment": "DELIVERY",
+                "paper_symbol_input": "SBIN",
+                "paper_top_wipe_mode": "Leave uninitialized (setup wizard)",
+                "paper_top_wipe_confirm": trigger_top_wipe,
+            }
+            self.column_config = _ColumnConfig()
+            self.popovers = []
+            self.buttons = []
+            self.warnings = []
+            self.successes = []
+            self.infos = []
+            self.trigger_top_wipe = trigger_top_wipe
+
+        def markdown(self, *args, **kwargs):
+            pass
+
+        def info(self, msg, *args, **kwargs):
+            self.infos.append(str(msg))
+
+        def warning(self, msg, *args, **kwargs):
+            self.warnings.append(str(msg))
+
+        def error(self, *args, **kwargs):
+            pass
+
+        def success(self, msg, *args, **kwargs):
+            self.successes.append(str(msg))
+
+        def caption(self, *args, **kwargs):
+            pass
+
+        def divider(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def rerun(self, **kwargs):
+            pass
+
+        def metric(self, *args, **kwargs):
+            pass
+
+        def button(self, label, key=None, **kwargs):
+            self.buttons.append((label, key))
+            return bool(self.trigger_top_wipe and key == "paper_top_wipe_btn")
+
+        def checkbox(self, label, key=None, **kwargs):
+            return bool(key and self.session_state.get(key, False))
+
+        def form_submit_button(self, *args, **kwargs):
+            return False
+
+        def download_button(self, *args, **kwargs):
+            return False
+
+        def number_input(self, label, value=0.0, min_value=0.0, key=None, **kwargs):
+            if key and key in self.session_state:
+                return self.session_state[key]
+            return value if value is not None else min_value
+
+        def text_input(self, label, key=None, **kwargs):
+            return self.session_state.get(key, "SBIN") if key else "SBIN"
+
+        def selectbox(self, label, options, index=0, key=None, **kwargs):
+            return options[index] if options else ""
+
+        def radio(self, label, options, key=None, **kwargs):
+            if key and key in self.session_state and self.session_state[key] in options:
+                return self.session_state[key]
+            return options[0]
+
+        def segmented_control(self, label, options, default=None, key=None, **kwargs):
+            if key and key in self.session_state and self.session_state[key] in options:
+                return self.session_state[key]
+            return default if default is not None else options[0]
+
+        def columns(self, spec, **kwargs):
+            count = spec if isinstance(spec, int) else len(spec)
+            return [_Ctx(self) for _ in range(count)]
+
+        def container(self, **kwargs):
+            return _Ctx(self)
+
+        def form(self, *args, **kwargs):
+            return _Ctx(self)
+
+        def popover(self, label, **kwargs):
+            self.popovers.append(str(label))
+            return _Ctx(self)
+
+        def expander(self, *args, **kwargs):
+            return _Ctx(self)
+
+        def tabs(self, labels):
+            return [_Ctx(self) for _ in labels]
+
+        def altair_chart(self, *args, **kwargs):
+            pass
+
+        def dataframe(self, *args, **kwargs):
+            pass
+
+    snapshot_payload = {
+        "symbol": "SBIN",
+        "price": 825.50,
+        "price_fresh": True,
+        "source": "INDSTOCKS",
+        "quote_timestamp": "2026-12-07T11:25:00+05:30",
+    }
+
+    fake_st = _FakeSt(trigger_top_wipe=False)
+    monkeypatch.setattr(paper, "st", fake_st)
+    import ui_charts
+    monkeypatch.setattr(ui_charts, "st", fake_st)
+
+    paper.render_paper_trading(
+        lambda sym, rev, intra: snapshot_payload,
+        delivery_prediction_loader=lambda sym, rev: {"status": "UNAVAILABLE", "reason": "No data"},
+        available_symbols=["SBIN"],
+    )
+    assert any("Wipe Memory" in p for p in fake_st.popovers)
+    button_keys = {k for _, k in fake_st.buttons}
+    assert {"paper_top_wipe_btn", "paper_delete_memory_btn", "paper_settings_wipe_btn"} <= button_keys
+
+    # Clicking the top Wipe Memory button with Leave uninitialized removes the account
+    # and keeps the feedback banner visible on the setup-wizard render.
+    wipe_st = _FakeSt(trigger_top_wipe=True)
+    monkeypatch.setattr(paper, "st", wipe_st)
+    monkeypatch.setattr(ui_charts, "st", wipe_st)
+    paper.render_paper_trading(
+        lambda sym, rev, intra: snapshot_payload,
+        delivery_prediction_loader=lambda sym, rev: {"status": "UNAVAILABLE", "reason": "No data"},
+        available_symbols=["SBIN"],
+    )
+    assert paper.get_account(hydrate=False) is None
+    saved_feedback = wipe_st.session_state.get("paper_desk_feedback")
+    assert saved_feedback is not None
+
+    rerun_st = _FakeSt(trigger_top_wipe=False)
+    rerun_st.session_state["paper_desk_feedback"] = saved_feedback
+    monkeypatch.setattr(paper, "st", rerun_st)
+    paper.render_paper_trading(
+        lambda sym, rev, intra: snapshot_payload,
+        delivery_prediction_loader=lambda sym, rev: {"status": "UNAVAILABLE", "reason": "No data"},
+        available_symbols=["SBIN"],
+    )
+    assert any("Local paper memory wiped" in w for w in rerun_st.warnings)
+    assert any("Create a virtual trading account" in i for i in rerun_st.infos)

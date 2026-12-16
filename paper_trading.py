@@ -2543,6 +2543,86 @@ def _cached_delivery_strategy_context(refresh_revision: int = 0) -> dict:
         return {"targets_df": pd.DataFrame(), "health": {}, "state": {}, "signal_date": "", "source": "Unavailable"}
 
 
+def _render_paper_desk_feedback() -> None:
+    """Display and clear any pending Paper Trading Desk feedback banner."""
+    feedback = st.session_state.pop("paper_desk_feedback", None)
+    if isinstance(feedback, tuple) and len(feedback) == 2:
+        fb_level, fb_msg = feedback
+        if fb_level == "success":
+            st.success(fb_msg)
+        elif fb_level == "warning":
+            st.warning(fb_msg)
+        elif fb_level == "error":
+            st.error(fb_msg)
+        else:
+            st.info(fb_msg)
+
+
+def _render_wipe_memory_controls(account: dict, *, key_prefix: str) -> None:
+    """Render permanent wipe-and-restart-fresh controls with unique widget keys."""
+    st.caption(
+        "Permanently erases every paper fill, daily history row, the local "
+        "SQLite/JSON memory, and the Google Drive copy so you can restart completely fresh."
+    )
+    wipe_col1, wipe_col2 = st.columns(2)
+    wipe_mode = wipe_col1.radio(
+        "After wiping memory",
+        ["Restart fresh with new capital", "Leave uninitialized (setup wizard)"],
+        key=f"{key_prefix}_mode",
+    )
+    restart_fresh = wipe_mode == "Restart fresh with new capital"
+    wipe_capital = wipe_col2.number_input(
+        "Fresh starting capital (₹)",
+        min_value=1_000.0,
+        value=float(account["initial_cash"]),
+        step=10_000.0,
+        disabled=not restart_fresh,
+        key=f"{key_prefix}_capital",
+    )
+    confirm_key = f"{key_prefix}_confirm"
+    confirm_delete_memory = st.checkbox(
+        "I understand this permanently deletes paper-trading memory on this runtime and connected Drive.",
+        key=confirm_key,
+    )
+    if st.button(
+        "Wipe memory & restart fresh" if restart_fresh else "Wipe memory completely",
+        key=f"{key_prefix}_btn",
+        type="primary",
+        disabled=not confirm_delete_memory,
+    ):
+        try:
+            delete_res = delete_account_memory(
+                create_fresh=restart_fresh,
+                initial_cash=float(wipe_capital),
+                fee_bps=float(account["fee_bps"]),
+                slippage_bps=float(account["slippage_bps"]),
+                intraday_margin_multiplier=float(account.get("intraday_margin_multiplier") or 1.0),
+            )
+            st.session_state.pop("paper_memory_hydrated", None)
+            st.session_state.pop("paper_memory_last_sync_sig", None)
+            st.session_state.pop(confirm_key, None)
+            if delete_res.get("drive_error"):
+                st.session_state["paper_desk_feedback"] = (
+                    "warning",
+                    f"Local memory wiped, but Drive deletion failed: {delete_res['drive_error']}",
+                )
+            elif not delete_res.get("drive_configured"):
+                st.session_state["paper_desk_feedback"] = (
+                    "warning",
+                    "Local paper memory wiped. Google Drive is not configured in this runtime — run the 'Wipe Paper-Trading Memory & Restart Fresh' GitHub workflow to erase Drive memory.",
+                )
+            else:
+                msg = (
+                    f"Paper-trading memory wiped cleanly and restarted fresh with ₹{float(wipe_capital):,.0f}."
+                    if restart_fresh
+                    else "Paper-trading memory wiped completely. Create a new account below when ready."
+                )
+                st.session_state["paper_desk_feedback"] = ("success", msg)
+            st.rerun(scope="fragment")
+        except Exception as exc:
+            st.error(f"Could not delete paper-trading memory: {type(exc).__name__}: {exc}")
+
+
 def render_paper_trading(
     snapshot_loader,
     delivery_prediction_loader=None,
@@ -2573,6 +2653,7 @@ def render_paper_trading(
         """,
         unsafe_allow_html=True,
     )
+    _render_paper_desk_feedback()
 
     account = get_account()
     if account is None:
@@ -2627,8 +2708,8 @@ def render_paper_trading(
     if "paper_manual_price" not in st.session_state:
         st.session_state["paper_manual_price"] = 0.0
 
-    # Top track switcher + refresh control
-    track_col, refresh_col = st.columns([3.4, 1.0])
+    # Top track switcher + refresh + wipe memory controls
+    track_col, refresh_col, wipe_col = st.columns([2.9, 0.95, 0.95])
     with track_col:
         segment = st.segmented_control(
             "Trading track",
@@ -2645,6 +2726,9 @@ def render_paper_trading(
         ) or "INTRADAY"
     with refresh_col:
         refresh_pressed = st.button("↻ Refresh Quotes", type="primary", use_container_width=True)
+    with wipe_col:
+        with st.popover("🗑️ Wipe Memory", use_container_width=True):
+            _render_wipe_memory_controls(account, key_prefix="paper_top_wipe")
     if refresh_pressed:
         st.session_state["paper_refresh_revision"] = int(st.session_state.get("paper_refresh_revision", 0)) + 1
         hydrated_res = hydrate_account_memory(force=True)
@@ -2838,14 +2922,6 @@ def render_paper_trading(
             """,
             unsafe_allow_html=True,
         )
-
-    feedback = st.session_state.pop("paper_desk_feedback", None)
-    if isinstance(feedback, tuple) and len(feedback) == 2:
-        fb_level, fb_msg = feedback
-        if fb_level == "success":
-            st.success(fb_msg)
-        else:
-            st.info(fb_msg)
 
     # ---- Quick Book Cap (+/-) & Groww-Style Margin Controls ----
     with st.container(border=True):
@@ -3736,68 +3812,7 @@ def render_paper_trading(
                     st.rerun(scope="fragment")
 
         with st.expander("Danger zone · Wipe paper-trading memory & restart fresh", expanded=False):
-            st.caption(
-                "Permanently erases every paper fill, daily history row, the local "
-                "SQLite/JSON memory, and the Google Drive copy so you can restart completely fresh."
-            )
-            wipe_col1, wipe_col2 = st.columns(2)
-            wipe_mode = wipe_col1.radio(
-                "After wiping memory",
-                ["Restart fresh with new capital", "Leave uninitialized (setup wizard)"],
-                key="paper_delete_memory_mode",
-            )
-            restart_fresh = wipe_mode == "Restart fresh with new capital"
-            wipe_capital = wipe_col2.number_input(
-                "Fresh starting capital (₹)",
-                min_value=1_000.0,
-                value=float(account["initial_cash"]),
-                step=10_000.0,
-                disabled=not restart_fresh,
-                key="paper_delete_memory_capital",
-            )
-            confirm_delete_memory = st.checkbox(
-                "I understand this permanently deletes paper-trading memory on this runtime and connected Drive.",
-                key="paper_delete_memory_confirm",
-            )
-            if st.button(
-                "Wipe memory & restart fresh" if restart_fresh else "Wipe memory completely",
-                key="paper_delete_memory_btn",
-                type="primary",
-                disabled=not confirm_delete_memory,
-            ):
-                try:
-                    delete_res = delete_account_memory(
-                        create_fresh=restart_fresh,
-                        initial_cash=float(wipe_capital),
-                        fee_bps=float(account["fee_bps"]),
-                        slippage_bps=float(account["slippage_bps"]),
-                        intraday_margin_multiplier=float(account.get("intraday_margin_multiplier") or 1.0),
-                    )
-                    st.session_state.pop("paper_memory_hydrated", None)
-                    st.session_state.pop("paper_memory_last_sync_sig", None)
-                    st.session_state.pop("paper_delete_memory_confirm", None)
-                    if delete_res.get("drive_error"):
-                        st.warning(
-                            "Local memory wiped, but Drive deletion failed: "
-                            f"{delete_res['drive_error']}"
-                        )
-                    elif not delete_res.get("drive_configured"):
-                        st.session_state["paper_desk_feedback"] = (
-                            "warning",
-                            "Local paper memory wiped. Google Drive is not configured in this runtime — run the 'Wipe Paper-Trading Memory & Restart Fresh' GitHub workflow to erase Drive memory.",
-                        )
-                    else:
-                        msg = (
-                            f"Paper-trading memory wiped cleanly and restarted fresh with ₹{float(wipe_capital):,.0f}."
-                            if restart_fresh
-                            else "Paper-trading memory wiped completely. Create a new account below when ready."
-                        )
-                        st.session_state["paper_desk_feedback"] = ("success", msg)
-                    st.rerun(scope="fragment")
-                except Exception as exc:
-                    st.error(
-                        f"Could not delete paper-trading memory: {type(exc).__name__}: {exc}"
-                    )
+            _render_wipe_memory_controls(account, key_prefix="paper_delete_memory")
 
         hist_filter = st.radio(
             "Daily history scope",
@@ -4094,6 +4109,10 @@ def render_paper_trading(
                         st.rerun(scope="fragment")
                     except Exception as exc:
                         st.error(f"Could not reset account: {type(exc).__name__}: {exc}")
+
+        st.divider()
+        st.markdown("**Danger zone · Wipe paper-trading memory & restart fresh**")
+        _render_wipe_memory_controls(account, key_prefix="paper_settings_wipe")
 
     intraday_margin_note = (
         f"Intraday margin: {segment_margins['INTRADAY']:g}x ({100.0 / segment_margins['INTRADAY']:.0f}% initial / "
