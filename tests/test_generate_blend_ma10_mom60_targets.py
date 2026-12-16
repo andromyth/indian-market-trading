@@ -159,3 +159,13 @@ def test_pre_trade_guards_flag_circuit_adv_and_ca():
     assert "CIRCUIT_LOCK_RISK" in flags["CIRC"]
     assert "PCT_OF_ADV_GT_5" in flags["HIGHADV"]
     assert "UPCOMING_CA(2026-12-20 Split)" in flags["HIGHADV"]
+
+
+def test_streamlit_page_uses_cache_resource_for_drive_store():
+    from pathlib import Path
+
+    src = Path("pages/2_Delivery_Momentum_Basket.py").read_text(encoding="utf-8")
+    idx = src.index("def _drive_store")
+    decorator_block = src[max(0, idx - 80) : idx]
+    assert "@st.cache_resource" in decorator_block
+    assert "@st.cache_data" not in decorator_block

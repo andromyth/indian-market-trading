@@ -35,7 +35,7 @@ FOLDER_MIME = "application/vnd.google-apps.folder"
 st.set_page_config(page_title="Delivery + Momentum Top-50 Basket", layout="wide")
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_resource(ttl=300, show_spinner=False)
 def _drive_store() -> GoogleDriveStore | None:
     try:
         return GoogleDriveStore()
@@ -43,18 +43,25 @@ def _drive_store() -> GoogleDriveStore | None:
         return None
 
 
-def _read_drive_file(store: GoogleDriveStore, filename: str) -> bytes | None:
-    parent = store.root_id
-    for part in REMOTE_NSE_OFFICIAL.split("/"):
-        hit = store._find_child(parent, part, FOLDER_MIME)
-        if not hit:
-            return None
-        parent = hit["id"]
-    item = store._find_child(parent, filename)
-    if not item:
+@st.cache_data(ttl=300, show_spinner=False)
+def _read_drive_file(filename: str) -> bytes | None:
+    store = _drive_store()
+    if store is None:
         return None
-    raw = store.service.files().get_media(fileId=item["id"]).execute()
-    return raw.read() if hasattr(raw, "read") else bytes(raw)
+    try:
+        parent = store.root_id
+        for part in REMOTE_NSE_OFFICIAL.split("/"):
+            hit = store._find_child(parent, part, FOLDER_MIME)
+            if not hit:
+                return None
+            parent = hit["id"]
+        item = store._find_child(parent, filename)
+        if not item:
+            return None
+        raw = store.service.files().get_media(fileId=item["id"]).execute()
+        return raw.read() if hasattr(raw, "read") else bytes(raw)
+    except Exception:
+        return None
 
 
 def _load_csv_local_or_drive(local_path: Path, filename: str) -> tuple[pd.DataFrame, str]:
@@ -64,22 +71,18 @@ def _load_csv_local_or_drive(local_path: Path, filename: str) -> tuple[pd.DataFr
     dated = sorted(DEFAULT_CACHE_DIR.glob(filename.replace("_latest", "_20*")))
     if dated:
         return pd.read_csv(dated[-1]), f"Local cache ({dated[-1].name})"
-    store = _drive_store()
-    if store is not None:
-        raw = _read_drive_file(store, filename)
-        if raw:
-            return pd.read_csv(io.BytesIO(raw)), "Google Drive"
+    raw = _read_drive_file(filename)
+    if raw:
+        return pd.read_csv(io.BytesIO(raw)), "Google Drive"
     return pd.DataFrame(), "Unavailable"
 
 
 def _load_json_local_or_drive(local_path: Path, filename: str) -> tuple[dict[str, Any], str]:
     if local_path.exists() and local_path.stat().st_size > 0:
         return json.loads(local_path.read_text(encoding="utf-8")), "Local cache"
-    store = _drive_store()
-    if store is not None:
-        raw = _read_drive_file(store, filename)
-        if raw:
-            return json.loads(raw.decode("utf-8")), "Google Drive"
+    raw = _read_drive_file(filename)
+    if raw:
+        return json.loads(raw.decode("utf-8")), "Google Drive"
     return {}, "Unavailable"
 
 
