@@ -11,6 +11,10 @@ on:
       - "ui_charts.py"
       - "tests/test_paper_trading.py"
       - "scripts/paper_trading_memory.py"
+      - "sync_paper_trading_memory.py"
+      - "blend_ma10_mom60_paper_bridge.py"
+      - "tests/test_sync_paper_trading_memory.py"
+      - "tests/test_blend_ma10_mom60_paper_bridge.py"
       - "PAPER_TRADING.md"
       - "PAPER_TRADING_MEMORY.md"
       - ".gitignore"
@@ -24,6 +28,10 @@ on:
       - "ui_charts.py"
       - "tests/test_paper_trading.py"
       - "scripts/paper_trading_memory.py"
+      - "sync_paper_trading_memory.py"
+      - "blend_ma10_mom60_paper_bridge.py"
+      - "tests/test_sync_paper_trading_memory.py"
+      - "tests/test_blend_ma10_mom60_paper_bridge.py"
       - "PAPER_TRADING.md"
       - "PAPER_TRADING_MEMORY.md"
       - ".gitignore"
@@ -47,8 +55,8 @@ jobs:
       - name: Install focused test dependencies
         run: python -m pip install --upgrade pip pandas streamlit pytest
       - name: Compile application and simulator
-        run: python -m compileall -q app.py paper_trading.py ui_charts.py scripts/paper_trading_memory.py
+        run: python -m compileall -q app.py paper_trading.py ui_charts.py scripts/paper_trading_memory.py sync_paper_trading_memory.py blend_ma10_mom60_paper_bridge.py
       - name: Verify paper-trading memory is not published
         run: python scripts/paper_trading_memory.py privacy
       - name: Run paper-trading tests
-        run: python -m pytest -q tests/test_paper_trading.py
+        run: python -m pytest -q tests/test_paper_trading.py tests/test_blend_ma10_mom60_paper_bridge.py tests/test_sync_paper_trading_memory.py

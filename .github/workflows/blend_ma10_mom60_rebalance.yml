@@ -11,9 +11,22 @@ on:
         description: 'Reference portfolio capital in INR'
         required: false
         default: '10000000'
+      init_paper_account:
+        description: 'Initialize paper-trading account on Google Drive if missing'
+        required: false
+        type: boolean
+        default: false
+      book_paper_rebalance:
+        description: 'Book due blend_ma10_mom60 rebalance into Drive Delivery paper book'
+        required: false
+        type: boolean
+        default: true
   # Runs weekdays at 20:00 IST (14:30 UTC), after NSE EOD & MTO delivery syncs.
   schedule:
     - cron: '30 14 * * 1-5'
+
+permissions:
+  contents: read
 
 concurrency:
   group: blend-ma10-mom60-rebalance
@@ -78,3 +91,26 @@ jobs:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
         run: python -u monitor_blend_ma10_mom60_health.py --sync-drive
+
+      - name: Verify paper-trading privacy and sync permanent memory to Drive
+        env:
+          GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+          INIT_PAPER: ${{ inputs.init_paper_account }}
+          BOOK_PAPER: ${{ inputs.book_paper_rebalance }}
+          CAPITAL_INR: ${{ inputs.capital_inr }}
+        run: |
+          set -euo pipefail
+          python scripts/paper_trading_memory.py privacy
+          ARGS=""
+          if [ "${INIT_PAPER:-false}" = "true" ]; then
+            ARGS="$ARGS --init-if-missing"
+          fi
+          if [ "${BOOK_PAPER:-true}" = "true" ]; then
+            ARGS="$ARGS --book-rebalance-if-due"
+          fi
+          CAP="${CAPITAL_INR:-10000000}"
+          python -u sync_paper_trading_memory.py --capital "$CAP" $ARGS
+          python scripts/paper_trading_memory.py privacy
