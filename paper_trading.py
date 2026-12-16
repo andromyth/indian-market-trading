@@ -2059,6 +2059,7 @@ def _fetch_live_market_marks(
     selected_snapshot: dict,
     snapshot_loader,
     refresh_revision: int,
+    seed_marks: dict[str, float] | None = None,
 ) -> dict[str, float]:
     """Fetch one usable mark per symbol held across all strategy books."""
     symbols: list[str] = []
@@ -2076,18 +2077,38 @@ def _fetch_live_market_marks(
 
     selected_symbol = str((selected_snapshot or {}).get("symbol") or "").upper()
     prices: dict[str, float] = {}
+    seeded = dict(seed_marks or {})
+    to_fetch: list[str] = []
     for symbol in symbols:
         quote = None
         if symbol == selected_symbol:
             quote = _finite_or_none((selected_snapshot or {}).get("price"))
-        if quote is None or quote <= 0:
-            try:
-                other = snapshot_loader(f"{symbol}.NS", refresh_revision, False) or {}
-                quote = _finite_or_none(other.get("price"))
-            except Exception:
-                quote = None
+        if (quote is None or quote <= 0) and symbol in seeded and float(seeded[symbol]) > 0:
+            quote = float(seeded[symbol])
         if quote is not None and quote > 0:
             prices[symbol] = float(quote)
+        else:
+            to_fetch.append(symbol)
+
+    if to_fetch and snapshot_loader is not None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _fetch_one(sym: str) -> tuple[str, float | None]:
+            try:
+                other = snapshot_loader(f"{sym}.NS", refresh_revision, False) or {}
+                return sym, _finite_or_none(other.get("price"))
+            except Exception:
+                return sym, None
+
+        if len(to_fetch) == 1:
+            sym, q = _fetch_one(to_fetch[0])
+            if q is not None and q > 0:
+                prices[sym] = float(q)
+        else:
+            with ThreadPoolExecutor(max_workers=min(8, len(to_fetch))) as pool:
+                for sym, q in pool.map(_fetch_one, to_fetch):
+                    if q is not None and q > 0:
+                        prices[sym] = float(q)
     return prices
 
 
@@ -2096,30 +2117,36 @@ def _open_positions_with_marks(
     snapshot: dict | None,
     snapshot_loader,
     refresh_revision: int,
+    seed_marks: dict[str, float] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, float]]:
     """Fetch best available marks; unpriced positions fall back to entry basis."""
     rows = []
     market_prices: dict[str, float] = {}
     selected_symbol = str((snapshot or {}).get("symbol") or "").upper()
+    seeded = dict(seed_marks or {})
     for symbol, position in state["positions"].items():
         mark = None
         quote_time = ""
+        mark_source = "LIVE_QUOTE"
         if symbol == selected_symbol:
             mark = _finite_or_none((snapshot or {}).get("price"))
             quote_time = str((snapshot or {}).get("quote_timestamp") or "")
-        if mark is None or mark <= 0:
+        if (mark is None or mark <= 0) and symbol in seeded and float(seeded[symbol]) > 0:
+            mark = float(seeded[symbol])
+            quote_time = "EOD / cached mark"
+            mark_source = "EOD_MARK"
+        if (mark is None or mark <= 0) and snapshot_loader is not None:
             try:
                 other = snapshot_loader(f"{symbol}.NS", refresh_revision, False) or {}
                 mark = _finite_or_none(other.get("price"))
                 quote_time = str(other.get("quote_timestamp") or "")
+                mark_source = "LIVE_QUOTE"
             except Exception:
                 mark = None
         if mark is None or mark <= 0:
             mark = float(position["average_cost"])
             quote_time = "Entry basis (no usable market mark)"
             mark_source = "ENTRY_BASIS_FALLBACK"
-        else:
-            mark_source = "LIVE_QUOTE"
         market_prices[symbol] = float(mark)
 
         signed_qty = int(position["quantity"])
@@ -2697,11 +2724,14 @@ def render_paper_trading(
 
     # Load existing fills & mark-to-market book summary for the Top Margin & P&L Strip
     fills = list_fills()
-    market_prices = _fetch_live_market_marks(fills, snapshot, snapshot_loader, revision)
+    seed_basket_marks: dict[str, float] = {}
     if not delivery_targets_df.empty:
         from blend_ma10_mom60_paper_bridge import enrich_delivery_marks_from_targets
 
-        market_prices = enrich_delivery_marks_from_targets(market_prices, delivery_targets_df)
+        seed_basket_marks = enrich_delivery_marks_from_targets({}, delivery_targets_df)
+    market_prices = _fetch_live_market_marks(
+        fills, snapshot, snapshot_loader, revision, seed_marks=seed_basket_marks or None
+    )
     segment_capitals = _segment_capitals_from_account(account)
     segment_margins = _segment_margins_from_account(account)
     active_leverage = float(segment_margins[segment])
@@ -3483,7 +3513,7 @@ def render_paper_trading(
 
     with tab_positions:
         selected_positions_df, _ = _open_positions_with_marks(
-            selected_book_state, snapshot, snapshot_loader, revision
+            selected_book_state, snapshot, snapshot_loader, revision, seed_marks=market_prices
         )
         book_fills_only = [row for row in fills if str(row.get("segment") or "LEGACY").upper() == segment]
         if not selected_positions_df.empty:
