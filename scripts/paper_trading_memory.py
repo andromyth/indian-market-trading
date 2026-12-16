@@ -99,6 +99,37 @@ def _print_status(summary: dict) -> None:
         print("  google drive    : NOT CONFIGURED (memory is local to this machine)")
 
 
+CREDENTIAL_NAMES = (
+    "credentials.json",
+    "token.json",
+    "google_drive_oauth_token.json",
+)
+
+
+def is_private_tracked_path(name: str) -> bool:
+    """True when a tracked path is account data or a credential file.
+
+    Matching is on the basename and extension so the guard flags data
+    artifacts (``data/paper_trading_memory.json``) but not the code and docs
+    that implement them (``scripts/paper_trading_memory.py``,
+    ``PAPER_TRADING_MEMORY.md``).
+    """
+    normalized = name.replace("\\", "/")
+    basename = normalized.rsplit("/", 1)[-1].lower()
+    lowered = normalized.lower()
+    if lowered == ".streamlit/secrets.toml":
+        return True
+    if basename in CREDENTIAL_NAMES:
+        return True
+    if basename.startswith("client_secret") and basename.endswith(".json"):
+        return True
+    if basename.startswith("paper_trading") and basename.endswith(
+        (".sqlite3", ".sqlite3-wal", ".sqlite3-shm")
+    ):
+        return True
+    return basename.endswith(".json") and "paper_trading_memory" in basename
+
+
 def check_privacy() -> list[str]:
     """Return public-repo exposure problems for the memory paths."""
     problems: list[str] = []
@@ -115,12 +146,7 @@ def check_privacy() -> list[str]:
 
     tracked_names = [name for name in tracked.split("\0") if name]
     for name in tracked_names:
-        lowered = name.lower()
-        if (
-            "paper_trading_memory" in lowered
-            or ("paper_trading" in lowered and lowered.endswith((".sqlite3", ".sqlite3-wal", ".sqlite3-shm")))
-            or lowered == ".streamlit/secrets.toml"
-        ):
+        if is_private_tracked_path(name):
             problems.append(f"TRACKED: {name}")
 
     for candidate in MEMORY_PATH_PATTERNS:
