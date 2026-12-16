@@ -32,3 +32,6 @@ __pycache__/
 
 # Universe manifest written by the builder; the canonical copy lives in Drive
 production_data/prediction_universe/
+
+# Local NSE official parquet cache and generated rebalance artifacts (mirrored to Drive)
+data/nse_official/
