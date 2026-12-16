@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
+from numpy.lib.stride_tricks import sliding_window_view
 import numpy as np
 import pandas as pd
 
@@ -332,12 +333,17 @@ def local_archive_paths(root: Path) -> dict[str, Path]:
         exact = d / f"{d.name.split('=', 1)[1]}.parquet"
         out[sym] = exact if exact.is_file() else files[0]
     return out
-def _contig_mask(index: pd.DatetimeIndex, day: pd.Series, n: int) -> np.ndarray:
-    if n <= 1:
+def _contig_mask(index: pd.DatetimeIndex, day: pd.Series | np.ndarray, n: int) -> np.ndarray:
+    if n <= 1 or len(index) == 0:
         return np.ones(len(index), dtype=bool)
-    ts = pd.Series(index, index=index)
-    d = pd.Series(day.to_numpy(), index=index)
-    return (ts.diff(n - 1) == (n - 1) * BAR).to_numpy() & (d.shift(n - 1) == d).to_numpy()
+    if len(index) < n:
+        return np.zeros(len(index), dtype=bool)
+    t_ns = index.as_unit("ns").asi8
+    d_ns = index.normalize().as_unit("ns").asi8
+    out = np.zeros(len(index), dtype=bool)
+    step = (n - 1) * 300_000_000_000
+    out[n - 1 :] = (t_ns[n - 1 :] - t_ns[: -(n - 1)] == step) & (d_ns[n - 1 :] == d_ns[: -(n - 1)])
+    return out
 
 
 def _roll_mean(values: pd.Series, n: int, day: pd.Series) -> pd.Series:
@@ -352,43 +358,66 @@ def _roll_sum(values: pd.Series, n: int, day: pd.Series) -> pd.Series:
     return out
 
 
-def _prior_tod_median(values: pd.Series, day: pd.Series, clock: pd.Series, window: int = 20) -> pd.Series:
-    frame = pd.DataFrame({"day": day.to_numpy(), "clock": clock.to_numpy(), "v": values.to_numpy()})
-    frame = frame.dropna(subset=["v"])
-    if frame.empty:
+def _prior_tod_median(values: pd.Series, day: pd.Series | np.ndarray,
+                      clock: pd.Series | np.ndarray, window: int = 20) -> pd.Series:
+    d_arr = np.asarray(day)
+    c_arr = np.asarray(clock)
+    v_arr = values.to_numpy(dtype=float)
+    valid = np.isfinite(v_arr)
+    if not valid.any():
         return pd.Series(np.nan, index=values.index, dtype=float)
-    pivot = frame.pivot_table(index="day", columns="clock", values="v", aggfunc="last", dropna=False)
-    pivot = pivot.sort_index(axis=0).sort_index(axis=1)
-    prior = pivot.rolling(window, min_periods=window).median().shift(1)
-    stacked = prior.stack(future_stack=True)
-    keys = pd.MultiIndex.from_arrays([day.to_numpy(), clock.to_numpy()])
-    return pd.Series(stacked.reindex(keys).to_numpy(), index=values.index, dtype=float)
+    udays, day_inv = np.unique(d_arr[valid], return_inverse=True)
+    uclocks, clk_inv = np.unique(c_arr[valid], return_inverse=True)
+    mat = np.full((len(udays), len(uclocks)), np.nan, dtype=float)
+    mat[day_inv, clk_inv] = v_arr[valid]
+    prior = np.full_like(mat, np.nan)
+    if len(udays) > window:
+        win = sliding_window_view(mat[:-1], window, axis=0)
+        prior[window:] = np.median(win, axis=-1)
+    d_pos = np.searchsorted(udays, d_arr)
+    c_pos = np.searchsorted(uclocks, c_arr)
+    in_d = (d_pos < len(udays)) & (udays[np.minimum(d_pos, len(udays) - 1)] == d_arr)
+    in_c = (c_pos < len(uclocks)) & (uclocks[np.minimum(c_pos, len(uclocks) - 1)] == c_arr)
+    ok = in_d & in_c
+    out = np.full(len(v_arr), np.nan, dtype=float)
+    out[ok] = prior[d_pos[ok], c_pos[ok]]
+    return pd.Series(out, index=values.index, dtype=float)
 
 
-def _sector_return_frame(sector: pd.DataFrame | None, base_index: pd.DatetimeIndex) -> dict[str, pd.Series]:
-    out = {name: pd.Series(np.nan, index=base_index, dtype=float)
-           for name in ("sector_ret_1b", "sector_ret_3b", "sector_ret_12b", "sector_lead_1b")}
+def _precompute_sector_returns(sector: pd.DataFrame | None) -> dict[str, pd.Series] | None:
     if sector is None or sector.empty:
-        return out
+        return None
     s = sector.sort_index()
-    sday = pd.Series(s.index.normalize(), index=s.index)
+    sday = s.index.normalize().as_unit("ns").asi8
     close = s.Close.astype(float)
+    out: dict[str, pd.Series] = {}
     for n, name in ((1, "sector_ret_1b"), (3, "sector_ret_3b"), (12, "sector_ret_12b")):
         r = close.pct_change(n, fill_method=None)
         # pct_change(n) spans n+1 contiguous bars (t-n .. t) inside the same session.
         r.loc[~_contig_mask(s.index, sday, n + 1)] = np.nan
-        out[name] = r.reindex(base_index)
+        out[name] = r
     r1 = close.pct_change(1, fill_method=None)
     r1.loc[~_contig_mask(s.index, sday, 2)] = np.nan
     lead = r1.shift(1)
     # Require both t-2..t-1 (in r1) and t-1..t (in lead) to be contiguous in the same session.
     lead.loc[~_contig_mask(s.index, sday, 2)] = np.nan
-    out["sector_lead_1b"] = lead.reindex(base_index)
+    out["sector_lead_1b"] = lead
     return out
 
 
+def _sector_return_frame(sector: pd.DataFrame | None, base_index: pd.DatetimeIndex,
+                         precomputed: dict[str, pd.Series] | None = None) -> dict[str, pd.Series]:
+    if precomputed is None:
+        precomputed = _precompute_sector_returns(sector)
+    if precomputed is None:
+        return {name: pd.Series(np.nan, index=base_index, dtype=float)
+                for name in ("sector_ret_1b", "sector_ret_3b", "sector_ret_12b", "sector_lead_1b")}
+    return {name: series.reindex(base_index) for name, series in precomputed.items()}
+
+
 def candidate_features(x: pd.DataFrame, base: pd.DataFrame,
-                       sector_ohlcv: pd.DataFrame | None = None) -> pd.DataFrame:
+                       sector_ohlcv: pd.DataFrame | None = None,
+                       *, sector_returns: dict[str, pd.Series] | None = None) -> pd.DataFrame:
     """18 causal candidate features on base.index (bars <= t only)."""
     if base.empty:
         return pd.DataFrame(columns=CANDIDATE_FEATURES, index=base.index, dtype=float)
@@ -399,11 +428,11 @@ def candidate_features(x: pd.DataFrame, base: pd.DataFrame,
     if clean.empty:
         return pd.DataFrame(np.nan, columns=CANDIDATE_FEATURES, index=base.index)
     idx = clean.index
-    day = pd.Series(idx.normalize(), index=idx)
-    pos = pd.Series(0, index=idx).groupby(day.to_numpy()).cumcount()
-    clock = pd.Series(idx.hour * 60 + idx.minute, index=idx)
+    gday = idx.normalize().as_unit("ns").asi8
+    day = gday
+    pos = pd.Series(0, index=idx).groupby(gday).cumcount()
+    clock = idx.hour * 60 + idx.minute
     o, h, l, c, v = (clean[k].astype(float) for k in ("Open", "High", "Low", "Close", "Volume"))
-    gday = day.to_numpy()
 
     out = pd.DataFrame(index=base.index, dtype=float)
     # ORB features: first 3 bars (15m) / first 6 bars (30m) of the session.
@@ -431,13 +460,13 @@ def candidate_features(x: pd.DataFrame, base: pd.DataFrame,
 
     # Gap features. gap_vs_atr20 uses the previous 20 completed sessions' daily true range.
     daily = pd.DataFrame({
-        "high": h.groupby(day).max(), "low": l.groupby(day).min(), "close": c.groupby(day).last(),
+        "high": h.groupby(gday).max(), "low": l.groupby(gday).min(), "close": c.groupby(gday).last(),
     })
     dprev = daily.close.shift(1)
     dtr = pd.concat([daily.high - daily.low, (daily.high - dprev).abs(), (daily.low - dprev).abs()], axis=1).max(axis=1)
     datr20 = dtr.rolling(20, min_periods=20).mean().shift(1)
     datr20_pct = datr20 / dprev
-    atr_map = datr20_pct.reindex(base.index.normalize().to_numpy()).to_numpy()
+    atr_map = datr20_pct.reindex(base.index.normalize().as_unit("ns").asi8).to_numpy()
     out["gap_fade_interaction"] = -base["gap_pct"] * base["session_return"]
     out["gap_vs_atr20"] = base["gap_pct"].to_numpy() / np.where(np.isfinite(atr_map) & (atr_map > 0), atr_map, np.nan)
 
@@ -481,7 +510,7 @@ def candidate_features(x: pd.DataFrame, base: pd.DataFrame,
     out["nifty_lag3_beta_resid"] = base["ret_3b"].astype(float) - beta * base["mkt_ret_3b"].astype(float)
 
     # Sector relative returns and lagged sector 1-bar return.
-    sec = _sector_return_frame(sector_ohlcv, base.index)
+    sec = _sector_return_frame(sector_ohlcv, base.index, precomputed=sector_returns)
     out["sector_rel_ret_3b"] = base["ret_3b"].astype(float) - sec["sector_ret_3b"]
     out["sector_rel_ret_12b"] = base["ret_12b"].astype(float) - sec["sector_ret_12b"]
     out["sector_lead_1b"] = sec["sector_lead_1b"]
@@ -1014,6 +1043,7 @@ def build_panel_and_audit(root: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
     else:
         benchmark_ohlcv = market
         benchmark_target_source = f"{ARCHIVE_REL}/symbol={R.NIFTY_SYMBOL} (Close fallback, 09:25..15:30)"
+    sector_rets_cache = {name: _precompute_sector_returns(df) for name, df in sector_raw.items()}
     meta, empty_meta, has_roster, meta_source, roster_exists = load_metadata(root)
     paths = local_archive_paths(root)
     archive_symbols = archive_symbol_names(root)
@@ -1041,7 +1071,10 @@ def build_panel_and_audit(root: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
     prefix_checks: dict[str, bool] = {}
     parts: list[pd.DataFrame] = []
 
-    for sym, path in sorted(paths.items()):
+    total_paths = len(paths)
+    for sym_i, (sym, path) in enumerate(sorted(paths.items()), 1):
+        if sym_i % 100 == 0 or sym_i == total_paths:
+            print(f"  processed {sym_i}/{total_paths} archive symbols (liquid={len(liquid_symbols)})", flush=True)
         x = load_archive_frame(path)
         if x.empty:
             continue
@@ -1092,13 +1125,17 @@ def build_panel_and_audit(root: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
                               np.asarray(cumulative["liquid_mis_ok"], dtype=bool)):
             raise AssertionError(f"{sym}: liquid_mis_ok mask diverged from PR4 symbol_features")
         day_idx = base.index.normalize()
-        sess_stage = pd.DataFrame(index=pd.DatetimeIndex(day_idx.unique()).sort_values())
+        day_ns = day_idx.as_unit("ns").asi8
+        udays_ns, day_inv = np.unique(day_ns, return_inverse=True)
+        sess_stage = pd.DataFrame({"session": pd.to_datetime(udays_ns, unit="ns", utc=True).tz_convert(IST)})
         for name, mask in cumulative.items():
             arr = np.asarray(mask, dtype=bool)
             stage_row_counts[name] += int(arr.sum())
-            sess_stage[name] = pd.Series(arr, index=day_idx).groupby(level=0).any().reindex(sess_stage.index)
+            out_day = np.zeros(len(udays_ns), dtype=bool)
+            np.logical_or.at(out_day, day_inv, arr)
+            sess_stage[name] = out_day
         sess_stage["symbol"] = sym
-        stage_records.append(sess_stage.reset_index().rename(columns={"index": "session"}))
+        stage_records.append(sess_stage)
 
         decisions = base.index[np.asarray(cumulative["liquid_mis_ok"], dtype=bool)]
         if len(decisions):
@@ -1109,7 +1146,10 @@ def build_panel_and_audit(root: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
         sector_frame = sector_raw.get(sector_name) if sector_name else None
         if sector_frame is None:
             symbol_missing_sector.append(sym)
-        cand = candidate_features(x, base, sector_frame)
+        cand = candidate_features(
+            x, base, sector_frame,
+            sector_returns=sector_rets_cache.get(sector_name) if sector_name else None,
+        )
         targets = make_targets(x, decisions, benchmark_ohlcv, sector_frame)
         valid_exit = targets["raw_session_exit"].notna().to_numpy()
         dec_day = decisions.normalize()
