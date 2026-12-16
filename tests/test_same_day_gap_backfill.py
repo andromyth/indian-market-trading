@@ -486,3 +486,22 @@ def test_main_falls_back_to_scheduler_impersonation_on_403(monkeypatch):
 
     monkeypatch.setattr(sys, "argv", ["same_day_gap_backfill.py", "--date", "2026-11-23"])
     assert gap.main() == 0
+
+
+def test_filename_present_but_partial_roster_and_missing_close(monkeypatch):
+    from unittest.mock import Mock
+    import pandas as pd
+
+    day = date(2026, 12, 15)
+    files = [{"id": "open", "name": "snapshot_20261215_0915.parquet"}]
+    monkeypatch.setattr(gap, "_load_snapshot_files", lambda *_: files)
+    frame = pd.DataFrame({
+        "symbol": ["A", "B"], "actual_observed_price": [100, 0],
+        "quote_status": ["PASS", "PASS"], "cycle_minute_ist": ["2026-12-15T09:15:00+05:30"] * 2,
+    })
+    store = Mock()
+    store.service.files().get_media.return_value.execute.return_value = frame.to_parquet()
+    gaps = gap.snapshot_symbol_gaps(store, day, ["A", "B"])
+    assert len(gaps) == 76
+    assert gaps["20261215_0915"] == ["B"]
+    assert gaps["20261215_1530"] == ["A", "B"]

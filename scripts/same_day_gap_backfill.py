@@ -10,6 +10,8 @@ predictions itself and never runs during the cash session.
 from __future__ import annotations
 
 import argparse
+import io
+import tempfile
 import json
 import os
 import re
@@ -231,12 +233,15 @@ def _request_json(
         return exc.code, body
 
 
-def start_backfill(url: str, token: str, session_date: date, symbols: list[str]) -> dict[str, Any]:
+def start_backfill(url: str, token: str, session_date: date, symbols: list[str], *, exact_symbols: bool = False) -> dict[str, Any]:
+    payload = backfill_payload(session_date, symbols)
+    if exact_symbols:
+        payload["symbols"] = ",".join(symbols)
     code, body = _request_json(
         f"{url}/backfill",
         token,
         method="POST",
-        payload=backfill_payload(session_date, symbols),
+        payload=payload,
     )
     status = str(body.get("status") or "").upper()
     if code == 202 and status == "BACKFILL_STARTED":
@@ -401,6 +406,82 @@ def _load_snapshot_files(store: Any, session_date: date) -> list[dict[str, Any]]
     return _list_children(store, folder_id) if folder_id else []
 
 
+def snapshot_symbol_gaps(store, session_date, roster, *, repair=False):
+    """Check all 76 canonical observations and optionally fill missing roster rows."""
+    import numpy as np
+    import pandas as pd
+    from audit_all_universe_minute_snapshots import expected_minutes
+    from repair_missing_minute_snapshots import (
+        build_archive_snapshot_frame, load_archive_histories, repair_slot_from_archive,
+    )
+
+    if not roster:
+        raise ValueError("Cannot check snapshot coverage without a roster")
+    files = _load_snapshot_files(store, session_date)
+    by_name = {}
+    for item in files:
+        by_name.setdefault(item["name"], []).append(item)
+    history = None
+    gaps = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        for key in expected_minutes(session_date):
+            minute = pd.Timestamp(datetime.strptime(key, "%Y%m%d_%H%M"), tz=IST)
+            matches = by_name.get(f"snapshot_{key}.parquet", [])
+            if len(matches) > 1:
+                raise ValueError(f"Duplicate canonical snapshots for {key}")
+            frame = pd.DataFrame()
+            valid = set()
+            if matches:
+                raw = store.service.files().get_media(fileId=matches[0]["id"]).execute()
+                frame = pd.read_parquet(io.BytesIO(raw))
+                price = pd.to_numeric(frame["actual_observed_price"], errors="coerce")
+                stamp = pd.to_datetime(frame["cycle_minute_ist"], utc=True, errors="coerce")
+                ok = price.gt(0) & np.isfinite(price) & stamp.eq(minute) & frame["quote_status"].eq("PASS")
+                valid = set(frame.loc[ok, "symbol"])
+            missing = sorted(set(roster) - valid)
+            if not missing:
+                continue
+            if repair:
+                if history is None:
+                    history = load_archive_histories(store, session_date, roster, Path(tmp))
+                recovered = build_archive_snapshot_frame(history, minute, missing)
+                if not recovered.empty:
+                    if not frame.empty:
+                        frame = frame.loc[~frame["symbol"].isin(recovered["symbol"])]
+                    combined = pd.concat([frame, recovered], ignore_index=True)
+                    repair_slot_from_archive(store, minute, combined, roster_size=len(roster),
+                                             work_dir=Path(tmp))
+                    missing = sorted(set(missing) - set(recovered["symbol"]))
+            if missing:
+                gaps[key] = missing
+    return gaps
+
+
+def verify_session(store, session_date, roster):
+    from audit_all_universe_minute_snapshots import run_audit
+    from consolidate_live_5m_into_archive import MIN_SLOT_COVERAGE
+
+    snapshot_symbol_gaps(store, session_date, roster, repair=True)
+    gaps = snapshot_symbol_gaps(store, session_date, roster)
+    report, _ = run_audit(session_date)
+    failures = {k: report[k] for k in (
+        "missing_prediction_minutes", "missing_prediction_manifest_minutes",
+        "corrupt_prediction_manifest_minutes", "prediction_row_count_errors",
+        "prediction_snapshot_link_diagnostics", "prediction_model_diagnostics",
+    ) if report[k]}
+    sparse = []
+    for name, manifest in _load_prediction_manifests(store, session_date):
+        key = MANIFEST_RE.fullmatch(name).group(1)
+        if report["prediction_warmup_until"] <= key < f"{session_date:%Y%m%d}_1530":
+            if int(manifest.get("prediction_count") or 0) < MIN_SLOT_COVERAGE * len(roster):
+                sparse.append(key)
+    print("SESSION_VERIFICATION=" + json.dumps({
+        "missing_symbols_by_snapshot": gaps, "prediction_failures": failures,
+        "sparse_prediction_slots": sparse,
+    }), flush=True)
+    return 1 if gaps or failures or sparse else 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--date", default="", help="NSE session date YYYY-MM-DD")
@@ -414,6 +495,7 @@ def main() -> int:
         default=True,
         help="Repair missing canonical snapshots from archive after backfill (default: true)",
     )
+    parser.add_argument("--strict-session", action="store_true")
     args = parser.parse_args()
 
     session_date = resolve_session_date(args.date or None)
@@ -465,6 +547,28 @@ def main() -> int:
         + json.dumps(state, sort_keys=True),
         flush=True,
     )
+    if args.strict_session:
+        import pandas as pd
+        from consolidate_live_5m_into_archive import _day_snapshots, expected_session_slots
+        snapshot_gaps = snapshot_symbol_gaps(store, session_date, roster)
+        with tempfile.TemporaryDirectory() as tmp:
+            frames = _day_snapshots(store, session_date, set(roster), Path(tmp))
+        bar_gaps = {}
+        for slot in expected_session_slots():
+            stamp = pd.Timestamp(datetime.combine(session_date, slot), tz=IST)
+            missing = sorted(symbol for symbol in roster
+                             if symbol not in frames or stamp not in frames[symbol].index)
+            if missing:
+                bar_gaps[slot.isoformat()] = missing
+        affected = sorted({symbol for missing in [*bar_gaps.values(), *snapshot_gaps.values()]
+                           for symbol in missing})
+        print("SESSION_BACKFILL_GAPS=" + json.dumps({
+            "snapshots": snapshot_gaps, "bars": bar_gaps,
+        }), flush=True)
+        if affected:
+            state["needs_backfill"] = True
+        if not state["needs_backfill"]:
+            return verify_session(store, session_date, roster)
     if not state["needs_backfill"]:
         print(
             "SAME_DAY_BACKFILL_JSON="
@@ -524,7 +628,7 @@ def main() -> int:
     already_completed = should_skip_existing_backfill(
         existing, session_date, force=force, retry_minutes=retry_minutes
     )
-    if already_completed:
+    if already_completed and not (args.strict_session and affected):
         started = {
             "status": "SKIPPED_ALREADY_COMPLETED",
             "previous_status": existing.get("status"),
@@ -532,7 +636,10 @@ def main() -> int:
         }
         current = existing
     else:
-        started = start_backfill(url, token, session_date, symbols)
+        if args.strict_session and affected:
+            started = start_backfill(url, token, session_date, affected, exact_symbols=True)
+        else:
+            started = start_backfill(url, token, session_date, symbols)
         if str(started.get("status") or "").upper() == "BACKFILL_OUTSIDE_ALLOWED_WINDOW":
             print(
                 "SAME_DAY_BACKFILL_TRIGGER=" + json.dumps(started, sort_keys=True),
@@ -552,7 +659,7 @@ def main() -> int:
                 ),
                 flush=True,
             )
-            return 0
+            return 1 if args.strict_session else 0
         current = wait_for_backfill(
             url,
             token,
@@ -607,6 +714,8 @@ def main() -> int:
         ),
         flush=True,
     )
+    if args.strict_session and classify_backfill_status(status) == "DONE":
+        return verify_session(store, session_date, roster)
     return 0 if classify_backfill_status(status) == "DONE" else 1
 
 

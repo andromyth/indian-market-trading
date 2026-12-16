@@ -148,3 +148,17 @@ def test_force_publishes_fail_but_stays_inactive():
     assert out["decision"] == "PROMOTE"
     assert out["active"] is False
     assert json.loads(champion.read("champion.json"))["horizons"]["close"]["verdict"] == "FAIL"
+
+
+def test_scheduled_promotion_uses_exact_run_and_verified_session():
+    candidate, champion = MemoryStore(), MemoryStore()
+    _seed(candidate, rid="passing")
+    status = json.loads(candidate.read("latest.json"))
+    status["status"] = "COMPLETED_PASS"
+    candidate.write("runs/passing/retrain_status.json", json.dumps(status).encode())
+    candidate.write("latest.json", b'{"run_id":"later-failure","status":"FAILED"}')
+    with pytest.raises(RuntimeError, match="promotion checks"):
+        promo.promote(candidate, champion, run_id="passing", required_session="2026-11-19")
+    assert not champion.data
+    result = promo.promote(candidate, champion, run_id="passing", required_session="2026-11-18")
+    assert result["decision"] == "PROMOTE"

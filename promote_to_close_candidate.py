@@ -56,6 +56,11 @@ def _load_candidate(store, run_id: str | None):
     if not rid:
         raise RuntimeError("candidate status has no run_id")
     base = f"runs/{rid}"
+    if run_id and rid != latest.get("run_id"):
+        latest = (_read_json(store, f"{base}/retrain_status.json")
+                  or _read_json(store, f"{base}/retrain_horizon_status.json"))
+        if not latest or latest.get("run_id") != rid or not latest.get("candidate_bundle_sha256"):
+            raise RuntimeError(f"No verified status for candidate {rid}")
     bundle_raw = store.read(f"{base}/candidate_bundle.joblib")
     report_raw = store.read(f"{base}/training_report.json")
     if not bundle_raw or not report_raw:
@@ -131,6 +136,7 @@ def promote(
     dry_run: bool = False,
     force: bool = False,
     activate_after: int = ACTIVATE_AFTER,
+    required_session: str | None = None,
 ) -> dict:
     rid, latest, bundle_raw, sha, report = _load_candidate(candidate_store, run_id)
     deploy = _verify_bundle(bundle_raw)
@@ -142,6 +148,12 @@ def promote(
     trained_through = str(trained_through)[:10]
 
     previous = _read_json(champion_store, "champion.json")
+    if required_session and (
+        trained_through != required_session or latest.get("status") != "COMPLETED_PASS"
+        or verdict != "PASS" or not latest.get("candidate_bundle_sha256")
+        or (previous or {}).get("trained_through", "") > trained_through
+    ):
+        raise RuntimeError(f"Candidate {rid} does not pass promotion checks for {required_session}")
     passed = verdict == "PASS"
     # A per-slot (horizon) bundle is served for its forecasts; BUY/SELL stay gated by the trading verdict and its streak, so a bundle
     # that cannot beat costs is promoted for display with every signal held. A to-close bundle still needs the trading PASS.
@@ -236,6 +248,7 @@ def promote(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run-id", help="candidate run id (default: models/to_close/latest.json)")
+    ap.add_argument("--required-session", help="Require a passing candidate trained through this date")
     ap.add_argument("--dry-run", action="store_true", help="print the decision, write nothing")
     ap.add_argument("--force", action="store_true", help="publish even when the gate verdict is FAIL")
     ap.add_argument("--activate-after", type=int, default=ACTIVATE_AFTER,
@@ -256,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
     champion_store = _make_store(champ_prefix)
     try:
         out = promote(candidate_store, champion_store, run_id=a.run_id, dry_run=a.dry_run,
-                      force=a.force, activate_after=a.activate_after)
+                      force=a.force, activate_after=a.activate_after, required_session=a.required_session)
     except Exception as exc:  # noqa: BLE001 - the workflow must see a clean failure
         print("PROMOTE_ERROR=" + json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
         return 1
