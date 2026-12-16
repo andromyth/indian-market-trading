@@ -55,3 +55,30 @@ def test_build_trade_blotter_classifies_buy_sell_reweight_hold():
     blotter = build_trade_blotter(target_df, current, capital_inr=1_000_000.0, min_trade_delta_wt=0.0025)
     actions = dict(zip(blotter["security_uid"], blotter["action"]))
     assert actions == {"U1": "BUY", "U2": "HOLD", "U3": "REWEIGHT", "U4": "SELL"}
+
+
+def test_normalize_udiff_cash_rows_filters_ine01_and_deduplicates():
+    from generate_blend_ma10_mom60_targets import _normalize_udiff_cash_rows
+
+    raw = pd.DataFrame(
+        {
+            "symbol": ["ABC", "ABC", "ETF1", "RE1"],
+            "date": ["2026-12-16"] * 4,
+            "series": ["BE", "EQ", "EQ", "BE"],
+            "ISIN": ["INE123A01011", "INE123A01011", "INF123A01011", "INE123A20011"],
+            "open": [100.0, 101.0, 50.0, 10.0],
+            "high": [105.0, 106.0, 51.0, 11.0],
+            "low": [99.0, 100.0, 49.0, 9.0],
+            "close": [102.0, 103.0, 50.5, 10.5],
+            "ltp": [102.0, 103.0, 50.5, 10.5],
+            "prev_close": [100.0, 100.0, 50.0, 10.0],
+            "volume": [1000, 2000, 5000, 100],
+            "traded_value": [1e5, 2e5, 2.5e5, 1e3],
+            "num_trades": [10, 20, 30, 5],
+        }
+    )
+    out = _normalize_udiff_cash_rows(raw)
+    assert len(out) == 1
+    assert out.iloc[0]["symbol"] == "ABC"
+    assert out.iloc[0]["series"] == "EQ"
+    assert out.iloc[0]["security_uid"] == "INE123A01_ABC"

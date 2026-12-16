@@ -1,0 +1,208 @@
+"""Streamlit page: Non-F&O Delivery + 60d Momentum (`blend_ma10_mom60`) Top-50 Basket.
+
+Open with ``streamlit run app.py`` (auto-discovered under pages/) or
+``streamlit run pages/2_Delivery_Momentum_Basket.py``.
+"""
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+from generate_blend_ma10_mom60_targets import (
+    DEFAULT_STATE_PATH,
+    REMOTE_NSE_OFFICIAL,
+    build_trade_blotter,
+)
+from nse_corporate_actions_layer import DEFAULT_CACHE_DIR
+from persistent_store import GoogleDriveStore
+
+LOCAL_TARGETS_LATEST = DEFAULT_CACHE_DIR / "targets_blend_ma10_mom60_latest.csv"
+LOCAL_TRADES_LATEST = DEFAULT_CACHE_DIR / "trades_blend_ma10_mom60_latest.csv"
+FOLDER_MIME = "application/vnd.google-apps.folder"
+
+st.set_page_config(page_title="Delivery + Momentum Top-50 Basket", layout="wide")
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _drive_store() -> GoogleDriveStore | None:
+    try:
+        return GoogleDriveStore()
+    except Exception:
+        return None
+
+
+def _read_drive_file(store: GoogleDriveStore, filename: str) -> bytes | None:
+    parent = store.root_id
+    for part in REMOTE_NSE_OFFICIAL.split("/"):
+        hit = store._find_child(parent, part, FOLDER_MIME)
+        if not hit:
+            return None
+        parent = hit["id"]
+    item = store._find_child(parent, filename)
+    if not item:
+        return None
+    raw = store.service.files().get_media(fileId=item["id"]).execute()
+    return raw.read() if hasattr(raw, "read") else bytes(raw)
+
+
+def _load_csv_local_or_drive(local_path: Path, filename: str) -> tuple[pd.DataFrame, str]:
+    if local_path.exists() and local_path.stat().st_size > 0:
+        return pd.read_csv(local_path), "Local cache"
+    # Fallback to latest dated CSV locally if _latest not present
+    dated = sorted(DEFAULT_CACHE_DIR.glob(filename.replace("_latest", "_20*")))
+    if dated:
+        return pd.read_csv(dated[-1]), f"Local cache ({dated[-1].name})"
+    store = _drive_store()
+    if store is not None:
+        raw = _read_drive_file(store, filename)
+        if raw:
+            return pd.read_csv(io.BytesIO(raw)), "Google Drive"
+    return pd.DataFrame(), "Unavailable"
+
+
+def _load_state_local_or_drive() -> tuple[dict[str, Any], str]:
+    if DEFAULT_STATE_PATH.exists() and DEFAULT_STATE_PATH.stat().st_size > 0:
+        return json.loads(DEFAULT_STATE_PATH.read_text(encoding="utf-8")), "Local cache"
+    store = _drive_store()
+    if store is not None:
+        raw = _read_drive_file(store, DEFAULT_STATE_PATH.name)
+        if raw:
+            return json.loads(raw.decode("utf-8")), "Google Drive"
+    return {}, "Unavailable"
+
+
+st.title("Non-F&O Delivery + Momentum Top-50 Basket (`blend_ma10_mom60`)")
+st.caption(
+    "Frozen contract: NSE cash EQ (`INE%01%`), Non-F&O PIT, Close >= ₹20, 20d ADV >= ₹2 Cr | "
+    "`0.70 * rank(deliv_ma10) + 0.30 * rank(ret_60)` | Top-50 with 150-rank hysteresis | "
+    "Inverse-20d-vol weights (5% max cap) | Execute at `t+1` open or VWAP."
+)
+
+targets_df, targets_src = _load_csv_local_or_drive(LOCAL_TARGETS_LATEST, "targets_blend_ma10_mom60_latest.csv")
+trades_df, trades_src = _load_csv_local_or_drive(LOCAL_TRADES_LATEST, "trades_blend_ma10_mom60_latest.csv")
+state, state_src = _load_state_local_or_drive()
+
+with st.sidebar:
+    st.subheader("Portfolio Sizing")
+    capital_lakhs = st.number_input(
+        "Capital (₹ Lakhs)",
+        min_value=1.0,
+        max_value=50000.0,
+        value=100.0,
+        step=10.0,
+    )
+    capital_inr = float(capital_lakhs) * 100_000.0
+    action_filter = st.multiselect(
+        "Blotter actions",
+        ["SELL", "BUY", "REWEIGHT", "HOLD"],
+        default=["SELL", "BUY", "REWEIGHT"],
+    )
+    st.divider()
+    st.caption(f"Targets source: {targets_src}")
+    st.caption(f"State source: {state_src}")
+    st.caption(f"Last rebalance: {state.get('last_rebalance_date', 'N/A')}")
+
+if targets_df.empty:
+    st.warning(
+        "No `targets_blend_ma10_mom60_latest.csv` found locally or in Drive. "
+        "Run `python generate_blend_ma10_mom60_targets.py --seed-continuous-state --commit-state` first."
+    )
+    st.stop()
+
+# Dynamically rescale blotter notional & shares to chosen capital_inr
+if not targets_df.empty and state.get("holdings"):
+    # Recompute blotter against prior state if available, otherwise display stored trades scaled
+    pass
+
+scaled_trades = trades_df.copy()
+if not scaled_trades.empty and "delta_wt_%" in scaled_trades.columns:
+    scaled_trades["notional_inr"] = (scaled_trades["delta_wt_%"] / 100.0 * capital_inr).round(0)
+    scaled_trades["est_shares"] = np.where(
+        pd.to_numeric(scaled_trades["close"], errors="coerce") > 0,
+        (scaled_trades["notional_inr"] / pd.to_numeric(scaled_trades["close"], errors="coerce")).round(0),
+        0,
+    ).astype(int)
+    scaled_trades["pct_of_adv"] = np.where(
+        pd.to_numeric(scaled_trades["adv_cr"], errors="coerce") > 0,
+        (scaled_trades["notional_inr"].abs() / (pd.to_numeric(scaled_trades["adv_cr"], errors="coerce") * 1e7) * 100.0).round(2),
+        np.nan,
+    )
+
+# Top summary KPIs
+sig_date_str = (
+    str(pd.to_datetime(targets_df["date"]).max().date())
+    if "date" in targets_df.columns
+    else str(state.get("last_rebalance_date", "Latest"))
+)
+one_way_to = 0.5 * float(scaled_trades["delta_wt_%"].abs().sum()) if not scaled_trades.empty else 0.0
+buys = int((scaled_trades["action"] == "BUY").sum()) if not scaled_trades.empty else 0
+sells = int((scaled_trades["action"] == "SELL").sum()) if not scaled_trades.empty else 0
+rews = int((scaled_trades["action"] == "REWEIGHT").sum()) if not scaled_trades.empty else 0
+
+c1, c2, c3, c4, c5 = st.columns(5)
+c1.metric("Signal Date", sig_date_str)
+c2.metric("Target Positions", f"{len(targets_df)}")
+c3.metric("Max Target Wt", f"{targets_df['target_weight'].max() * 100:.2f}%")
+c4.metric("1-Way Turnover", f"{one_way_to:.1f}%")
+c5.metric("Orders (S / B / R)", f"{sells} / {buys} / {rews}")
+
+tab_blotter, tab_targets, tab_bench = st.tabs(
+    ["Rebalance Blotter", "Top-50 Target Holdings", "Validated Backtest & Holdout"]
+)
+
+with tab_blotter:
+    if scaled_trades.empty:
+        st.info("Trade blotter not available.")
+    else:
+        view = scaled_trades[scaled_trades["action"].isin(action_filter)].copy()
+        st.dataframe(view, use_container_width=True, hide_index=True)
+        st.download_button(
+            "Download Rebalance Blotter CSV",
+            data=view.to_csv(index=False).encode("utf-8"),
+            file_name=f"trades_blend_ma10_mom60_{sig_date_str.replace('-', '')}.csv",
+            mime="text/csv",
+        )
+
+with tab_targets:
+    tview = targets_df.copy()
+    tview["target_wt_%"] = (tview["target_weight"] * 100.0).round(2)
+    tview["target_inr"] = (tview["target_weight"] * capital_inr).round(0)
+    tview["adv_cr"] = (tview["adv_20d_inr"] / 1e7).round(2)
+    tview["ret_60_%"] = (tview["ret_60"] * 100.0).round(2)
+    tview["deliv_ma10"] = tview["deliv_ma10"].round(2)
+    tview["score"] = tview["blend_ma10_mom60"].round(4)
+    cols = [
+        c for c in ("rank", "symbol", "was_held", "close", "target_wt_%", "target_inr", "adv_cr", "deliv_ma10", "ret_60_%", "score")
+        if c in tview.columns
+    ]
+    st.dataframe(tview[cols], use_container_width=True, hide_index=True)
+    st.download_button(
+        "Download Target Basket CSV",
+        data=tview[cols].to_csv(index=False).encode("utf-8"),
+        file_name=f"targets_blend_ma10_mom60_{sig_date_str.replace('-', '')}.csv",
+        mime="text/csv",
+    )
+
+with tab_bench:
+    st.markdown(
+        """
+        **Research Sample (`2016-01-01` .. `2026-05-06`, net of 35 bps RT, `open_t1 -> open_{t+1+h}`):**
+        - `h=10d`: **37.66% CAGR** (Univ `18.39%`, Nifty `12.36%`), **Sharpe 1.51**, **Sortino 2.50**, **MaxDD -32.3%**, **$\text{IR}_{\text{Nifty}}$ 1.22**
+        - `h=20d`: **34.97% CAGR** (Univ `17.95%`, Nifty `12.58%`), **Sharpe 1.34**, **Sortino 2.27**, **MaxDD -31.7%**, **$\text{IR}_{\text{Nifty}}$ 1.21**
+
+        **Single-Shot OOS Holdout (`2026-05-07` .. `2026-12-15`, net of 35 bps RT):**
+        - 20d Rank IC: **+0.0860** ($t=9.93$, positive on **96.2%** of sessions)
+        - `h=10d` continuous: **+10.59%** vs Univ `+4.36%` / Nifty `+8.48%` (**Sharpe 2.04**, MaxDD `-4.9%`)
+        - `h=20d` continuous: **+8.42%** vs Univ `+3.70%` / Nifty `+5.30%` (**Sharpe 1.58**, MaxDD `-2.6%`)
+
+        **Execution Stress (`2016-01-01` .. `2026-12-15`, 35 bps RT):**
+        - `h=10d`: `37.10%` (`open[t+1]`) / `36.63%` (`vwap[t+1]`, SR `1.55`) / `36.40%` (`close[t+1]`, SR `1.56`)
+        - Survives up to `100 bps` RT (`29.91%` CAGR at `10d`, `30.26%` at `20d`).
+        """
+    )

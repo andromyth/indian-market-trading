@@ -1,0 +1,72 @@
+name: Blend MA10 Mom60 Delivery Rebalance
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_rebalance:
+        description: 'Force rebalance even if < 10 sessions elapsed'
+        required: false
+        default: 'false'
+      capital_inr:
+        description: 'Reference portfolio capital in INR'
+        required: false
+        default: '10000000'
+  # Runs weekdays at 20:00 IST (14:30 UTC), after NSE EOD & MTO delivery syncs.
+  schedule:
+    - cron: '30 14 * * 1-5'
+
+concurrency:
+  group: blend-ma10-mom60-rebalance
+  cancel-in-progress: false
+
+jobs:
+  rebalance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Verify Google Drive authentication
+        env:
+          GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+        run: |
+          python - <<'PY'
+          from persistent_store import drive_status
+          status = drive_status(require_write=True)
+          print(status)
+          if not status.get("configured") or status.get("reachable") is False or status.get("write_ready") is False:
+              raise SystemExit("Google Drive read/write preflight failed: " + str(status.get("reason", "write authorization is not ready")))
+          PY
+
+      - name: Refresh NSE EOD+MTO+CA and generate blend_ma10_mom60 targets
+        env:
+          GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+          FORCE_REBALANCE: ${{ inputs.force_rebalance }}
+          CAPITAL_INR: ${{ inputs.capital_inr }}
+        run: |
+          set -euo pipefail
+          EXTRA=""
+          if [ "${FORCE_REBALANCE:-false}" = "true" ]; then
+            EXTRA="--force"
+          fi
+          CAP="${CAPITAL_INR:-10000000}"
+          python -u generate_blend_ma10_mom60_targets.py \
+            --refresh \
+            --respect-cadence \
+            --commit-state \
+            --sync-drive \
+            --capital "$CAP" \
+            $EXTRA
