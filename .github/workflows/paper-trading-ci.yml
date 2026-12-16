@@ -10,6 +10,10 @@ on:
       - "paper_trading.py"
       - "ui_charts.py"
       - "tests/test_paper_trading.py"
+      - "scripts/paper_trading_memory.py"
+      - "PAPER_TRADING.md"
+      - "PAPER_TRADING_MEMORY.md"
+      - ".gitignore"
       - ".github/workflows/paper-trading-ci.yml"
   pull_request:
     branches:
@@ -19,6 +23,10 @@ on:
       - "paper_trading.py"
       - "ui_charts.py"
       - "tests/test_paper_trading.py"
+      - "scripts/paper_trading_memory.py"
+      - "PAPER_TRADING.md"
+      - "PAPER_TRADING_MEMORY.md"
+      - ".gitignore"
       - ".github/workflows/paper-trading-ci.yml"
   workflow_dispatch:
 
@@ -39,6 +47,8 @@ jobs:
       - name: Install focused test dependencies
         run: python -m pip install --upgrade pip pandas streamlit pytest
       - name: Compile application and simulator
-        run: python -m compileall -q app.py paper_trading.py ui_charts.py
+        run: python -m compileall -q app.py paper_trading.py ui_charts.py scripts/paper_trading_memory.py
+      - name: Verify paper-trading memory is not published
+        run: python scripts/paper_trading_memory.py privacy
       - name: Run paper-trading tests
         run: python -m pytest -q tests/test_paper_trading.py

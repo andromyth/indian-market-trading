@@ -14,6 +14,17 @@ oauth_client_secret*.json
 data/paper_trading.sqlite3*
 data/paper_trading_memory.json*
 
+# Paper-trading permanent memory must never be published. It holds private
+# account, fill, balance and P&L history. These patterns also cover paths set
+# via PAPER_TRADING_DB_PATH / PAPER_TRADING_MEMORY_PATH and the Drive staging
+# location.
+paper_trading*.sqlite3*
+*paper_trading_memory*.json
+production_data/paper_trading/
+
+# Streamlit secrets (Google Drive credentials used by the permanent memory)
+.streamlit/secrets.toml
+
 # Python bytecode and test caches
 __pycache__/
 *.py[cod]
