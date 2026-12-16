@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import features_5m as F  # noqa: E402
 from assemble_native_5m_bars import _frame  # noqa: E402
 from scripts.intraday_signal_discovery import (  # noqa: E402
     CUTOFF,
@@ -157,12 +158,11 @@ def main() -> int:
         elig = elig.copy()
         elig["symbol"] = sym
         elig["session"] = elig.index
-        # Causal FNO membership check
-        if sym in fno_indexed:
-            fno_df = fno_indexed[sym]
-            fno_days = elig.index.tz_localize(None).normalize()
-            fno_sub = fno_df.reindex(fno_days)
-            elig["fno_available"] = (fno_sub["fno_available"].to_numpy() == 1)
+        # Causal FNO membership check (strictly prior session within 7d)
+        fno_sym = fno_indexed.get(sym)
+        if fno_sym is not None:
+            fno_res = F._fno_asof(pd.DatetimeIndex(elig.index), fno_sym)
+            elig["fno_available"] = (fno_res["fno_available"].to_numpy() == 1.0)
         else:
             elig["fno_available"] = False
         daily_records.append(elig.reset_index(drop=True))
