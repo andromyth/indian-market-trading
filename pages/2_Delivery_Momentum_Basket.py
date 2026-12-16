@@ -264,6 +264,45 @@ with tab_paper:
         except Exception as exc:
             st.error(f"Unable to load Delivery paper book: {exc}")
 
+        with st.expander("Danger zone · Wipe paper-trading memory & restart fresh", expanded=False):
+            st.caption(
+                "Permanently clears all paper-trading fills, daily P&L history, local SQLite/JSON, and connected Google Drive memory."
+            )
+            wipe_choice = st.radio(
+                "Restart mode after wipe",
+                [
+                    f"Restart fresh (₹{capital_inr:,.0f} Delivery + ₹5,000 Intraday)",
+                    "Leave uninitialized",
+                ],
+                key="basket_wipe_mode",
+            )
+            confirm_wipe = st.checkbox(
+                "I confirm permanently wiping paper-trading memory to restart fresh.",
+                key="basket_wipe_confirm",
+            )
+            if st.button(
+                "Wipe Paper Memory & Restart Fresh",
+                key="basket_wipe_btn",
+                disabled=not confirm_wipe,
+            ):
+                create_fresh_acct = wipe_choice.startswith("Restart fresh")
+                del_res = paper_trading.delete_account_memory(
+                    create_fresh=create_fresh_acct,
+                    initial_cash=float(capital_inr) + 5_000.0,
+                )
+                st.session_state.pop("paper_memory_hydrated", None)
+                st.session_state.pop("paper_memory_last_sync_sig", None)
+                st.session_state.pop("basket_wipe_confirm", None)
+                if del_res.get("drive_error"):
+                    st.warning(f"Local memory wiped, Drive deletion failed: {del_res['drive_error']}")
+                elif not del_res.get("drive_configured"):
+                    st.warning(
+                        "Local memory wiped. Google Drive is not configured here — trigger the 'Wipe Paper-Trading Memory & Restart Fresh' GitHub workflow if Drive also holds memory."
+                    )
+                else:
+                    st.success("Paper-trading memory wiped locally and on Google Drive.")
+                st.rerun()
+
 with tab_health:
     if not health:
         st.info(

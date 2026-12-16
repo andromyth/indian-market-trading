@@ -1,0 +1,95 @@
+name: Wipe Paper-Trading Memory & Restart Fresh
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_phrase:
+        description: "Type WIPE in all caps to permanently erase Drive paper-trading memory"
+        required: true
+        default: ""
+      restart_mode:
+        description: "After wiping Drive memory: create a clean fresh account or leave uninitialized"
+        required: true
+        type: choice
+        options: ["restart_fresh", "leave_uninitialized"]
+        default: "restart_fresh"
+      delivery_capital_inr:
+        description: "Fresh Delivery capital in INR when restart_mode = restart_fresh"
+        required: false
+        default: "10000000"
+      reset_basket_state:
+        description: "Also clear blend_ma10_mom60_portfolio_state.json on Drive"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blend-ma10-mom60-rebalance
+  cancel-in-progress: false
+
+jobs:
+  wipe-paper-memory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validate explicit WIPE confirmation phrase
+        env:
+          CONFIRM_PHRASE: ${{ inputs.confirm_phrase }}
+        run: |
+          if [ "${CONFIRM_PHRASE:-}" != "WIPE" ]; then
+            echo "Refusing wipe: confirm_phrase must be exactly 'WIPE'."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Verify Google Drive authentication
+        env:
+          GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+        run: |
+          python - <<'PY'
+          from persistent_store import drive_status
+          status = drive_status(require_write=True)
+          print(status)
+          if not status.get("configured") or status.get("reachable") is False or status.get("write_ready") is False:
+              raise SystemExit("Google Drive read/write preflight failed: " + str(status.get("reason", "write authorization is not ready")))
+          PY
+
+      - name: Wipe Drive paper-trading memory cleanly
+        env:
+          GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+          RESTART_MODE: ${{ inputs.restart_mode }}
+          DELIVERY_CAP: ${{ inputs.delivery_capital_inr }}
+          RESET_STATE: ${{ inputs.reset_basket_state }}
+        run: |
+          set -euo pipefail
+          python scripts/paper_trading_memory.py privacy
+          EXTRA=""
+          if [ "${RESTART_MODE:-restart_fresh}" = "leave_uninitialized" ]; then
+            EXTRA="$EXTRA --leave-uninitialized"
+          fi
+          if [ "${RESET_STATE:-false}" = "true" ]; then
+            EXTRA="$EXTRA --reset-strategy-state"
+          fi
+          python -u sync_paper_trading_memory.py \
+            --wipe \
+            --confirm-wipe WIPE \
+            --capital "${DELIVERY_CAP:-10000000}" \
+            $EXTRA
+          python scripts/paper_trading_memory.py privacy

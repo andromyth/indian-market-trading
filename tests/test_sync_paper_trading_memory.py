@@ -103,3 +103,47 @@ def test_sync_initializes_books_idempotently_and_redacts_summary(tmp_path, monke
     assert out2["action"] == "MTM_CONSOLIDATED"
     assert out2["fills_executed_now"] == 0
     assert len(paper_trading.list_fills(segment="DELIVERY")) == 2
+
+
+def test_wipe_paper_memory_cycle_restarts_fresh_and_leaves_uninitialized(tmp_path, monkeypatch):
+    from sync_paper_trading_memory import wipe_paper_memory_cycle
+
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper.sqlite3"))
+    monkeypatch.setenv("PAPER_TRADING_MEMORY_PATH", str(tmp_path / "paper_mem.json"))
+    monkeypatch.setenv("PAPER_TRADING_DRIVE_SYNC", "0")
+
+    adj_p, targets_p, state_p = _write_test_targets_and_adj(tmp_path)
+    sync_paper_memory_cycle(
+        targets_csv=targets_p,
+        state_path=state_p,
+        adj_path=adj_p,
+        init_if_missing=True,
+        delivery_capital_inr=500_000.0,
+        book_rebalance_if_due=True,
+        sync_drive=False,
+    )
+    assert len(paper_trading.list_fills()) == 2
+
+    # 1. Wipe + restart fresh with new capital + reset strategy state
+    w1 = wipe_paper_memory_cycle(
+        create_fresh=True,
+        delivery_capital_inr=250_000.0,
+        sync_drive=False,
+        reset_strategy_state=True,
+        strategy_state_path=state_p,
+    )
+    assert w1["privacy_gate"] == "PASS"
+    assert w1["action"] == "WIPED_RESTARTED_FRESH"
+    assert w1["created_fresh_account"] is True
+    assert w1["strategy_state_reset"] is True
+    assert paper_trading.list_fills() == []
+    acct = paper_trading.get_account(hydrate=False)
+    assert acct is not None and float(acct["delivery_initial_cash"]) == 250_000.0
+    assert json.loads(state_p.read_text(encoding="utf-8")) == {"last_rebalance_date": None, "holdings": {}}
+
+    # 2. Wipe completely (leave uninitialized)
+    w2 = wipe_paper_memory_cycle(create_fresh=False, sync_drive=False)
+    assert w2["action"] == "WIPED_UNINITIALIZED"
+    assert w2["created_fresh_account"] is False
+    assert paper_trading.get_account(hydrate=False) is None
+    assert not (tmp_path / "paper_mem.json").exists()

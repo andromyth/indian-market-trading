@@ -3735,37 +3735,64 @@ def render_paper_trading(
                     )
                     st.rerun(scope="fragment")
 
-        with st.expander("Danger zone · Delete account memory", expanded=False):
+        with st.expander("Danger zone · Wipe paper-trading memory & restart fresh", expanded=False):
             st.caption(
                 "Permanently erases every paper fill, daily history row, the local "
-                "SQLite/JSON memory, and the Google Drive memory copy. A clean "
-                "default account is created afterwards."
+                "SQLite/JSON memory, and the Google Drive copy so you can restart completely fresh."
+            )
+            wipe_col1, wipe_col2 = st.columns(2)
+            wipe_mode = wipe_col1.radio(
+                "After wiping memory",
+                ["Restart fresh with new capital", "Leave uninitialized (setup wizard)"],
+                key="paper_delete_memory_mode",
+            )
+            restart_fresh = wipe_mode == "Restart fresh with new capital"
+            wipe_capital = wipe_col2.number_input(
+                "Fresh starting capital (₹)",
+                min_value=1_000.0,
+                value=float(account["initial_cash"]),
+                step=10_000.0,
+                disabled=not restart_fresh,
+                key="paper_delete_memory_capital",
             )
             confirm_delete_memory = st.checkbox(
-                "I understand this deletes the paper-trading memory on every device.",
+                "I understand this permanently deletes paper-trading memory on this runtime and connected Drive.",
                 key="paper_delete_memory_confirm",
             )
             if st.button(
-                "Delete account memory",
+                "Wipe memory & restart fresh" if restart_fresh else "Wipe memory completely",
                 key="paper_delete_memory_btn",
                 type="primary",
                 disabled=not confirm_delete_memory,
             ):
                 try:
-                    delete_res = delete_account_memory(create_fresh=True)
+                    delete_res = delete_account_memory(
+                        create_fresh=restart_fresh,
+                        initial_cash=float(wipe_capital),
+                        fee_bps=float(account["fee_bps"]),
+                        slippage_bps=float(account["slippage_bps"]),
+                        intraday_margin_multiplier=float(account.get("intraday_margin_multiplier") or 1.0),
+                    )
                     st.session_state.pop("paper_memory_hydrated", None)
                     st.session_state.pop("paper_memory_last_sync_sig", None)
                     st.session_state.pop("paper_delete_memory_confirm", None)
                     if delete_res.get("drive_error"):
                         st.warning(
-                            "Local memory deleted, but Drive deletion failed: "
+                            "Local memory wiped, but Drive deletion failed: "
                             f"{delete_res['drive_error']}"
                         )
-                    else:
+                    elif not delete_res.get("drive_configured"):
                         st.session_state["paper_desk_feedback"] = (
-                            "success",
-                            "Paper-trading memory deleted and a fresh account was created.",
+                            "warning",
+                            "Local paper memory wiped. Google Drive is not configured in this runtime — run the 'Wipe Paper-Trading Memory & Restart Fresh' GitHub workflow to erase Drive memory.",
                         )
+                    else:
+                        msg = (
+                            f"Paper-trading memory wiped cleanly and restarted fresh with ₹{float(wipe_capital):,.0f}."
+                            if restart_fresh
+                            else "Paper-trading memory wiped completely. Create a new account below when ready."
+                        )
+                        st.session_state["paper_desk_feedback"] = ("success", msg)
                     st.rerun(scope="fragment")
                 except Exception as exc:
                     st.error(

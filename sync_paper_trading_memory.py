@@ -179,13 +179,83 @@ def sync_paper_memory_cycle(
     }
 
 
+def wipe_paper_memory_cycle(
+    *,
+    create_fresh: bool = True,
+    delivery_capital_inr: float = 10_000_000.0,
+    sync_drive: bool | None = None,
+    reset_strategy_state: bool = False,
+    strategy_state_path: Path = DEFAULT_STATE_PATH,
+) -> dict[str, Any]:
+    """Wipe local + Google Drive paper-trading memory and optionally restart fresh."""
+    _assert_privacy_gate()
+
+    initial_cash = float(delivery_capital_inr) + float(paper_trading.DEFAULT_INTRADAY_ALLOCATION)
+    del_res = paper_trading.delete_account_memory(
+        create_fresh=create_fresh,
+        initial_cash=initial_cash,
+        sync_drive=sync_drive,
+    )
+    if sync_drive is True and (del_res.get("drive_error") or not del_res.get("drive_deleted")):
+        raise RuntimeError(f"Drive memory deletion failed: {del_res.get('drive_error') or 'unknown error'}")
+
+    strategy_state_reset = False
+    if reset_strategy_state:
+        blank_state = {"last_rebalance_date": None, "holdings": {}}
+        strategy_state_path.parent.mkdir(parents=True, exist_ok=True)
+        strategy_state_path.write_text(json.dumps(blank_state, indent=2), encoding="utf-8")
+        if sync_drive is True:
+            from generate_blend_ma10_mom60_targets import sync_outputs_to_drive
+
+            sync_outputs_to_drive([strategy_state_path])
+        strategy_state_reset = True
+
+    _assert_privacy_gate()
+    return {
+        "privacy_gate": "PASS",
+        "action": "WIPED_RESTARTED_FRESH" if create_fresh else "WIPED_UNINITIALIZED",
+        "local_deleted": bool(del_res.get("local_deleted")),
+        "created_fresh_account": bool(del_res.get("created")),
+        "drive_configured": bool(del_res.get("drive_configured")),
+        "drive_deleted": bool(del_res.get("drive_deleted")),
+        "strategy_state_reset": strategy_state_reset,
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--init-if-missing", action="store_true", help="Create Drive paper account if absent")
-    ap.add_argument("--capital", type=float, default=10_000_000.0, help="Initial Delivery capital INR when initializing")
+    ap.add_argument("--capital", type=float, default=10_000_000.0, help="Delivery capital INR when initializing/restarting")
     ap.add_argument("--book-rebalance-if-due", action="store_true", help="Execute SELL->BUY rebalance if due or unbooked")
+    ap.add_argument("--wipe", action="store_true", help="Permanently wipe local + Drive paper-trading memory")
+    ap.add_argument("--confirm-wipe", default="", help="Must equal 'WIPE' when --wipe is specified")
+    ap.add_argument("--leave-uninitialized", action="store_true", help="With --wipe, leave account deleted instead of restarting fresh")
+    ap.add_argument("--reset-strategy-state", action="store_true", help="With --wipe, also clear blend_ma10_mom60_portfolio_state.json")
     ap.add_argument("--local-only", action="store_true", help="Skip Google Drive sync (offline test/dev)")
     args = ap.parse_args()
+
+    if args.wipe:
+        if str(args.confirm_wipe).strip() != "WIPE":
+            raise SystemExit("Refusing --wipe without explicit --confirm-wipe WIPE")
+        summary = wipe_paper_memory_cycle(
+            create_fresh=not args.leave_uninitialized,
+            delivery_capital_inr=args.capital,
+            sync_drive=False if args.local_only else True,
+            reset_strategy_state=args.reset_strategy_state,
+        )
+        print(json.dumps(summary, indent=2), flush=True)
+        step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if step_summary:
+            with open(step_summary, "a", encoding="utf-8") as fh:
+                fh.write(
+                    f"\n### Paper-Trading Memory Wipe & Restart\n"
+                    f"- **Privacy gate:** `{summary['privacy_gate']}`\n"
+                    f"- **Action:** `{summary['action']}`\n"
+                    f"- **Drive deleted:** `{summary['drive_deleted']}`\n"
+                    f"- **Fresh account created:** `{summary['created_fresh_account']}`\n"
+                    f"- **Strategy state reset:** `{summary['strategy_state_reset']}`\n"
+                )
+        return
 
     summary = sync_paper_memory_cycle(
         init_if_missing=args.init_if_missing,
