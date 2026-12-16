@@ -6,15 +6,16 @@ on:
       - research/intraday-sip-orb
     paths:
       - ".github/workflows/research_intraday_sip_orb.yml"
-      - "scripts/audit_sip_orb_inventory.py"
-      - "scripts/intraday_sip_orb_discovery.py"
       - "intraday_costs.py"
+      - "scripts/intraday_sip_orb_discovery.py"
+      - "tests/test_intraday_costs.py"
+      - "tests/test_intraday_sip_orb_discovery.py"
   workflow_dispatch:
     inputs:
       mode:
-        description: "Execution mode: phase0_audit, phase0_deep, or discover"
+        description: "Execution mode: discover or phase0_audit"
         required: false
-        default: "phase0_deep"
+        default: "discover"
       run_id:
         description: "Optional run_id (default: UTC timestamp)"
         required: false
@@ -48,11 +49,14 @@ jobs:
             "pandas<3" "pyarrow<25" "numpy<2.3" scipy scikit-learn joblib pytest \
             google-api-python-client google-auth google-auth-oauthlib
 
-      - name: Sync Drive inputs and run Phase 0 audit
+      - name: Run SIP+ORB and cost unit tests
+        run: python -m pytest tests/test_intraday_costs.py tests/test_intraday_sip_orb_discovery.py -v
+
+      - name: Sync Drive inputs and run SIP+ORB discovery
         id: run
         shell: bash
         env:
-          MODE: ${{ github.event.inputs.mode || 'phase0_deep' }}
+          MODE: ${{ github.event.inputs.mode || 'discover' }}
           INPUT_RUN_ID: ${{ github.event.inputs.run_id || '' }}
           UPLOAD_TO_DRIVE: ${{ github.event.inputs.upload_to_drive || 'true' }}
         run: |
@@ -63,8 +67,7 @@ jobs:
           mkdir -p "$DRIVE_ROOT" "$OUT_DIR"
           echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
 
-          python - <<'PY' "$DRIVE_ROOT" "$MODE"
-          import csv
+          python - <<'PY' "$DRIVE_ROOT"
           import io
           import json
           import os
@@ -80,7 +83,6 @@ jobs:
           from googleapiclient.http import MediaIoBaseDownload
 
           drive_root = Path(sys.argv[1])
-          mode = sys.argv[2]
           creds = Credentials.from_authorized_user_info(
               json.loads(os.environ["GOOGLE_OAUTH_TOKEN_JSON"]),
               scopes=["https://www.googleapis.com/auth/drive"],
@@ -107,7 +109,7 @@ jobs:
                       q=f"'{fid}' in parents and trashed = false",
                       pageSize=1000,
                       pageToken=page,
-                      fields="nextPageToken,files(id,name,mimeType,size,modifiedTime)",
+                      fields="nextPageToken,files(id,name,mimeType,size)",
                       supportsAllDrives=True,
                       includeItemsFromAllDrives=True,
                   ).execute()
@@ -125,14 +127,6 @@ jobs:
                   cur = hits[0]["id"]
               return cur
 
-          def read_bytes(fid: str) -> bytes:
-              buf = io.BytesIO()
-              dl = MediaIoBaseDownload(buf, svc().files().get_media(fileId=fid, supportsAllDrives=True))
-              done = False
-              while not done:
-                  _, done = dl.next_chunk()
-              return buf.getvalue()
-
           def download_file(fid: str, dest: Path):
               dest.parent.mkdir(parents=True, exist_ok=True)
               tmp = dest.with_suffix(dest.suffix + ".tmp")
@@ -146,254 +140,49 @@ jobs:
           meta_dir = drive_root / "research_meta"
           meta_dir.mkdir(parents=True, exist_ok=True)
 
-          # Phase 0 deep Drive inventory (fast metadata-only check, no 504-parquet download)
-          if mode == "phase0_deep":
-              deep = {}
-              # 1. KAGGLE_DATA_QUALITY_AUDIT.csv full summary
-              root_items = children(ROOT_ID)
-              kdqa = next((x for x in root_items if x["name"] == "KAGGLE_DATA_QUALITY_AUDIT.csv"), None)
-              if kdqa:
-                  rows = list(csv.DictReader(io.StringIO(read_bytes(kdqa["id"]).decode("utf-8", "replace"))))
-                  cats = {}
-                  tfs = {}
-                  eq_files = []
-                  for r in rows:
-                      c = r.get("category", "")
-                      t = r.get("timeframe", "")
-                      cats[c] = cats.get(c, 0) + 1
-                      tfs[t] = tfs.get(t, 0) + 1
-                      if c not in ("INDEX", "BOND", "VOLATILITY") or t == "5minute" and not r.get("file", "").startswith(("BHARATBOND", "NIFTY", "INDIA VIX")):
-                          eq_files.append({"file": r.get("file"), "instrument": r.get("instrument"), "category": c, "timeframe": t, "sessions": r.get("sessions"), "first_date": r.get("first_date"), "last_date": r.get("last_date")})
-                  deep["kaggle_quality_summary"] = {"total": len(rows), "categories": cats, "timeframes": tfs, "non_bond_index_sample": eq_files[:50], "non_bond_index_count": len(eq_files)}
-
-              # 2. List all files in Kaggle_5m_Equity_Source (check non-NIFTY/BOND prefixes)
-              kag_id = descend("Kaggle_5m_Equity_Source")
-              if kag_id:
-                  kag_all = children(kag_id)
-                  prefixes = sorted({x["name"].split("_")[0] for x in kag_all})
-                  non_nb = [x["name"] for x in kag_all if not x["name"].startswith(("BHARATBOND", "NIFTY", "INDIA VIX"))]
-                  deep["kaggle_folder"] = {"total_files": len(kag_all), "unique_prefixes_count": len(prefixes), "non_nifty_bond_files": non_nb[:100]}
-
-              # 3. Inspect raw/2018_2025, raw/2026, raw/2026_expansion, production_data/intraday_1m
-              def quick_list(rel_path: str, limit: int = 100):
-                  fid = descend(rel_path)
-                  if not fid:
-                      return {"exists": False}
-                  items = children(fid)
-                  return {"exists": True, "count": len(items), "sample": [{"name": x["name"], "is_folder": x["mimeType"] == FOLDER, "size": int(x.get("size") or 0)} for x in sorted(items, key=lambda r: r["name"])[:limit]]}
-
-              deep["raw_subdirs"] = {
-                  p: quick_list(p) for p in ("raw/2018_2025", "raw/2026", "raw/2026_expansion", "production_data/intraday_1m")
-              }
-              # Check first child inside production_data/intraday_1m if folder
-              i1m_id = descend("production_data/intraday_1m")
-              if i1m_id:
-                  i1m_items = children(i1m_id)
-                  sub = {}
-                  for it in sorted(i1m_items, key=lambda r: r["name"])[:5]:
-                      if it["mimeType"] == FOLDER:
-                          sub_c = children(it["id"])
-                          sub[it["name"]] = {"count": len(sub_c), "sample": [x["name"] for x in sorted(sub_c, key=lambda r: r["name"])[:10]]}
-                  deep["intraday_1m_nested"] = sub
-
-              # 4. Inspect olo_minute_archive manifests, FNO overlap, and actual timestamp column range
-              fno_id = descend("production_data/nse_official/fno")
-              fno_syms = set()
-              if fno_id:
-                  for it in children(fno_id):
-                      if it["name"] == "fno_daily_features_2024_2026.parquet":
-                          df_fno = pd.read_parquet(io.BytesIO(read_bytes(it["id"])))
-                          d_fno = pd.to_datetime(df_fno["date"], errors="coerce").dt.tz_localize(None)
-                          df_fno = df_fno.loc[d_fno < pd.Timestamp("2026-05-07")]
-                          fno_syms = set(df_fno["symbol"].astype(str).str.strip().str.upper().str.replace(".NS", "", regex=False))
-
-              min_rel = "production_data/nse_official/intraday_seed/olo_minute_archive"
-              min_id = descend(min_rel)
-              min_deep = {"exists": bool(min_id)}
-              if min_id:
-                  top_min = children(min_id)
-                  for mf in ("SEED_MANIFEST.json", "SEED_PARTITION_MANIFEST.json"):
-                      hit = next((x for x in top_min if x["name"] == mf), None)
-                      if hit:
-                          min_deep[mf] = json.loads(read_bytes(hit["id"]).decode("utf-8", "replace"))
-                  sym_dir = next((x for x in top_min if x["name"] == "symbols" and x["mimeType"] == FOLDER), None)
-                  if sym_dir:
-                      sym_children = children(sym_dir["id"])
-                      min_syms = {x["name"].split("=", 1)[1].strip().upper() for x in sym_children if x["name"].startswith("symbol=")}
-                      min_deep["symbols_count"] = len(min_syms)
-                      min_deep["fno_overlap_count"] = len(min_syms & fno_syms)
-                      min_deep["fno_missing_from_1m_count"] = len(fno_syms - min_syms)
-                      # Sample 5 FNO symbols (both in olo_5m and missing from olo_5m)
-                      by_sym_folder = {x["name"].split("=", 1)[1].strip().upper(): x for x in sym_children if x["name"].startswith("symbol=")}
-                      samples = []
-                      for sym in ("360ONE", "ABB", "ADANIENT", "HDFCBANK", "RELIANCE", "20MICRONS"):
-                          sf = by_sym_folder.get(sym)
-                          if not sf:
-                              samples.append({"symbol": sym, "present": False})
-                              continue
-                          files = [f for f in children(sf["id"]) if f["name"].endswith(".parquet")]
-                          if not files:
-                              samples.append({"symbol": sym, "present": True, "parquet": False})
-                              continue
-                          df_m = pd.read_parquet(io.BytesIO(read_bytes(files[0]["id"])))
-                          tcol = next((c for c in df_m.columns if str(c).lower() in ("timestamp", "datetime", "date")), None)
-                          ts = pd.to_datetime(df_m[tcol] if tcol else df_m.index, errors="coerce")
-                          ts = pd.DatetimeIndex(ts)
-                          ts = ts.tz_localize("Asia/Kolkata") if ts.tz is None else ts.tz_convert("Asia/Kolkata")
-                          pre = ts[ts < pd.Timestamp("2026-05-07", tz="Asia/Kolkata")]
-                          samples.append({
-                              "symbol": sym, "present": True, "rows_total": int(len(df_m)),
-                              "rows_pre_cutoff": int(len(pre)),
-                              "min_pre": str(pre.min()) if len(pre) else None,
-                              "max_pre": str(pre.max()) if len(pre) else None,
-                              "sessions_pre": int(pre.normalize().nunique()) if len(pre) else 0,
-                              "sources": df_m["source"].value_counts().to_dict() if "source" in df_m.columns else None,
-                          })
-                      min_deep["fno_samples"] = samples
-              deep["olo_minute_archive"] = min_deep
-
-              # 5. Also inspect olo_5m_archive/backfill_manifest.json top-level keys (excluding huge symbols list)
-              arch_base = descend("production_data/nse_official/intraday_seed/olo_5m_archive")
-              if arch_base:
-                  bm = next((x for x in children(arch_base) if x["name"] == "backfill_manifest.json"), None)
-                  if bm:
-                      bdata = json.loads(read_bytes(bm["id"]).decode("utf-8", "replace"))
-                      deep["olo_5m_backfill_manifest"] = {k: v for k, v in bdata.items() if k != "symbols"}
-
-              (Path("/tmp/sip_orb_outputs") / "phase0_deep_inventory.json").write_text(json.dumps(deep, indent=2))
-              print("PHASE0_DEEP_DONE", flush=True)
-              sys.exit(0)
-
-          # Phase 0 Drive inventory (read-only)
-          if mode == "phase0_audit":
-              inv = {}
-              root_items = children(ROOT_ID)
-              inv["root_items"] = [
-                  {"name": x["name"], "is_folder": x["mimeType"] == FOLDER, "size": int(x.get("size") or 0)}
-                  for x in sorted(root_items, key=lambda r: r["name"].lower())
-              ]
-
-              def list_tree(rel_path: str, max_depth: int = 2):
-                  fid = descend(rel_path)
-                  if not fid:
-                      return {"exists": False}
-                  out = []
-                  def walk(pid: str, prefix: str, depth: int):
-                      for it in sorted(children(pid), key=lambda r: r["name"].lower()):
-                          is_f = it["mimeType"] == FOLDER
-                          out.append({"path": prefix + it["name"], "is_folder": is_f, "size": int(it.get("size") or 0)})
-                          if is_f and depth < max_depth and not it["name"].startswith("symbol="):
-                              walk(it["id"], prefix + it["name"] + "/", depth + 1)
-                  walk(fid, "", 0)
-                  return {"exists": True, "count": len(out), "sample": out[:200]}
-
-              inv["folders"] = {
-                  "Kaggle_5m_Equity_Source": list_tree("Kaggle_5m_Equity_Source", max_depth=2),
-                  "raw": list_tree("raw", max_depth=3),
-                  "processed": list_tree("processed", max_depth=2),
-                  "universe": list_tree("universe", max_depth=2),
-                  "validated": list_tree("validated", max_depth=2),
-                  "features": list_tree("features", max_depth=2),
-                  "production_data": list_tree("production_data", max_depth=2),
-                  "production_data/nse_official": list_tree("production_data/nse_official", max_depth=2),
-              }
-
-              # Check olo_minute_archive and any 1m folders
-              min_rel = "production_data/nse_official/intraday_seed/olo_minute_archive"
-              min_id = descend(min_rel)
-              min_info = {"exists": bool(min_id)}
-              if min_id:
-                  top_min = children(min_id)
-                  min_info["top_items"] = [{"name": x["name"], "is_folder": x["mimeType"] == FOLDER, "size": int(x.get("size") or 0)} for x in top_min]
-                  sym_dir = next((x for x in top_min if x["name"] == "symbols" and x["mimeType"] == FOLDER), None)
-                  if sym_dir:
-                      sym_children = children(sym_dir["id"])
-                      min_info["symbols_count"] = len(sym_children)
-                      min_info["symbols_sample"] = [x["name"] for x in sorted(sym_children, key=lambda r: r["name"])[:15]]
-                      # Sample up to 3 symbol folders to check schema & pre-cutoff dates
-                      samples = []
-                      for sf in sorted(sym_children, key=lambda r: r["name"])[:5]:
-                          if sf["mimeType"] == FOLDER:
-                              files = children(sf["id"])
-                              pqs = [f for f in files if f["name"].endswith(".parquet")]
-                              entry = {"folder": sf["name"], "files": [f["name"] for f in files]}
-                              if pqs and len(samples) < 3:
-                                  df_m = pd.read_parquet(io.BytesIO(read_bytes(pqs[0]["id"])))
-                                  idx = df_m.index if isinstance(df_m.index, pd.DatetimeIndex) else pd.to_datetime(df_m.get("Timestamp", df_m.get("Datetime", df_m.index)), errors="coerce")
-                                  idx = pd.DatetimeIndex(idx)
-                                  if idx.tz is None:
-                                      idx = idx.tz_localize("Asia/Kolkata")
-                                  else:
-                                      idx = idx.tz_convert("Asia/Kolkata")
-                                  pre = idx[idx < pd.Timestamp("2026-05-07", tz="Asia/Kolkata")]
-                                  entry["cols"] = list(map(str, df_m.columns))
-                                  entry["rows_pre_cutoff"] = int(len(pre))
-                                  entry["min_pre"] = str(pre.min()) if len(pre) else None
-                                  entry["max_pre"] = str(pre.max()) if len(pre) else None
-                              samples.append(entry)
-                      min_info["samples"] = samples
-              inv["olo_minute_archive"] = min_info
-
-              # Check Drive-wide search for 1m / equity 5m archives outside olo_5m_archive
-              for label, q in [
-                  ("drive_1m_parquets", "(name contains '1m' or name contains '1min' or name contains 'minute') and name contains '.parquet' and trashed = false"),
-                  ("drive_equity_zips", "(name contains '.zip' or name contains 'kaggle' or name contains 'Kaggle') and trashed = false"),
-              ]:
-                  hits, page = [], None
-                  while True:
-                      r = svc().files().list(
-                          q=q, pageSize=200, pageToken=page,
-                          fields="nextPageToken,files(id,name,mimeType,size)",
-                          supportsAllDrives=True, includeItemsFromAllDrives=True,
-                      ).execute()
-                      hits.extend(r.get("files", []))
-                      page = r.get("nextPageToken")
-                      if not page or len(hits) >= 200:
-                          break
-                  inv[label] = [{"name": h["name"], "is_folder": h["mimeType"] == FOLDER, "size": int(h.get("size") or 0)} for h in hits[:100]]
-
-              # Check KAGGLE_ALL_FILES_SOURCE_AUDIT.csv and KAGGLE_DATA_QUALITY_AUDIT.csv at root
-              for csv_name in ("KAGGLE_ALL_FILES_SOURCE_AUDIT.csv", "KAGGLE_DATA_QUALITY_AUDIT.csv", "KAGGLE_EQUITY_IMPORT_REPORT.csv"):
-                  hit = next((x for x in root_items if x["name"] == csv_name), None)
-                  if hit:
-                      txt = read_bytes(hit["id"]).decode("utf-8", "replace")
-                      rows = list(csv.DictReader(io.StringIO(txt)))
-                      inv[csv_name] = {"row_count": len(rows), "columns": list(rows[0].keys()) if rows else [], "sample": rows[:25]}
-
-              (meta_dir / "phase0_drive_inventory.json").write_text(json.dumps(inv, indent=2))
-              print("PHASE0_DRIVE_INVENTORY_WRITTEN", flush=True)
-
-          # Download FNO tables, NIFTY50, and olo_5m_archive symbols
+          # 1. Download FNO tables immediately so we know the pre-cutoff FNO symbol union
           tasks = []
           fno_rel = "production_data/nse_official/fno"
           fno_id = descend(fno_rel)
+          fno_paths = []
           if fno_id:
               for it in children(fno_id):
                   if it["mimeType"] != FOLDER and it["name"] in (
                       "fno_daily_features_2024_2026.parquet",
                       "fno_daily_features_2026.parquet",
                   ):
-                      tasks.append((it["id"], drive_root / fno_rel / it["name"]))
+                      dest = drive_root / fno_rel / it["name"]
+                      download_file(it["id"], dest)
+                      fno_paths.append(dest)
 
+          fno_union = set()
+          for fp in fno_paths:
+              df_f = pd.read_parquet(fp, columns=["symbol", "date"])
+              d_f = pd.to_datetime(df_f["date"], errors="coerce").dt.tz_localize(None)
+              df_f = df_f.loc[d_f < pd.Timestamp("2026-05-07")]
+              fno_union.update(df_f["symbol"].astype(str).str.strip().str.upper().str.replace(".NS", "", regex=False))
+
+          # 2. Download NIFTY 50 raw 5m CSV
           kag_id = descend("Kaggle_5m_Equity_Source")
           if kag_id:
               for it in children(kag_id):
                   if it["mimeType"] != FOLDER and it["name"] == "NIFTY 50_5minute.csv":
                       tasks.append((it["id"], drive_root / "Kaggle_5m_Equity_Source" / it["name"]))
 
+          # 3. Queue all olo_5m_archive symbol parquets
           arch_rel = "production_data/nse_official/intraday_seed/olo_5m_archive/symbols"
           arch_id = descend(arch_rel)
           if not arch_id:
               raise RuntimeError(f"Missing Drive folder: {arch_rel}")
           sym_folders = [x for x in children(arch_id) if x["mimeType"] == FOLDER and x["name"].startswith("symbol=")]
-          eq_names = []
+          eq_names = set()
           for sf in sym_folders:
               sym = sf["name"].split("=", 1)[1].strip().upper()
               if "__NIFTY" not in sym and sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "NIFTY50"):
-                  eq_names.append(sym)
-          (meta_dir / "archive_symbols.json").write_text(json.dumps({"symbols": sorted(set(eq_names))}, indent=2))
+                  eq_names.add(sym)
+          (meta_dir / "archive_symbols.json").write_text(json.dumps({"symbols": sorted(eq_names)}, indent=2))
 
-          def queue_symbol(sf):
+          def queue_5m_symbol(sf):
               items = children(sf["id"])
               sym = sf["name"].split("=", 1)[1]
               if sym == "__NIFTY50__":
@@ -404,9 +193,30 @@ jobs:
               return [(h["id"], drive_root / arch_rel / sf["name"] / h["name"]) for h in hits]
 
           with ThreadPoolExecutor(max_workers=12) as pool:
-              futs = [pool.submit(queue_symbol, sf) for sf in sym_folders]
-              for fut in as_completed(futs):
+              for fut in as_completed([pool.submit(queue_5m_symbol, sf) for sf in sym_folders]):
                   tasks.extend(fut.result())
+
+          # 4. Queue missing FNO symbols (+3 overlap symbols for resampling verification) from olo_minute_archive
+          min_rel = "production_data/nse_official/intraday_seed/olo_minute_archive/symbols"
+          min_id = descend(min_rel)
+          if min_id:
+              overlap_check = sorted(eq_names & fno_union)[:3]
+              target_1m = (fno_union - eq_names) | set(overlap_check)
+              min_folders = [
+                  x for x in children(min_id)
+                  if x["mimeType"] == FOLDER and x["name"].startswith("symbol=")
+                  and x["name"].split("=", 1)[1].strip().upper() in target_1m
+              ]
+              def queue_1m_symbol(sf):
+                  items = children(sf["id"])
+                  sym = sf["name"].split("=", 1)[1]
+                  exact = f"{sym}.parquet"
+                  hits = [x for x in items if x["name"] == exact] or [x for x in items if x["name"].endswith(".parquet")][:1]
+                  return [(h["id"], drive_root / min_rel / sf["name"] / h["name"]) for h in hits]
+
+              with ThreadPoolExecutor(max_workers=12) as pool:
+                  for fut in as_completed([pool.submit(queue_1m_symbol, sf) for sf in min_folders]):
+                      tasks.extend(fut.result())
 
           print(f"Downloading {len(tasks)} files from Drive...", flush=True)
           with ThreadPoolExecutor(max_workers=12) as pool:
@@ -419,20 +229,91 @@ jobs:
                       print(f"  downloaded {done}/{len(tasks)}", flush=True)
           PY
 
-          if [ "$MODE" = "phase0_deep" ]; then
-            ls -lh "$OUT_DIR"
-          elif [ "$MODE" = "phase0_audit" ]; then
+          if [ "$MODE" = "phase0_audit" ]; then
             python -u scripts/audit_sip_orb_inventory.py \
               --drive-root "$DRIVE_ROOT" \
               --output-dir "$OUT_DIR"
           else
-            echo "Discovery mode not yet wired"
-            exit 1
+            python -u scripts/intraday_sip_orb_discovery.py \
+              --drive-root "$DRIVE_ROOT" \
+              --output-dir "$OUT_DIR" \
+              --run-id "$RUN_ID"
           fi
 
-      - name: Upload artifacts
+          if [ "${UPLOAD_TO_DRIVE:-true}" = "true" ]; then
+            python - <<'PY' "$OUT_DIR" "$RUN_ID"
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          from google.auth.transport.requests import Request
+          from google.oauth2.credentials import Credentials
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaFileUpload
+
+          out_dir = Path(sys.argv[1])
+          run_id = sys.argv[2]
+          creds = Credentials.from_authorized_user_info(
+              json.loads(os.environ["GOOGLE_OAUTH_TOKEN_JSON"]),
+              scopes=["https://www.googleapis.com/auth/drive"],
+          )
+          if not creds.valid:
+              creds.refresh(Request())
+          svc = build("drive", "v3", credentials=creds, cache_discovery=False)
+          FOLDER = "application/vnd.google-apps.folder"
+          cur = os.environ["GOOGLE_DRIVE_ROOT_ID"]
+
+          for seg in ("models", "intraday_liquid_mis", "sip_orb_discovery", run_id):
+              r = svc.files().list(
+                  q=f"'{cur}' in parents and name = '{seg}' and mimeType = '{FOLDER}' and trashed = false",
+                  pageSize=10,
+                  fields="files(id,name)",
+                  supportsAllDrives=True,
+                  includeItemsFromAllDrives=True,
+              ).execute()
+              hits = r.get("files", [])
+              if hits:
+                  cur = hits[0]["id"]
+              else:
+                  created = svc.files().create(
+                      body={"name": seg, "mimeType": FOLDER, "parents": [cur]},
+                      fields="id",
+                      supportsAllDrives=True,
+                  ).execute()
+                  cur = created["id"]
+
+          for p in sorted(out_dir.iterdir()):
+              if p.is_file():
+                  mime = (
+                      "application/json" if p.suffix == ".json"
+                      else ("text/csv" if p.suffix == ".csv"
+                      else ("application/vnd.apache.parquet" if p.suffix == ".parquet" else "text/markdown"))
+                  )
+                  media = MediaFileUpload(str(p), mimetype=mime, resumable=False)
+                  existing = svc.files().list(
+                      q=f"'{cur}' in parents and name = '{p.name}' and trashed = false",
+                      pageSize=5,
+                      fields="files(id)",
+                      supportsAllDrives=True,
+                      includeItemsFromAllDrives=True,
+                  ).execute().get("files", [])
+                  if existing:
+                      svc.files().update(fileId=existing[0]["id"], media_body=media, supportsAllDrives=True).execute()
+                  else:
+                      svc.files().create(
+                          body={"name": p.name, "parents": [cur]},
+                          media_body=media,
+                          fields="id",
+                          supportsAllDrives=True,
+                      ).execute()
+                  print(f"UPLOADED_TO_DRIVE models/intraday_liquid_mis/sip_orb_discovery/{run_id}/{p.name}", flush=True)
+          PY
+          fi
+
+      - name: Upload discovery artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: intraday-sip-orb-${{ github.event.inputs.mode || 'phase0_deep' }}-${{ steps.run.outputs.run_id }}
+          name: intraday-sip-orb-${{ github.event.inputs.mode || 'discover' }}-${{ steps.run.outputs.run_id }}
           path: /tmp/sip_orb_outputs
           retention-days: 30
