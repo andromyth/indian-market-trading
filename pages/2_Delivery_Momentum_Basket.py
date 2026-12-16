@@ -221,6 +221,8 @@ with tab_paper:
             st.success(fb_text)
         elif fb_kind == "warning":
             st.warning(fb_text)
+        elif fb_kind == "error":
+            st.error(fb_text)
         else:
             st.info(fb_text)
     st.caption("Stages SELL -> BUY orders against your live **DELIVERY** paper-trading book with 2026 NSE delivery statutory charges (`0.1%` STT, `0.015%` stamp, GST & exchange fees).")
@@ -323,6 +325,15 @@ with tab_paper:
                         "Paper-trading memory wiped locally and on Google Drive.",
                     )
                 st.rerun()
+
+            st.divider()
+            paper_trading._render_github_wipe_workflow_controls(
+                key_prefix="basket_wipe",
+                delivery_capital_default=float(capital_inr),
+                restart_fresh_default=wipe_choice.startswith("Restart fresh"),
+                feedback_key="basket_wipe_feedback",
+                rerun_scope=None,
+            )
 
 with tab_health:
     if not health:

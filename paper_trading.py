@@ -38,6 +38,8 @@ DEFAULT_CAPITAL = 100_000.0
 DEFAULT_FEE_BPS = 10.0
 DEFAULT_SLIPPAGE_BPS = 5.0
 DEFAULT_INTRADAY_ALLOCATION = 5_000.0
+GITHUB_REPO = os.getenv("GITHUB_REPO", "andromyth/indian-market-trading")
+WIPE_MEMORY_WORKFLOW = "wipe_paper_trading_memory.yml"
 # NSE cash-market rates currently in force (2026).
 NSE_TRANSACTION_CHARGE_RATE = 0.000030699
 NSE_IPFT_CHARGE_RATE = 0.000000001
@@ -2592,6 +2594,145 @@ def _cached_delivery_strategy_context(refresh_revision: int = 0) -> dict:
         return {"targets_df": pd.DataFrame(), "health": {}, "state": {}, "signal_date": "", "source": "Unavailable"}
 
 
+def _github_token(override: str | None = None) -> str | None:
+    """Return a GitHub PAT with repo + workflow scope from override, env, or Streamlit secrets."""
+    cleaned_override = str(override or "").strip()
+    if cleaned_override:
+        return cleaned_override
+    for env_key in ("GITHUB_PAT", "GH_TOKEN", "GITHUB_TOKEN"):
+        val = str(os.getenv(env_key) or "").strip()
+        if val:
+            return val
+    try:
+        for secret_key in ("GITHUB_PAT", "GH_TOKEN", "GITHUB_TOKEN"):
+            val = str(st.secrets.get(secret_key) or "").strip()  # type: ignore[attr-defined]
+            if val:
+                return val
+    except Exception:
+        pass
+    return None
+
+
+def dispatch_wipe_memory_workflow(
+    *,
+    restart_fresh: bool = True,
+    delivery_capital_inr: float = 10_000_000.0,
+    reset_basket_state: bool = False,
+    github_token: str | None = None,
+    repo: str | None = None,
+    ref: str = "main",
+) -> tuple[bool, str]:
+    """Trigger the GitHub Actions 'Wipe Paper-Trading Memory & Restart Fresh' workflow."""
+    target_repo = str(repo or os.getenv("GITHUB_REPO", GITHUB_REPO)).strip() or GITHUB_REPO
+    token = _github_token(github_token)
+    if not token:
+        return (
+            False,
+            "GitHub PAT not configured. Set GITHUB_PAT / GH_TOKEN in Streamlit secrets or enter a PAT with repo + workflow scope below.",
+        )
+    import requests
+
+    url = f"https://api.github.com/repos/{target_repo}/actions/workflows/{WIPE_MEMORY_WORKFLOW}/dispatches"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "ref": ref,
+        "inputs": {
+            "confirm_phrase": "WIPE",
+            "restart_mode": "restart_fresh" if restart_fresh else "leave_uninitialized",
+            "delivery_capital_inr": str(max(0, int(round(float(delivery_capital_inr))))),
+            "reset_basket_state": "true" if reset_basket_state else "false",
+        },
+    }
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=30)
+    except Exception as exc:
+        return False, f"GitHub request failed: {type(exc).__name__}: {exc}"
+    if resp.status_code == 204:
+        return True, f"https://github.com/{target_repo}/actions/workflows/{WIPE_MEMORY_WORKFLOW}"
+    return False, f"GitHub API HTTP {resp.status_code}: {resp.text[:300]}"
+
+
+def _render_github_wipe_workflow_controls(
+    *,
+    key_prefix: str,
+    delivery_capital_default: float = 10_000_000.0,
+    restart_fresh_default: bool = True,
+    feedback_key: str = "paper_desk_feedback",
+    rerun_scope: str | None = "fragment",
+) -> None:
+    """Render Streamlit controls to trigger the GitHub Actions Drive wipe workflow."""
+    target_repo = str(os.getenv("GITHUB_REPO", GITHUB_REPO)).strip() or GITHUB_REPO
+    workflow_url = f"https://github.com/{target_repo}/actions/workflows/{WIPE_MEMORY_WORKFLOW}"
+    st.markdown("**GitHub Actions · Wipe Drive Memory via Owner OAuth**")
+    st.caption(
+        "Dispatches the repository's `Wipe Paper-Trading Memory & Restart Fresh` workflow "
+        f"([open on GitHub]({workflow_url})), which uses `GOOGLE_OAUTH_TOKEN_JSON` to erase "
+        "Drive memory even when this runtime only has read/editor service-account access."
+    )
+    gh_c1, gh_c2 = st.columns(2)
+    gh_mode = gh_c1.radio(
+        "GitHub workflow restart mode",
+        ["Restart fresh with Delivery capital", "Leave uninitialized"],
+        index=0 if restart_fresh_default else 1,
+        key=f"{key_prefix}_gh_mode",
+    )
+    gh_restart_fresh = gh_mode == "Restart fresh with Delivery capital"
+    gh_delivery_cap = gh_c2.number_input(
+        "Workflow Delivery capital (₹)",
+        min_value=1_000.0,
+        value=max(1_000.0, float(delivery_capital_default)),
+        step=50_000.0,
+        disabled=not gh_restart_fresh,
+        key=f"{key_prefix}_gh_delivery_cap",
+    )
+    gh_reset_basket = st.checkbox(
+        "Also reset `blend_ma10_mom60_portfolio_state.json` on Drive",
+        value=False,
+        key=f"{key_prefix}_gh_reset_basket",
+    )
+    has_configured_pat = _github_token() is not None
+    pat_override = st.text_input(
+        "GitHub PAT (optional — already configured in secrets/env)" if has_configured_pat else "GitHub PAT (`repo` + `workflow` scope)",
+        value="",
+        type="password",
+        key=f"{key_prefix}_gh_pat",
+    )
+    gh_confirm_key = f"{key_prefix}_gh_confirm"
+    gh_confirm = st.checkbox(
+        "Confirm dispatching GitHub workflow with `WIPE`.",
+        key=gh_confirm_key,
+    )
+    if st.button(
+        "Run GitHub Wipe Workflow",
+        key=f"{key_prefix}_gh_btn",
+        disabled=not gh_confirm,
+        use_container_width=True,
+    ):
+        ok, detail = dispatch_wipe_memory_workflow(
+            restart_fresh=gh_restart_fresh,
+            delivery_capital_inr=float(gh_delivery_cap),
+            reset_basket_state=bool(gh_reset_basket),
+            github_token=pat_override,
+        )
+        st.session_state.pop(gh_confirm_key, None)
+        st.session_state.pop(f"{key_prefix}_gh_pat", None)
+        if ok:
+            st.session_state[feedback_key] = (
+                "success",
+                f"GitHub Wipe Workflow triggered on `{target_repo}`. Track progress at {detail} and click '↻ Refresh Quotes' once it finishes (~20s).",
+            )
+        else:
+            st.session_state[feedback_key] = ("error", f"Could not trigger GitHub Wipe Workflow: {detail}")
+        if rerun_scope:
+            st.rerun(scope=rerun_scope)
+        else:
+            st.rerun()
+
+
 def _render_paper_desk_feedback() -> None:
     """Display and clear any pending Paper Trading Desk feedback banner."""
     feedback = st.session_state.pop("paper_desk_feedback", None)
@@ -2678,6 +2819,13 @@ def _render_wipe_memory_controls(account: dict, *, key_prefix: str) -> None:
         except Exception as exc:
             st.error(f"Could not delete paper-trading memory: {type(exc).__name__}: {exc}")
 
+    st.divider()
+    _render_github_wipe_workflow_controls(
+        key_prefix=key_prefix,
+        delivery_capital_default=float(account.get("delivery_initial_cash") or max(1_000.0, float(account["initial_cash"]) - DEFAULT_INTRADAY_ALLOCATION)),
+        restart_fresh_default=restart_fresh,
+    )
+
 
 def render_paper_trading(
     snapshot_loader,
@@ -2738,6 +2886,12 @@ def render_paper_trading(
                 st.rerun(scope="fragment")
             except Exception as exc:
                 st.error(f"Could not create paper account: {type(exc).__name__}: {exc}")
+        with st.expander("Wipe Google Drive paper-trading memory via GitHub Workflow", expanded=False):
+            _render_github_wipe_workflow_controls(
+                key_prefix="paper_uninit_wipe",
+                delivery_capital_default=10_000_000.0,
+                restart_fresh_default=True,
+            )
         return
 
     roster_list = (

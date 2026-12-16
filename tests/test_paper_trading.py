@@ -1807,3 +1807,206 @@ def test_delete_account_memory_falls_back_to_tombstone_overwrite_on_403(tmp_path
     fresh_remote = json.loads(remote_files[paper.REMOTE_MEMORY_PATH].decode("utf-8"))
     assert fresh_remote["account"]["initial_cash"] == pytest.approx(250_000.0)
     assert fresh_remote["fills"] == []
+
+
+def test_dispatch_wipe_memory_workflow_and_ui_controls(tmp_path, monkeypatch):
+    import requests
+
+    monkeypatch.delenv("GITHUB_PAT", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(paper.st, "secrets", {}, raising=False)
+
+    ok_missing, msg_missing = paper.dispatch_wipe_memory_workflow()
+    assert ok_missing is False
+    assert "GitHub PAT not configured" in msg_missing
+
+    captured: list[dict] = []
+
+    class _Resp:
+        def __init__(self, status_code: int, text: str = ""):
+            self.status_code = status_code
+            self.text = text
+
+    def _fake_post(url, headers=None, json=None, timeout=30):
+        captured.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        return _Resp(204)
+
+    monkeypatch.setattr(requests, "post", _fake_post)
+    ok_sent, url_sent = paper.dispatch_wipe_memory_workflow(
+        restart_fresh=False,
+        delivery_capital_inr=5_000_000.0,
+        reset_basket_state=True,
+        github_token="ghp_test_token",
+        repo="andromyth/indian-market-trading",
+    )
+    assert ok_sent is True
+    assert url_sent == "https://github.com/andromyth/indian-market-trading/actions/workflows/wipe_paper_trading_memory.yml"
+    assert len(captured) == 1
+    assert captured[0]["json"] == {
+        "ref": "main",
+        "inputs": {
+            "confirm_phrase": "WIPE",
+            "restart_mode": "leave_uninitialized",
+            "delivery_capital_inr": "5000000",
+            "reset_basket_state": "true",
+        },
+    }
+
+    # Verify UI renders the GitHub Wipe Workflow buttons and triggers dispatch cleanly
+    monkeypatch.setenv("PAPER_TRADING_DB_PATH", str(tmp_path / "paper_gh_ui.sqlite3"))
+    monkeypatch.setenv("PAPER_TRADING_DRIVE_SYNC", "0")
+    paper.init_db()
+    paper.create_account(100_000.0)
+
+    class _Ctx:
+        def __init__(self, st_obj):
+            self._st = st_obj
+
+        def __enter__(self):
+            return self._st
+
+        def __exit__(self, *exc):
+            return False
+
+        def __getattr__(self, name):
+            return getattr(self._st, name)
+
+    class _ColumnConfig:
+        @staticmethod
+        def TextColumn(*args, **kwargs):
+            return ("TextColumn", args, kwargs)
+
+        @staticmethod
+        def NumberColumn(*args, **kwargs):
+            return ("NumberColumn", args, kwargs)
+
+        @staticmethod
+        def ProgressColumn(*args, **kwargs):
+            return ("ProgressColumn", args, kwargs)
+
+    class _FakeSt:
+        secrets = {}
+
+        def __init__(self):
+            self.session_state = {
+                "paper_memory_hydrated": True,
+                "paper_trading_segment": "DELIVERY",
+                "paper_symbol_input": "SBIN",
+                "paper_top_wipe_gh_mode": "Restart fresh with Delivery capital",
+                "paper_top_wipe_gh_delivery_cap": 10_000_000.0,
+                "paper_top_wipe_gh_reset_basket": False,
+                "paper_top_wipe_gh_pat": "ghp_ui_token",
+                "paper_top_wipe_gh_confirm": True,
+            }
+            self.column_config = _ColumnConfig()
+            self.buttons = []
+
+        def markdown(self, *args, **kwargs):
+            pass
+
+        def info(self, *args, **kwargs):
+            pass
+
+        def warning(self, *args, **kwargs):
+            pass
+
+        def error(self, *args, **kwargs):
+            pass
+
+        def success(self, *args, **kwargs):
+            pass
+
+        def caption(self, *args, **kwargs):
+            pass
+
+        def divider(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def rerun(self, **kwargs):
+            pass
+
+        def metric(self, *args, **kwargs):
+            pass
+
+        def button(self, label, key=None, **kwargs):
+            self.buttons.append((label, key))
+            return key == "paper_top_wipe_gh_btn"
+
+        def checkbox(self, label, key=None, value=False, **kwargs):
+            if key and key in self.session_state:
+                return bool(self.session_state[key])
+            return bool(value)
+
+        def form_submit_button(self, *args, **kwargs):
+            return False
+
+        def download_button(self, *args, **kwargs):
+            return False
+
+        def number_input(self, label, value=0.0, min_value=0.0, key=None, **kwargs):
+            if key and key in self.session_state:
+                return self.session_state[key]
+            return value if value is not None else min_value
+
+        def text_input(self, label, value="", key=None, **kwargs):
+            if key and key in self.session_state:
+                return self.session_state[key]
+            return value
+
+        def selectbox(self, label, options, index=0, key=None, **kwargs):
+            return options[index] if options else ""
+
+        def radio(self, label, options, index=0, key=None, **kwargs):
+            if key and key in self.session_state and self.session_state[key] in options:
+                return self.session_state[key]
+            return options[index]
+
+        def segmented_control(self, label, options, default=None, key=None, **kwargs):
+            if key and key in self.session_state and self.session_state[key] in options:
+                return self.session_state[key]
+            return default if default is not None else options[0]
+
+        def columns(self, spec, **kwargs):
+            count = spec if isinstance(spec, int) else len(spec)
+            return [_Ctx(self) for _ in range(count)]
+
+        def container(self, **kwargs):
+            return _Ctx(self)
+
+        def form(self, *args, **kwargs):
+            return _Ctx(self)
+
+        def popover(self, *args, **kwargs):
+            return _Ctx(self)
+
+        def expander(self, *args, **kwargs):
+            return _Ctx(self)
+
+        def tabs(self, labels):
+            return [_Ctx(self) for _ in labels]
+
+        def altair_chart(self, *args, **kwargs):
+            pass
+
+        def dataframe(self, *args, **kwargs):
+            pass
+
+    fake_st = _FakeSt()
+    monkeypatch.setattr(paper, "st", fake_st)
+    import ui_charts
+    monkeypatch.setattr(ui_charts, "st", fake_st)
+
+    paper.render_paper_trading(
+        lambda sym, rev, intra: {"symbol": "SBIN", "price": 825.50, "price_fresh": True, "source": "INDSTOCKS"},
+        delivery_prediction_loader=lambda sym, rev: {"status": "UNAVAILABLE", "reason": "No data"},
+        available_symbols=["SBIN"],
+    )
+    button_keys = {k for _, k in fake_st.buttons}
+    assert {"paper_top_wipe_gh_btn", "paper_delete_memory_gh_btn", "paper_settings_wipe_gh_btn"} <= button_keys
+    assert len(captured) == 2
+    assert captured[1]["headers"]["Authorization"] == "Bearer ghp_ui_token"
+    assert fake_st.session_state["paper_desk_feedback"][0] == "success"
