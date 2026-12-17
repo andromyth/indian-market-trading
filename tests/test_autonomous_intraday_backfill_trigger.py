@@ -61,9 +61,10 @@ def test_backfill_requires_exact_explicit_confirmation(monkeypatch):
         assert response["body"]["status"] == "BACKFILL_CONFIRMATION_REQUIRED"
         assert response["body"]["required_confirmation"] == service.BACKFILL_CONFIRMATION
 
-    response = _post_backfill(b"x" * 1025)
-    assert response["http_status"] == 400
-    assert response["body"]["status"] == "BACKFILL_CONFIRMATION_REQUIRED"
+    response = _post_backfill(b"x" * (service.MAX_BACKFILL_REQUEST_BYTES + 1))
+    assert response["http_status"] == 413
+    assert response["body"]["status"] == "BACKFILL_PAYLOAD_TOO_LARGE"
+    assert response["body"]["max_bytes"] == service.MAX_BACKFILL_REQUEST_BYTES
 
 
 def test_backfill_requires_strict_drive_write_preflight(monkeypatch):
@@ -492,3 +493,22 @@ def test_run_five_minute_backfill_repairs_missing_snapshots_for_target_date(monk
     assert state["status"] == "COMPLETED"
     assert state["snapshot_repair"]["repair_status"] == "COMPLETED"
     assert state["snapshot_repair"]["repaired_count"] == 3
+
+
+def test_large_confirmed_exact_symbol_request_reaches_existing_preflight(monkeypatch):
+    symbols = [f"SYMBOL{index:03d}" for index in range(500)]
+    payload = json.dumps({
+        "confirm": service.BACKFILL_CONFIRMATION,
+        "end_date": "2026-12-16",
+        "replace_existing_history": "no",
+        "symbols": ",".join(symbols),
+    }).encode()
+    assert 1024 < len(payload) <= service.MAX_BACKFILL_REQUEST_BYTES
+    monkeypatch.setattr(service, "_preflight", lambda: {
+        "ready": False, "configured": True, "reachable": False,
+        "write_ready": False, "reason": "test stop",
+    })
+    response = _post_backfill(payload)
+    assert response["http_status"] == 503
+    assert response["body"]["status"] == "DRIVE_PREFLIGHT_FAILED"
+    assert service.BACKFILL_THREAD is None

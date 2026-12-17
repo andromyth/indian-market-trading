@@ -505,3 +505,83 @@ def test_filename_present_but_partial_roster_and_missing_close(monkeypatch):
     assert len(gaps) == 76
     assert gaps["20261215_0915"] == ["B"]
     assert gaps["20261215_1530"] == ["A", "B"]
+
+
+def test_strict_backfill_sends_exact_symbols_above_legacy_limit(monkeypatch):
+    import json
+
+    symbols = [f"SYMBOL{index:03d}" for index in range(115)]
+    sent = []
+
+    def request(url, token, *, method, payload):
+        sent.append(payload)
+        return 202, {"status": "BACKFILL_STARTED"}
+
+    monkeypatch.setattr(gap, "_request_json", request)
+    result = gap.start_backfill("https://example.test", "token",
+                                date(2026, 12, 16), symbols, exact_symbols=True)
+    assert result["status"] == "BACKFILL_STARTED"
+    assert sent[0]["symbols"] == ",".join(symbols)
+    assert sent[0]["confirm"] == gap.CONFIRM
+    assert sent[0]["replace_existing_history"] == "no"
+    assert 1024 < len(json.dumps(sent[0]).encode()) <= gap.MAX_BACKFILL_REQUEST_BYTES
+
+
+def test_strict_backfill_rejects_over_limit_before_network(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(gap, "_request_json",
+                        lambda *a, **kw: pytest.fail("oversize request must not be sent"))
+    symbols = [f"LONG_SYMBOL_{index:04d}" for index in range(1000)]
+    with pytest.raises(ValueError, match="BACKFILL_PAYLOAD_TOO_LARGE"):
+        gap.start_backfill("https://example.test", "token",
+                           date(2026, 12, 16), symbols, exact_symbols=True)
+
+
+def test_snapshot_readiness_preserves_all_slots_and_coverage():
+    roster = [f"S{index}" for index in range(500)]
+    gaps = {"20261216_0915": roster[:150],
+            "20261216_0920": roster[:151],
+            "20261216_1530": roster}
+    assert gap.blocking_snapshot_gaps(gaps, roster) == {
+        "20261216_0920": roster[:151],
+        "20261216_1530": roster,
+    }
+
+
+def test_verify_only_bar_coverage_rejects_stale_date(monkeypatch):
+    import pandas as pd
+    import repair_missing_minute_snapshots
+
+    day = date(2026, 12, 16)
+    roster = ["AAA", "BBB"]
+    index = pd.date_range("2026-12-15 09:20", "2026-12-15 15:30",
+                          freq="5min", tz=gap.IST)
+    frames = {s: pd.DataFrame({"Close": 100.0}, index=index) for s in roster}
+    monkeypatch.setattr(repair_missing_minute_snapshots, "load_archive_histories",
+                        lambda *a: frames)
+    assert gap.verified_bar_coverage(object(), day, roster)["complete"] is False
+    assert gap.verified_bar_coverage(object(), date(2026, 12, 15), roster)["complete"] is True
+    frames["AAA"] = frames["AAA"].iloc[:-1]
+    frames["BBB"] = frames["BBB"].iloc[:-1]
+    assert gap.verified_bar_coverage(object(), date(2026, 12, 15), roster)["complete"] is False
+
+
+def test_verify_only_never_repairs_or_contacts_worker(monkeypatch):
+    import market_session_guard
+    import persistent_store
+    import prediction_universe
+
+    monkeypatch.setattr(market_session_guard, "is_nse_trading_day", lambda _: True)
+    monkeypatch.setattr(persistent_store, "GoogleDriveStore", lambda: object())
+    monkeypatch.setattr(prediction_universe, "authoritative_roster", lambda: ["AAA"])
+    monkeypatch.setattr(gap, "service_url",
+                        lambda: (_ for _ in ()).throw(AssertionError("worker contacted")))
+    checked = []
+    monkeypatch.setattr(gap, "verify_session",
+                        lambda store, session, roster, *, repair:
+                        checked.append((session, roster, repair)) or 0)
+    monkeypatch.setattr(sys, "argv", ["same_day_gap_backfill.py", "--date",
+                                     "2026-12-16", "--verify-only"])
+    assert gap.main() == 0
+    assert checked == [(date(2026, 12, 16), ["AAA"], False)]
