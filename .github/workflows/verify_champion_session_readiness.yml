@@ -1,0 +1,72 @@
+name: Verify champion session readiness (read only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_date:
+        description: "Completed NSE trading session (YYYY-MM-DD)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: champion-session-readiness
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      SESSION_DATE: ${{ inputs.session_date }}
+      PYTHONPATH: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt "pyarrow<25"
+      - name: Require explicit completed trading session
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import date, datetime, time
+          from zoneinfo import ZoneInfo
+          from market_session_guard import is_nse_trading_day
+          day = date.fromisoformat(os.environ["SESSION_DATE"])
+          now = datetime.now(ZoneInfo("Asia/Kolkata"))
+          if not is_nse_trading_day(day) or day > now.date() or (day == now.date() and now.time() < time(15, 32)):
+              raise SystemExit("SESSION_NOT_COMPLETED")
+          PY
+      - name: Verify snapshot, native bar and prediction readiness
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "READ_ONLY=true CLOUD_RUN_TRAINING=false PROVIDER_BACKFILL=false"
+          python -u scripts/same_day_gap_backfill.py --date "$SESSION_DATE" --verify-only | tee readiness.log
+      - name: Summarize readiness
+        if: always()
+        shell: bash
+        run: |
+          if test -f readiness.log; then
+            echo '### Session readiness (read only)' >> "$GITHUB_STEP_SUMMARY"
+            python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+          lines = [line for line in Path("readiness.log").read_text().splitlines()
+                   if line.startswith("SESSION_VERIFICATION=")]
+          if not lines:
+              print("No complete readiness result. Inspect job logs.")
+          else:
+              r = json.loads(lines[-1].split("=", 1)[1])
+              for key in ("bar_coverage", "blocking_snapshot_gaps", "prediction_failures", "sparse_prediction_slots"):
+                  print(f"- {key}: {json.dumps(r.get(key), sort_keys=True)}")
+          PY
+          fi
