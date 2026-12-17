@@ -76,6 +76,7 @@ BACKFILL_START_LOCK = threading.Lock()
 BACKFILL_THREAD: threading.Thread | None = None
 BACKFILL_OPTIONS: dict[str, Any] = {}
 BACKFILL_CONFIRMATION = "START_NATIVE_5M_BACKFILL"
+MAX_BACKFILL_REQUEST_BYTES = 8192
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -1637,7 +1638,13 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 content_length = int(self.headers.get("Content-Length", "0") or "0")
             except (TypeError, ValueError):
                 content_length = 0
-            if content_length <= 0 or content_length > 1024:
+            if content_length > MAX_BACKFILL_REQUEST_BYTES:
+                self._send_json(413, {
+                    "status": "BACKFILL_PAYLOAD_TOO_LARGE",
+                    "max_bytes": MAX_BACKFILL_REQUEST_BYTES,
+                })
+                return
+            if content_length <= 0:
                 self._send_json(400, {
                     "status": "BACKFILL_CONFIRMATION_REQUIRED",
                     "required_confirmation": BACKFILL_CONFIRMATION,

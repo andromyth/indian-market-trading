@@ -1,0 +1,15 @@
+# 2026-12-16 champion recovery: cost-controlled runbook
+
+## Evidence
+
+Scheduled retrain [49919764673](https://github.com/andromyth/indian-market-trading/actions/runs/49919764673) failed before the image build or paid training execution. Strict backfill requested 115 symbols (919 characters); the old 1,024-byte endpoint cap rejected the JSON before checking the correct confirmation token. Consolidation [49893548136](https://github.com/andromyth/indian-market-trading/actions/runs/49893548136) reported all 75 native close-stamped bars, minimum slot coverage 77%, 385 full-grid symbols and 36,626 added rows. All 76 canonical observation timestamps were present by the retrain preflight. LAL and ROML lacked valid snapshot rows throughout the session. Missing provider candles are not proof of no trades.
+
+## Recovery order
+
+1. Merge only after CI. Deploy the worker revision containing the bounded 8 KiB request contract in the approved post-close/maintenance window; do not restart the live worker during cash trading. Keep confirmation, authentication, write preflight, lock and live-priority restrictions unchanged.
+2. On a credentialed runner, with the exact date, run `python scripts/same_day_gap_backfill.py --date 2026-12-16 --verify-only`. This must not start a worker job or write Drive. Check SESSION_VERIFICATION: all 76 observation timestamps, minimum 70% valid roster coverage per slot, 75 native close-stamped bar slots at the same coverage floor, and unchanged prediction integrity checks. Residual symbol gaps are reported, not fabricated. Verify provider/roster status of LAL and ROML before classifying them as no-trade or unavailable.
+3. If the check fails, repair the reported gaps once, outside market hours, with `python scripts/same_day_gap_backfill.py --date 2026-12-16 --strict-session --max-wait-minutes 45`. A completed run is reused; use SAME_DAY_BACKFILL_FORCE only if the evidence establishes another provider fetch is warranted. Recover missing predictions separately with the existing recovery workflow if its audit identifies them.
+4. Re-run the readiness audit. Do not launch training on an incomplete or stale session. After readiness passes, dispatch retrain_to_close.yml with session_date=2026-12-16, universe=pinned, max_symbols=500, v2=true, also_horizon=true, allow_stale_archive=false. Check candidate trained_through and COMPLETED_PASS, then promote that explicit run with dry_run=false, force=false, target=both. Keep the 15 December champions until then.
+5. Follow-up: dependency-driven nightly orchestration should replace independent cron assumptions, with one date-scoped lock/idempotency key, completed-session date pinned through all stages, and a bounded retry budget. The delayed 16 December schedules are documented in the Actions logs. Do not change schedule or start additional Cloud Run jobs solely on a successful exit code; require fresh readiness evidence first.
+
+The bounded request contract requires deployment of the worker, not merely updating the GitHub client. This change does not change model thresholds, fabricate prices, or force promotion.

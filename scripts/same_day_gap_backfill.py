@@ -35,6 +35,7 @@ LIVE_HISTORY_ROOT = "production_data/nse_official/intraday_5m_live"
 PREDICTION_ROOT = "production_data/all_nse_minute_predictions"
 SNAPSHOT_ROOT = "production_data/all_universe_minute_snapshots"
 CONFIRM = "START_NATIVE_5M_BACKFILL"
+MAX_BACKFILL_REQUEST_BYTES = 8192
 DONE_STATUSES = {"COMPLETED", "COMPLETED_WITH_GAPS"}
 FAILED_STATUSES = {"FAILED", "ERROR"}
 ACTIVE_STATUSES = {"RUNNING", "PAUSED_FOR_LIVE_MARKET"}
@@ -237,6 +238,9 @@ def start_backfill(url: str, token: str, session_date: date, symbols: list[str],
     payload = backfill_payload(session_date, symbols)
     if exact_symbols:
         payload["symbols"] = ",".join(symbols)
+    size = len(json.dumps(payload).encode("utf-8"))
+    if size > MAX_BACKFILL_REQUEST_BYTES:
+        raise ValueError(f"BACKFILL_PAYLOAD_TOO_LARGE bytes={size} limit={MAX_BACKFILL_REQUEST_BYTES}")
     code, body = _request_json(
         f"{url}/backfill",
         token,
@@ -457,13 +461,51 @@ def snapshot_symbol_gaps(store, session_date, roster, *, repair=False):
     return gaps
 
 
-def verify_session(store, session_date, roster):
+def blocking_snapshot_gaps(gaps, roster):
+    """Keep every canonical timestamp mandatory; tolerate only the archive's existing per-slot sparsity budget."""
+    from consolidate_live_5m_into_archive import MIN_SLOT_COVERAGE
+
+    if not roster:
+        raise ValueError("Cannot check snapshot coverage without a roster")
+    return {
+        slot: missing for slot, missing in gaps.items()
+        if len(roster) - len(missing) < MIN_SLOT_COVERAGE * len(roster)
+    }
+
+
+def verified_bar_coverage(store, session_date, roster):
+    """Check the requested date, not the latest available (possibly stale) session."""
+    import pandas as pd
+    from consolidate_live_5m_into_archive import session_coverage_report
+    from repair_missing_minute_snapshots import load_archive_histories
+
+    with tempfile.TemporaryDirectory() as tmp:
+        histories = load_archive_histories(store, session_date, roster, Path(tmp))
+        frames = {}
+        for symbol in roster:
+            frame = histories.get(symbol)
+            if frame is None or frame.empty:
+                continue
+            index = pd.DatetimeIndex(frame.index)
+            index = index.tz_convert(IST) if index.tz is not None else index.tz_localize(IST)
+            day = frame.loc[index.date == session_date].copy()
+            if not day.empty:
+                day.index = index[index.date == session_date]
+                frames[symbol] = day
+        coverage = session_coverage_report(frames, roster)
+    return coverage
+
+
+def verify_session(store, session_date, roster, *, repair=True):
     from audit_all_universe_minute_snapshots import run_audit
     from consolidate_live_5m_into_archive import MIN_SLOT_COVERAGE
 
-    snapshot_symbol_gaps(store, session_date, roster, repair=True)
+    if repair:
+        snapshot_symbol_gaps(store, session_date, roster, repair=True)
     gaps = snapshot_symbol_gaps(store, session_date, roster)
-    report, _ = run_audit(session_date)
+    blocking_gaps = blocking_snapshot_gaps(gaps, roster)
+    bar_coverage = verified_bar_coverage(store, session_date, roster)
+    report, _ = run_audit(session_date, sync_drive=repair)
     failures = {k: report[k] for k in (
         "missing_prediction_minutes", "missing_prediction_manifest_minutes",
         "corrupt_prediction_manifest_minutes", "prediction_row_count_errors",
@@ -476,10 +518,11 @@ def verify_session(store, session_date, roster):
             if int(manifest.get("prediction_count") or 0) < MIN_SLOT_COVERAGE * len(roster):
                 sparse.append(key)
     print("SESSION_VERIFICATION=" + json.dumps({
-        "missing_symbols_by_snapshot": gaps, "prediction_failures": failures,
+        "missing_symbols_by_snapshot": gaps, "blocking_snapshot_gaps": blocking_gaps,
+        "bar_coverage": bar_coverage, "prediction_failures": failures,
         "sparse_prediction_slots": sparse,
     }), flush=True)
-    return 1 if gaps or failures or sparse else 0
+    return 1 if blocking_gaps or not bar_coverage.get("complete") or failures or sparse else 0
 
 
 def main() -> int:
@@ -496,6 +539,8 @@ def main() -> int:
         help="Repair missing canonical snapshots from archive after backfill (default: true)",
     )
     parser.add_argument("--strict-session", action="store_true")
+    parser.add_argument("--verify-only", action="store_true",
+                        help="Read-only target-session readiness; never trigger provider backfill or write Drive")
     args = parser.parse_args()
 
     session_date = resolve_session_date(args.date or None)
@@ -512,6 +557,8 @@ def main() -> int:
         )
         return 0
 
+    if args.verify_only and args.wait_only:
+        parser.error("--verify-only cannot be combined with --wait-only")
     if args.wait_only:
         url = service_url()
         token = identity_token(url)
@@ -534,6 +581,8 @@ def main() -> int:
 
     store = GoogleDriveStore()
     roster = authoritative_roster()
+    if args.verify_only:
+        return verify_session(store, session_date, roster, repair=False)
     snapshot_files = _load_snapshot_files(store, session_date)
     state = discover_gap_state(
         session_date=session_date,
@@ -567,8 +616,8 @@ def main() -> int:
         }), flush=True)
         if affected:
             state["needs_backfill"] = True
-        if not state["needs_backfill"]:
-            return verify_session(store, session_date, roster)
+        if not state["needs_backfill"] and not args.dry_run:
+            return verify_session(store, session_date, roster, repair=args.repair_snapshots)
     if not state["needs_backfill"]:
         print(
             "SAME_DAY_BACKFILL_JSON="
@@ -628,7 +677,7 @@ def main() -> int:
     already_completed = should_skip_existing_backfill(
         existing, session_date, force=force, retry_minutes=retry_minutes
     )
-    if already_completed and not (args.strict_session and affected):
+    if already_completed:
         started = {
             "status": "SKIPPED_ALREADY_COMPLETED",
             "previous_status": existing.get("status"),
@@ -715,7 +764,7 @@ def main() -> int:
         flush=True,
     )
     if args.strict_session and classify_backfill_status(status) == "DONE":
-        return verify_session(store, session_date, roster)
+        return verify_session(store, session_date, roster, repair=args.repair_snapshots)
     return 0 if classify_backfill_status(status) == "DONE" else 1
 
 
