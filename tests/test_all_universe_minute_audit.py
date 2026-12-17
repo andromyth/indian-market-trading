@@ -326,3 +326,35 @@ def test_prediction_audit_separates_data_limited_from_fully_supported_rows():
     assert report["total_fully_supported_prediction_count"] == 76
     assert report["total_data_limited_prediction_count"] == 3
     assert report["total_untrained_symbol_prediction_count"] == 1
+
+
+def test_resolve_full_path_across_duplicate_month_folders(monkeypatch):
+    from types import SimpleNamespace
+    import audit_all_universe_minute_snapshots as audit
+
+    def folder(name, folder_id):
+        return {"name": name, "id": folder_id, "mimeType": audit.FOLDER_MIME}
+
+    children = {
+        "root": [folder("12", "old"), folder("12", "current")],
+        "old": [folder("01", "day1")],
+        "current": [folder("16", "day16")],
+    }
+    monkeypatch.setattr(audit, "_list_children", lambda store, parent: children.get(parent, []))
+    store = SimpleNamespace(root_id="root")
+    assert audit._find_folder(store, ["12", "16"]) == "day16"
+    assert audit._find_folder(store, ["12", "17"]) is None
+
+
+def test_resolve_full_path_refuses_duplicate_final_folders(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    import audit_all_universe_minute_snapshots as audit
+
+    children = {
+        "root": [{"name": "16", "id": value, "mimeType": audit.FOLDER_MIME}
+                 for value in ("day1", "day2")],
+    }
+    monkeypatch.setattr(audit, "_list_children", lambda store, parent: children.get(parent, []))
+    with pytest.raises(RuntimeError, match="AMBIGUOUS_DRIVE_FOLDER"):
+        audit._find_folder(SimpleNamespace(root_id="root"), ["16"])

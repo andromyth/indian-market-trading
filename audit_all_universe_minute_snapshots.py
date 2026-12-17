@@ -64,13 +64,26 @@ def expected_prediction_minutes(
 
 
 def _find_folder(store: Any, parts: list[str]) -> str | None:
-    parent = store.root_id
+    """Resolve the full path even if an intermediate folder name is duplicated.
+
+    A duplicate final folder is ambiguous: fail closed instead of choosing
+    one arbitrarily or silently combining potentially conflicting records.
+    """
+    parents = {store.root_id}
     for part in parts:
-        item = store._find_child(parent, part, FOLDER_MIME)
-        if not item:
+        parents = {
+            item["id"]
+            for parent in sorted(parents)
+            for item in _list_children(store, parent)
+            if item.get("name") == part and item.get("mimeType") == FOLDER_MIME
+        }
+        if not parents:
             return None
-        parent = item["id"]
-    return parent
+    if len(parents) != 1:
+        raise RuntimeError(
+            f"AMBIGUOUS_DRIVE_FOLDER path={'/'.join(parts)} candidates={len(parents)}"
+        )
+    return next(iter(parents))
 
 
 def _list_children(store: Any, folder_id: str) -> list[dict[str, Any]]:
