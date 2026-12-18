@@ -899,6 +899,8 @@ def main(argv: list[str] | None = None) -> int:
                 "gate": gate,
                 "holdout_auc": result.get("holdout_auc"),
                 "holdout_trading": result.get("holdout_trading"),
+                "tradability_check": result.get("tradability_check"),
+                "holdout_gross_concentration": result.get("holdout_gross_concentration"),
                 "candidate_bundle_sha256": _sha256(bundle),
                 "training_report_sha256": _sha256(training_report),
             }
@@ -973,6 +975,8 @@ def main(argv: list[str] | None = None) -> int:
                     "holdout_auc_by_horizon": hz_res.get("holdout_auc_by_horizon"),
                     "holdout_return_ic": hz_res.get("holdout_return_ic"),
                     "holdout_trading": hz_res.get("holdout_trading"),
+                    "tradability_check": hz_res.get("tradability_check"),
+                    "holdout_gross_concentration": hz_res.get("holdout_gross_concentration"),
                     "candidate_bundle_sha256": _sha256(hz_bundle),
                     "training_report_sha256": _sha256(hz_report),
                     "finished_at_utc": _now(),

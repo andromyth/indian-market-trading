@@ -602,7 +602,8 @@ def build_training_table_5m_v2(bars: pd.DataFrame, market: pd.DataFrame | None, 
         if feats.empty:
             continue
         lab = make_label_close_v2(x, feats.index)
-        t = pd.concat([feats.astype("float32"), lab.astype("float32")], axis=1)
+        ex = F1.execution_metadata(x, feats.index)
+        t = pd.concat([feats.astype("float32"), ex.astype("float32"), lab.astype("float32")], axis=1)
         posr = pd.Series(0, index=x.index).groupby(np.asarray(x.index.floor("D"))).cumcount().reindex(t.index)
         is_open = (t.index.hour * 60 + t.index.minute) == OPEN_STAMP_MIN
         keep = is_open | ((posr.fillna(0).to_numpy() % max(1, stride)) == 0)
@@ -686,6 +687,7 @@ def build_horizon_table_5m_v2(bars: pd.DataFrame, market: pd.DataFrame | None, f
         grid = session_price_grid(x)
         px = grid.to_numpy(float)
         row_pos = grid.index.get_indexer(feats.index.floor("D"))
+        ex = F1.execution_metadata(x, feats.index)
         left = np.round(feats["minutes_to_close"].to_numpy(float) / 5.0).astype(int)
         d = GRID_LAST - left
         posr = pd.Series(0, index=x.index).groupby(np.asarray(x.index.floor("D"))).cumcount().reindex(feats.index).fillna(0).to_numpy()
@@ -708,7 +710,9 @@ def build_horizon_table_5m_v2(bars: pd.DataFrame, market: pd.DataFrame | None, f
             rep, kk, fr = rep[sel], kk[sel], fr[sel]
         base = feats.iloc[rep]
         hz = horizon_columns(base, kk)
-        t = pd.concat([base.astype("float32").reset_index(drop=True), hz.astype("float32").reset_index(drop=True)], axis=1)
+        base_ex = ex.iloc[rep].astype("float32").reset_index(drop=True)
+        t = pd.concat([base.astype("float32").reset_index(drop=True), hz.astype("float32").reset_index(drop=True),
+                       base_ex], axis=1)
         t["horizon_min"] = (5.0 * kk).astype("float32")
         t["fr_slot"] = fr.astype("float32")
         t.insert(0, "decision_ts", base.index.to_numpy())

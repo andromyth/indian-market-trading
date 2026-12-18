@@ -257,9 +257,75 @@ def make_label_close(x: pd.DataFrame) -> pd.Series:
     return fr.where(clock < CLOSE_MIN).rename("fr_close")
 
 
+EXEC_COLUMNS = [
+    "exec_price", "exec_entry_ratio", "exec_prev_session_turnover",
+    "exec_symbol_sessions", "exec_zero_volume", "exec_flat_bar",
+]
+
+
+def execution_metadata(x: pd.DataFrame, index: pd.DatetimeIndex | None = None) -> pd.DataFrame:
+    """Causal execution/tradability fields for every decision timestamp of one symbol.
+
+    exec_price                 decision price (bar Close; first-bar Open for the 09:15 prior row)
+    exec_entry_ratio           decision price / next bar Open (multiply the label return by it to enter next-open)
+    exec_prev_session_turnover previous session's rupee turnover (Close * Volume), the causal liquidity rank input
+    exec_symbol_sessions       sessions of this symbol observed up to and including the decision session
+    exec_zero_volume           decision bar Volume <= 0
+    exec_flat_bar              decision bar High <= Low (zero intra-bar range)
+    """
+    x = x.sort_index()
+    idx = x.index
+    c = x["Close"].astype(float)
+    o = x["Open"].astype(float)
+    h = x["High"].astype(float)
+    l = x["Low"].astype(float)
+    v = x["Volume"].astype(float)
+    sess = np.asarray(idx.floor("D"))
+    nxt_open = o.groupby(sess).shift(-1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = c / nxt_open
+    turn = c * v
+    sess_df = pd.DataFrame({"s": sess, "ts": idx.to_numpy(), "turn": turn.to_numpy(float)})
+    agg = sess_df.groupby("s", sort=True).agg(ts=("ts", "first"), turn=("turn", "sum"))
+    prev = agg["turn"].shift(1).reindex(sess).to_numpy(float)
+    age = pd.Series(np.arange(1, len(agg) + 1, dtype=float), index=agg.index).reindex(sess).to_numpy(float)
+    out = pd.DataFrame(
+        {
+            "exec_price": c.to_numpy(float),
+            "exec_entry_ratio": ratio.to_numpy(float),
+            "exec_prev_session_turnover": prev,
+            "exec_symbol_sessions": age,
+            "exec_zero_volume": (v.to_numpy(float) <= 0).astype(float),
+            "exec_flat_bar": (h.to_numpy(float) <= l.to_numpy(float)).astype(float),
+        },
+        index=idx,
+    )
+    first = pd.DataFrame(
+        {"s": sess, "ts": idx.to_numpy(), "o": o.to_numpy(float), "h": h.to_numpy(float),
+         "l": l.to_numpy(float), "c": c.to_numpy(float), "v": v.to_numpy(float)}
+    ).groupby("s", sort=True).first()
+    if len(first):
+        open_idx = pd.DatetimeIndex(first["ts"]) - pd.Timedelta(minutes=5)
+        op = pd.DataFrame(
+            {
+                "exec_price": first["o"].to_numpy(float),
+                "exec_entry_ratio": np.ones(len(first)),
+                "exec_prev_session_turnover": agg["turn"].shift(1).to_numpy(float),
+                "exec_symbol_sessions": np.arange(1, len(first) + 1, dtype=float),
+                "exec_zero_volume": (first["v"].to_numpy(float) <= 0).astype(float),
+                "exec_flat_bar": (first["h"].to_numpy(float) <= first["l"].to_numpy(float)).astype(float),
+            },
+            index=open_idx,
+        )
+        out = pd.concat([out, op]).sort_index()
+    if index is not None:
+        out = out.reindex(index)
+    return out[EXEC_COLUMNS]
+
+
 def build_training_table_5m(bars: pd.DataFrame, market: pd.DataFrame | None, fno: pd.DataFrame | None = None,
                             stride: int = 3, warmup: int = DEFAULT_WARMUP) -> pd.DataFrame:
-    """Wide table: symbol, decision_ts, FEATURES_5M (float32), fr_close.
+    """Wide table: symbol, decision_ts, FEATURES_5M (float32), execution metadata, fr_close.
 
     `stride` keeps every k-th decision bar. All rows of a session share the same label endpoint,
     so rows are heavily overlapping: the independent unit is the SESSION, not the row.
@@ -273,7 +339,8 @@ def build_training_table_5m(bars: pd.DataFrame, market: pd.DataFrame | None, fno
         if feats.empty:
             continue
         lab = make_label_close(x).reindex(feats.index)
-        t = pd.concat([feats.astype("float32"), lab.astype("float32")], axis=1)
+        ex = execution_metadata(x, feats.index)
+        t = pd.concat([feats.astype("float32"), ex.astype("float32"), lab.astype("float32")], axis=1)
         pos = pd.Series(0, index=x.index).groupby(np.asarray(x.index.floor("D"))).cumcount().reindex(t.index)
         t = t.loc[(pos.to_numpy() % max(1, stride)) == 0]
         t.insert(0, "symbol", sym)

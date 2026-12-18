@@ -39,7 +39,7 @@ from sklearn.metrics import brier_score_loss, roc_auc_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from features_5m import DEFAULT_WARMUP, FEATURES_5M, build_training_table_5m
+from features_5m import DEFAULT_WARMUP, EXEC_COLUMNS, FEATURES_5M, build_training_table_5m
 import features_5m_v2 as F2
 
 IST = "Asia/Kolkata"
@@ -266,7 +266,7 @@ def prepare_target(tbl: pd.DataFrame, features: list[str], *, max_abs_return: fl
     z["target"] = (z["future_return"] > 0).astype(int)
     z["sess_id"] = pd.factorize(z["session"], sort=True)[0]
     cols = ["symbol", "decision_ts", "session", "sess_id", "future_return", "target", *features]
-    cols += [c for c in extra_cols if c in z.columns and c not in cols]
+    cols += [c for c in (*extra_cols, *EXEC_COLUMNS) if c in z.columns and c not in cols]
     if scale_col in z.columns:
         em = z[scale_col].astype(float)
         z["z_target"] = (z["future_return"] / em.where(em > 0)).clip(-5, 5)
@@ -543,6 +543,167 @@ def signal_net(p, er, fr, t_buy: float, cost: float, use_edge: bool = True, long
     return net
 
 
+def entry_adjusted_returns(er, fr, ratio) -> tuple[np.ndarray, np.ndarray]:
+    """Convert decision-close forecasts/outcomes to next-bar-Open entry using ratio = decision Close / next Open."""
+    er = np.asarray(er, float)
+    fr = np.asarray(fr, float)
+    ratio = np.asarray(ratio, float)
+    ok = np.isfinite(ratio) & (ratio > 0)
+    e = np.full(len(er), np.nan)
+    f = np.full(len(fr), np.nan)
+    e[ok] = (1.0 + er[ok]) * ratio[ok] - 1.0
+    f[ok] = (1.0 + fr[ok]) * ratio[ok] - 1.0
+    return e, f
+
+
+def signal_net_next_open(p, er, fr, ratio, t_buy: float, cost: float, use_edge: bool = True,
+                         long_only: bool = False) -> np.ndarray:
+    """signal_net with entry at the next bar's Open instead of the decision bar's Close."""
+    e, f = entry_adjusted_returns(er, fr, ratio)
+    return signal_net(p, e, f, t_buy, cost, use_edge, long_only)
+
+
+def _net_next_open_thresholds(p, e, f, thresholds, steps, cost: float, use_edge: bool,
+                              long_only: bool = False) -> np.ndarray:
+    """Apply either a single symmetric threshold or the per-horizon threshold map to next-open returns."""
+    if "t_buy" in thresholds:
+        return signal_net(p, e, f, thresholds["t_buy"], cost, use_edge, long_only)
+    net = np.full(len(p), np.nan)
+    if steps is None:
+        return net
+    for lo, hi in HORIZON_HEADS:
+        if lo in thresholds:
+            m = (steps >= lo) & (steps <= hi)
+            net[m] = signal_net(p[m], e[m], f[m], thresholds[lo]["t_buy"], cost, use_edge, long_only)
+    return net
+
+
+def top_turnover_mask(sessions, symbols, prev_turnover, top_n: int) -> np.ndarray:
+    """Per-session mask of the ``top_n`` symbols by previous-session rupee turnover (causal liquidity ranking)."""
+    n = len(sessions)
+    if top_n is None or int(top_n) <= 0:
+        return np.ones(n, bool)
+    df = pd.DataFrame({"s": np.asarray(sessions), "sym": np.asarray(symbols), "tv": np.asarray(prev_turnover, float)})
+    uniq = df.drop_duplicates(["s", "sym"]).reset_index(drop=True)
+    ranks = uniq.groupby("s")["tv"].rank(method="first", ascending=False)
+    idx = pd.MultiIndex.from_arrays([uniq["s"].to_numpy(), uniq["sym"].to_numpy()])
+    r = pd.Series(ranks.to_numpy(), index=idx).reindex(
+        pd.MultiIndex.from_arrays([df["s"].to_numpy(), df["sym"].to_numpy()])
+    ).to_numpy()
+    return np.isfinite(r) & (r <= float(top_n))
+
+
+def gross_pnl_concentration(gross_bps, symbols, symbol_sessions, sessions, top_n: int = 20,
+                            young_sessions: int = 200) -> dict:
+    """Where the gross P&L comes from: top symbols and symbols with a short history (< young_sessions)."""
+    g = np.asarray(gross_bps, float)
+    ok = np.isfinite(g)
+    if not ok.any():
+        return {"n_trades": 0, "n_sessions": 0, "top_symbols_gross_share": None, "young_symbols_share": None}
+    gv = g[ok]
+    sym = np.asarray(symbols)[ok]
+    ages = np.asarray(symbol_sessions, float)[ok]
+    ss = np.asarray(sessions)[ok]
+    total = float(gv.sum())
+    by_sym = pd.Series(gv, dtype=float).groupby(sym).sum().sort_values(ascending=False)
+    top = by_sym.head(int(top_n))
+
+    def share(x: float) -> float | None:
+        return float(x / total) if total > 0 else None
+
+    young = np.isfinite(ages) & (ages < young_sessions)
+    profit = float(gv[gv > 0].sum())
+    in_top = np.isin(sym, top.index.to_numpy())
+    top_profit = float(gv[in_top & (gv > 0)].sum())
+    young_profit = float(gv[young & (gv > 0)].sum())
+    return {
+        "n_trades": int(ok.sum()),
+        "n_sessions": int(pd.Series(ss).nunique()),
+        "gross_pnl_bps_total": total,
+        "gross_pnl_bps_per_trade": float(gv.mean()),
+        "gross_profit_bps_total": profit,
+        "top_symbols_n": int(len(top)),
+        "top_symbols_gross_share": share(float(top.sum())),
+        "top_symbols_profit_share": float(top_profit / profit) if profit > 0 else None,
+        "top_symbols": [{"symbol": str(s), "gross_pnl_bps": float(v), "share": share(float(v))} for s, v in top.items()],
+        "young_symbols_share": share(float(gv[young].sum())) if young.any() else 0.0,
+        "young_symbols_profit_share": float(young_profit / profit) if profit > 0 else None,
+        "young_symbols_trade_share": float(young.mean()),
+        "young_threshold_sessions": int(young_sessions),
+        "symbol_sessions_min": float(np.nanmin(ages)) if np.isfinite(ages).any() else None,
+    }
+
+
+def tradability_check(z: pd.DataFrame, p, er, fr, threshold: dict | None, *, steps=None,
+                      cost: float = 0.0035, min_price: float = 100.0, top_n: int = 200,
+                      young_sessions: int = 200, use_edge: bool = True, long_only: bool = False,
+                      already_next_open: bool = False) -> dict:
+    """Holdout-only realism check on the already-trained model.
+
+    Applies the three review conditions without retraining: next-bar Open entry, Rs price floor and top-N
+    prior-session turnover universe, drop zero-volume/flat decision bars and unchanged outcomes, then reports
+    the clustered net expectancy and the concentration of gross P&L in top symbols / young symbols."""
+    out: dict = {"assumptions": {"entry": "next_bar_open", "already_next_open": bool(already_next_open),
+                                 "cost": float(cost), "min_price": float(min_price),
+                                 "top_turnover_names": int(top_n), "young_symbol_sessions": int(young_sessions),
+                                 "drop_zero_volume": True, "drop_flat_bar": True, "drop_unchanged_outcome": True}}
+    n = len(z)
+    if not threshold:
+        out["verdict"] = "NO_THRESHOLD"
+        return out
+
+    def col(name: str, default: float) -> np.ndarray:
+        return z[name].to_numpy(float) if name in z.columns else np.full(n, default, float)
+
+    fr = np.asarray(fr, float)
+    ratio = col("exec_entry_ratio", np.nan)
+    price = col("exec_price", np.nan)
+    prev_tv = col("exec_prev_session_turnover", np.nan)
+    ages = col("exec_symbol_sessions", np.nan)
+    zero_vol = col("exec_zero_volume", 0.0) > 0.5
+    flat = col("exec_flat_bar", 0.0) > 0.5
+    sessions = z["session"].to_numpy()
+    symbols = z["symbol"].to_numpy()
+    available = np.isfinite(ratio) & (ratio > 0) & np.isfinite(fr)
+    top_mask = top_turnover_mask(sessions, symbols, prev_tv, top_n)
+    keep = np.ones(n, bool)
+    dropped: dict[str, int] = {}
+    reasons = (
+        ("missing_execution", ~available),
+        ("price_below_min", ~(np.isfinite(price) & (price >= min_price))),
+        ("zero_volume", zero_vol),
+        ("flat_bar", flat),
+        ("unchanged_outcome", np.isfinite(fr) & (fr == 0)),
+        ("not_top_turnover", ~top_mask),
+    )
+    for name, fail in reasons:
+        fail = np.asarray(fail, bool) & keep
+        dropped[name] = int(fail.sum())
+        keep &= ~fail
+    out.update({"rows": int(n), "kept": int(keep.sum()), "dropped": dropped})
+    if not keep.any():
+        out["verdict"] = "NO_TRADES"
+        return out
+    if already_next_open:
+        e_r, f_r = np.asarray(er, float)[keep], fr[keep]
+    else:
+        e_r, f_r = entry_adjusted_returns(np.asarray(er, float)[keep], fr[keep], ratio[keep])
+    step_r = np.asarray(steps, float)[keep] if steps is not None else None
+    net = _net_next_open_thresholds(np.asarray(p, float)[keep], e_r, f_r, threshold, step_r,
+                                    cost, use_edge, long_only)
+    taken = np.isfinite(net)
+    st = _cluster_stat(net, sessions[keep])
+    out["holdout_trading"] = {**st, "mean_net_bps": st["mean"] * 1e4, "lower_net_bps": st["lower"] * 1e4,
+                              "se_bps": st["se"] * 1e4, "coverage": float(taken.mean()) if len(net) else None,
+                              "gross_hit_rate": float(((net[taken] + cost) > 0).mean()) if taken.any() else None}
+    out["gross_concentration"] = gross_pnl_concentration(
+        (net[taken] + cost) * 1e4, symbols[keep][taken], ages[keep][taken], sessions[keep][taken],
+        top_n=20, young_sessions=young_sessions,
+    )
+    out["verdict"] = "PASS" if (np.isfinite(st["lower"]) and st["lower"] > 0 and st["sessions"] >= 5 and st["n"] >= 100) else "FAIL"
+    return out
+
+
 def _cluster_stat(values: np.ndarray, sessions: np.ndarray) -> dict:
     """Mean per-trade value with a session-clustered standard error (sessions are the independent units)."""
     ok = ~np.isnan(values)
@@ -778,6 +939,8 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
     net = np.full(len(ph), np.nan)
     if not thr:
         res["holdout_trading"] = None
+        res["holdout_gross_concentration"] = None
+        res["tradability_check"] = None
         gate.update({"net_expectancy_lower_gt_0": False, "min_trades": False, "trade_sessions": False, "cv_fold_stability": False})
     else:
         holdout_steps = ks_arr[ho_idx] if hm_arr is not None else np.ones(len(ph))
@@ -787,6 +950,27 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
         res["holdout_trading"] = {**st, "mean_net_bps": st["mean"] * 1e4, "lower_net_bps": st["lower"] * 1e4, "se_bps": st["se"] * 1e4,
                                   "coverage": float(taken.mean()),
                                   "gross_hit_rate": float(((net[taken] + cost) > 0).mean()) if taken.any() else None}
+        need = [c for c in ("symbol", "session", *EXEC_COLUMNS) if c in z.columns]
+        zh = z[need].iloc[ho_idx].reset_index(drop=True)
+        if {"symbol", "session"}.issubset(zh.columns):
+            res["holdout_gross_concentration"] = gross_pnl_concentration(
+                (net[taken] + cost) * 1e4, zh["symbol"].to_numpy()[taken],
+                zh["exec_symbol_sessions"].to_numpy(float)[taken] if "exec_symbol_sessions" in zh.columns else np.full(int(taken.sum()), np.nan),
+                sh[taken],
+            )
+            res["tradability_check"] = tradability_check(
+                zh, ph, erh, fh, thr, steps=holdout_steps,
+                cost=float(getattr(a, "tradability_cost", 0.0035)),
+                min_price=float(getattr(a, "tradability_min_price", 100.0)),
+                top_n=int(getattr(a, "top_turnover_names", 200)),
+                young_sessions=int(getattr(a, "young_symbol_sessions", 200)),
+                use_edge=ue, long_only=long_only,
+                already_next_open=bool(getattr(a, "entry_lag_bars", 0)),
+            )
+        else:
+            res["holdout_gross_concentration"] = None
+            res["tradability_check"] = {"verdict": "MISSING_METADATA"}
+        del zh
         pos = []
         for k in sorted(oof["fold"].unique()):
             f = oof["fold"].to_numpy() == k
@@ -945,6 +1129,10 @@ def main() -> None:
     ap.add_argument("--min-trades-holdout", type=int, default=500)
     ap.add_argument("--min-trade-sessions-cv", type=int, default=20)
     ap.add_argument("--min-trade-sessions-holdout", type=int, default=24)
+    ap.add_argument("--tradability-cost", type=float, default=0.0035, help="round-trip cost used by the holdout tradability check (0.0035 = 35 bps)")
+    ap.add_argument("--tradability-min-price", type=float, default=100.0, help="tradability check: minimum decision price in rupees")
+    ap.add_argument("--top-turnover-names", type=int, default=200, help="tradability check: top N symbols per session by prior-session turnover")
+    ap.add_argument("--young-symbol-sessions", type=int, default=200, help="tradability check: report P&L share from symbols with fewer sessions")
     a = ap.parse_args()
     validate_execution_args(ap, a)
 
@@ -1027,6 +1215,9 @@ def main() -> None:
     report = {"data": rep_a, "table_rows": table_rows, "coverage": cov_rep, "result": res}
     (out / "training_report.json").write_text(json.dumps(_finite_report(report), indent=2, allow_nan=False))
     print(f"to-close  {res['verdict']}  holdout AUC={res['holdout_auc']['mean']:.4f}  trading={res['holdout_trading']}")
+    tc = res.get("tradability_check")
+    if tc:
+        print("TRADABILITY_CHECK=" + json.dumps(tc, sort_keys=True))
     print("Candidate written. A FAIL verdict means serving must stay on HOLD.")
 
 
