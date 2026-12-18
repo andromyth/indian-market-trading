@@ -146,3 +146,41 @@ def test_tradability_check_applies_all_three_conditions():
     assert out["holdout_trading"]["mean_net_bps"] == pytest.approx((0.02 - 0.0035) * 1e4)
     assert out["holdout_trading"]["gross_hit_rate"] == 1.0
     assert out["gross_concentration"]["top_symbols_n"] == 2
+
+
+def _one_symbol_frame(n=1, day="2025-02-03"):
+    return pd.DataFrame({
+        "symbol": ["AAA"] * n,
+        "session": [pd.Timestamp(day, tz="Asia/Kolkata")] * n,
+        "exec_prev_session_turnover": [300.0] * n,
+        "exec_price": [200.0] * n,
+        "exec_entry_ratio": [1.0] * n,
+        "exec_zero_volume": [0.0] * n,
+        "exec_flat_bar": [0.0] * n,
+        "exec_symbol_sessions": [300.0] * n,
+    })
+
+
+def test_tradability_check_uses_per_horizon_threshold_map():
+    z = _one_symbol_frame(3)
+    thresholds = {1: {"t_buy": 0.55}, 4: {"t_buy": 0.65}, 13: {"t_buy": 0.65}}
+    p = np.array([0.60, 0.60, 0.34])
+    er = np.array([0.02, 0.02, -0.02])
+    fr = np.array([0.02, 0.02, -0.02])
+    steps = np.array([2.0, 6.0, 6.0])
+    out = P.tradability_check(z, p, er, fr, thresholds, steps=steps, use_edge=False)
+    assert out["kept"] == 3
+    assert out["holdout_trading"]["n"] == 2
+    assert out["holdout_trading"]["mean_net_bps"] == pytest.approx((0.02 - 0.0035) * 1e4)
+    long_only = P.tradability_check(z, p, er, fr, thresholds, steps=steps, use_edge=False, long_only=True)
+    assert long_only["holdout_trading"]["n"] == 1
+
+
+def test_tradability_check_does_not_double_adjust_already_next_open_labels():
+    z = _one_symbol_frame()
+    z.loc[0, "exec_entry_ratio"] = 1.01
+    p, er, fr = np.array([0.60]), np.array([0.01]), np.array([0.01])
+    adjusted = P.tradability_check(z, p, er, fr, {"t_buy": 0.55}, cost=0.0035)
+    already = P.tradability_check(z, p, er, fr, {"t_buy": 0.55}, cost=0.0035, already_next_open=True)
+    assert adjusted["holdout_trading"]["mean_net_bps"] == pytest.approx((1.01 * 1.01 - 1.0 - 0.0035) * 1e4)
+    assert already["holdout_trading"]["mean_net_bps"] == pytest.approx((0.01 - 0.0035) * 1e4)
