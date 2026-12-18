@@ -68,6 +68,7 @@ def test_guard_rejects_a_bundle_that_saw_the_holdout(frozen):
             drive_root=frozen["drive"],
             bundle_file=frozen["bundle"],
             sessions=90,
+            trained_through="2000-01-01",  # cannot override the later embedded training date
             holdout_sessions=30,  # holdout starts at session 61, inside the fit window (1..70)
             max_symbols=3,
         )

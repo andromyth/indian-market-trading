@@ -24,7 +24,7 @@ import argparse
 import io
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -257,8 +257,11 @@ def run(
     dates = H.session_window(hydration)
     holdout = max(1, min(int(holdout_sessions), len(dates))) if dates else 0
     holdout_start = dates[-holdout] if holdout else None
-    trained = str(trained_through or meta.get("trained_through") or "")[:10]
-    in_sample = bool(trained and holdout_start and trained >= holdout_start)
+    known = [date.fromisoformat(str(d)[:10]) for d in (trained_through, meta.get("trained_through"), deploy.get("trained_through")) if d]
+    trained = max(known).isoformat() if known else ""
+    if not trained or not holdout_start:
+        raise RuntimeError("unverified holdout: missing trained_through or holdout_start")
+    in_sample = date.fromisoformat(trained) >= date.fromisoformat(holdout_start)
     if in_sample and not allow_in_sample:
         raise RuntimeError(
             f"bundle trained_through {trained} reaches into the {holdout}-session holdout "
@@ -320,8 +323,9 @@ def run(
     if leak_ok is False:
         verdict.setdefault("failed", []).append("lookahead_detected")
         verdict["verdict"] = "FAIL"
-    elif leak_ok is None:
-        verdict.setdefault("warnings", []).append("leakage_audit_inconclusive")
+    elif leak_ok is not True:
+        verdict.setdefault("failed", []).append("leakage_audit_inconclusive")
+        verdict["verdict"] = "FAIL"
 
     (out_dir / "summary.json").write_text(json.dumps(A._finite_report(summary), indent=2, default=A._json_default, allow_nan=False), encoding="utf-8")
     (out_dir / "verdict.json").write_text(json.dumps(verdict, indent=2, sort_keys=True), encoding="utf-8")
