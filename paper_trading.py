@@ -2084,6 +2084,46 @@ def _int_or_none(value):
         return None
 
 
+def build_delivery_forecast_rows(delivery_forecast: dict) -> list[dict]:
+    """Build display rows for the Delivery 7-session OHLC forecast table."""
+    forecast = delivery_forecast or {}
+    forecasts = forecast.get("forecasts", []) or []
+    target_dates = forecast.get("target_sessions", []) or []
+    anchor_close = _finite_or_none(forecast.get("anchor_close"))
+
+    rows = []
+    for index, item in enumerate(forecasts):
+        session = target_dates[index] if index < len(target_dates) else "—"
+        if session not in (None, "", "—"):
+            try:
+                session = pd.Timestamp(session).strftime("%a, %d %b")
+            except (TypeError, ValueError):
+                session = "—"
+
+        close = _finite_or_none(item.get("close"))
+        move = (
+            (close - anchor_close) / anchor_close * 100.0
+            if close is not None and anchor_close and anchor_close > 0
+            else None
+        )
+        p_up = _finite_or_none(item.get("probability_up"))
+        skill = _finite_or_none(item.get("mean_mae_skill_vs_median"))
+        horizon = _int_or_none(item.get("horizon")) or index + 1
+
+        rows.append({
+            "Horizon": f"+{horizon}d",
+            "Session": session,
+            "Open": _finite_or_none(item.get("open")),
+            "High": _finite_or_none(item.get("high")),
+            "Low": _finite_or_none(item.get("low")),
+            "Close": close,
+            "Move vs Spot": move,
+            "P(up)": p_up * 100.0 if p_up is not None else None,
+            "Skill": skill * 100.0 if skill is not None else None,
+        })
+    return rows
+
+
 def _session_close_prediction(snapshot: dict) -> tuple[dict, str, str]:
     """Read the stored same-session 15:30 prediction; never run a second model."""
     snapshot = snapshot or {}
@@ -3472,43 +3512,43 @@ def render_paper_trading(
                         st.caption(f"`{symbol}` is outside the current Top-50 `blend_ma10_mom60` Delivery basket ({delivery_signal_date}).")
 
             forecasts = delivery_forecast.get("forecasts", []) or []
-            target_dates = delivery_forecast.get("target_sessions", []) or []
-            with st.expander("Legacy Single-Stock 7-Session OHLC Outlook", expanded=False):
-                if prediction_status == "CALCULATED" and forecasts:
-                    if daily_history_loader is not None and symbol:
-                        try:
-                            daily_hist = daily_history_loader(f"{symbol}.NS", revision)
-                        except Exception:
-                            daily_hist = pd.DataFrame()
-                        candle_fig = build_delivery_candlestick_forecast_chart(daily_hist, delivery_forecast)
-                        if candle_fig is not None:
-                            st.altair_chart(candle_fig, width="stretch")
-                    rows = []
-                    for index, item in enumerate(forecasts):
-                        skill = _finite_or_none(item.get("mean_mae_skill_vs_median"))
-                        rows.append({
-                            "Horizon": f"+{int(item.get('horizon', index + 1))}d",
-                            "Session": target_dates[index] if index < len(target_dates) else "—",
-                            "Open": _finite_or_none(item.get("open")),
-                            "High": _finite_or_none(item.get("high")),
-                            "Low": _finite_or_none(item.get("low")),
-                            "Close": _finite_or_none(item.get("close")),
-                            "Skill (%)": float(skill) * 100.0 if skill is not None else None,
-                        })
-                    st.dataframe(
-                        pd.DataFrame(rows),
-                        use_container_width=True,
-                        hide_index=True,
-                        column_config={
-                            "Open": st.column_config.NumberColumn(format="₹%.2f"),
-                            "High": st.column_config.NumberColumn(format="₹%.2f"),
-                            "Low": st.column_config.NumberColumn(format="₹%.2f"),
-                            "Close": st.column_config.NumberColumn(format="₹%.2f"),
-                            "Skill (%)": st.column_config.NumberColumn(format="%+.1f%%"),
-                        },
-                    )
-                else:
-                    st.caption(f"7-session outlook unavailable: {prediction_unavailable_reason}")
+            st.markdown(f"#### 7-Day Forecast · {symbol or '—'}")
+            if forecasts:
+                if daily_history_loader is not None and symbol:
+                    try:
+                        daily_hist = daily_history_loader(f"{symbol}.NS", revision)
+                    except Exception:
+                        daily_hist = pd.DataFrame()
+                    candle_fig = build_delivery_candlestick_forecast_chart(daily_hist, delivery_forecast)
+                    if candle_fig is not None:
+                        st.altair_chart(candle_fig, width="stretch")
+
+                st.dataframe(
+                    pd.DataFrame(build_delivery_forecast_rows(delivery_forecast)),
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Open": st.column_config.NumberColumn(format="₹%.2f"),
+                        "High": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Low": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Close": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Move vs Spot": st.column_config.NumberColumn(format="%+.2f%%"),
+                        "P(up)": st.column_config.NumberColumn(format="%.1f%%"),
+                        "Skill": st.column_config.NumberColumn(format="%+.1f%%"),
+                    },
+                )
+                st.caption(
+                    "Research-only 7-session OHLC outlook · "
+                    f"{str(delivery_forecast.get('validation_status') or 'NOT_EVALUATED').replace('_', ' ').title()} · "
+                    "not eligible for live orders."
+                )
+            else:
+                reason = (
+                    delivery_forecast.get("reason")
+                    or prediction_unavailable_reason
+                    or f"Seven-session OHLC forecast status: {delivery_forecast.get('status') or 'UNAVAILABLE'}."
+                )
+                st.caption(f"7-session outlook unavailable: {reason}")
 
         # Open Position Strip for Selected Symbol (with 1-click Square Off / Reverse)
         sym_pos = selected_book_state["positions"].get(symbol) if symbol else None

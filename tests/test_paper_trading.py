@@ -1449,6 +1449,76 @@ def test_render_paper_trading_displays_intraday_slot_prediction_table(tmp_path, 
     )
     assert any("Per-slot predictions unavailable (ERROR)" in w and "drive timeout" in w for w in fake_st_err.warnings)
 
+    # 4. DELIVERY shows the 7-day table even when the basket signal takes over
+    #    the prediction status (the status used to hide the table entirely).
+    fake_st_d7 = _FakeSt("DELIVERY")
+    monkeypatch.setattr(paper, "st", fake_st_d7)
+    monkeypatch.setattr(ui_charts, "st", fake_st_d7)
+    d7_payload = {
+        "status": "CALCULATED",
+        "anchor_close": 800.0,
+        "as_of_date": "2026-12-05",
+        "model": "7-session daily OHLC model",
+        "validation_status": "BASELINE_EDGE_ON_CHRONOLOGICAL_HOLDOUT",
+        "target_sessions": [f"2026-12-{day:02d}" for day in range(7, 14)],
+        "forecasts": [
+            {
+                "horizon": h,
+                "open": 801.0 + h,
+                "high": 805.0 + h,
+                "low": 799.0 + h,
+                "close": 802.0 + h,
+                "probability_up": 0.55,
+                "mean_mae_skill_vs_median": 0.02,
+            }
+            for h in range(1, 8)
+        ],
+    }
+    paper.render_paper_trading(
+        lambda sym, rev, intra: snapshot_payload,
+        delivery_prediction_loader=lambda sym, rev: d7_payload,
+        available_symbols=["SBIN", "RELIANCE"],
+    )
+    assert any("7-Day Forecast · SBIN" in m for m in fake_st_d7.markdowns)
+    assert any(
+        isinstance(df, pd.DataFrame) and "P(up)" in df.columns and len(df) == 7
+        for df in fake_st_d7.dataframes
+    )
+
+
+def test_build_delivery_forecast_rows_for_seven_session_table():
+    payload = {
+        "anchor_close": 100.0,
+        "target_sessions": [f"2026-12-{day:02d}" for day in range(14, 21)],
+        "forecasts": [
+            {
+                "horizon": h,
+                "open": 100.0 + h,
+                "high": 102.0 + h,
+                "low": 99.0 + h,
+                "close": 101.0 + h,
+                "probability_up": 0.50 + h / 100.0,
+                "mean_mae_skill_vs_median": 0.01 * h,
+            }
+            for h in range(1, 8)
+        ],
+    }
+
+    rows = paper.build_delivery_forecast_rows(payload)
+
+    assert len(rows) == 7
+    assert [row["Horizon"] for row in rows] == [f"+{h}d" for h in range(1, 8)]
+    assert set(rows[0]) == {
+        "Horizon", "Session", "Open", "High", "Low", "Close",
+        "Move vs Spot", "P(up)", "Skill",
+    }
+    assert rows[0]["Session"] == "Mon, 14 Dec"
+    assert rows[0]["Close"] == 102.0
+    assert rows[0]["Move vs Spot"] == pytest.approx(2.0)
+    assert rows[0]["P(up)"] == pytest.approx(51.0)
+    assert rows[0]["Skill"] == pytest.approx(1.0)
+    assert paper.build_delivery_forecast_rows({}) == []
+
 
 def test_friction_entry_filter_computes_break_even_and_blocks_insufficient_edge(tmp_path, monkeypatch):
     friction = paper.estimate_round_trip_friction_bps(
