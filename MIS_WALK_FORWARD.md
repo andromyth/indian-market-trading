@@ -48,3 +48,57 @@ Choose one pair per qualified slot, highest and lowest score among unheld stocks
 Both worker persistence paths apply a final guard after calibration. Existing close, fallback and short forecasts remain visible as advice. Short independent dashboard horizons through 30 minutes cannot inherit the close-model gate.
 
 No research directory is scanned for approval. A future release would require a separately approved local `approved_liquid_mis/verdict.json` under the worker root and an `eligibility_YYYY-MM-DD.json` keyed by stock symbol. The gate verifies release checks, model and feature hashes, exact MIS timing, a dated pre-open liquidity and F&O record, explicit MIS and surveillance flags, and fresh news known by decision time. Any missing evidence yields HOLD or preserves ABSTAIN. No current legacy producer supplies the required session-exit release.
+
+## Recover index execution prices without overwriting the context archive
+
+The merged historical close-only parquet remains the reference for market features.
+The execution benchmark is a separate, versioned input. Download original minute
+candles from an authorized source; the recovery command accepts OHLC rows with
+`Timestamp` (start-of-minute IST), `Open`, `High`, `Low`, and `Close`.
+Pin the source revision and do not use a reconstructed Open.
+
+```bash
+python nifty_execution_archive.py \
+  --reference /mnt/Indian_Market_Research/production_data/nse_official/intraday_seed/olo_5m_archive/symbols/symbol=__NIFTY50__/nifty50_5m_merged_close_only.parquet \
+  --minute-csv /mnt/source/1min/2026/*.csv \
+  --source-revision PINNED_SOURCE_REVISION \
+  --through 2026-12-11 --out /tmp/nifty-execution-v1
+python mis_walk_forward.py --drive-root /mnt/Indian_Market_Research \
+  --execution-benchmark /tmp/nifty-execution-v1/nifty50_5m_execution_ohlc.parquet \
+  --out /tmp/mis-evaluation-recovered
+```
+
+Use the actual reference path if the archive is nested differently. New OHLC bars
+require all five minute candles, exact alignment with at least 30 independent
+reference Closes, per-session 99th-percentile discrepancy no greater than 2 bps,
+maximum discrepancy no greater than 10 bps, and no gaps through the 15:10 Open
+exit. Keep `provenance.json` next to the recovered parquet and retain the original
+close-only archive. The builder independently validates the sidecar and replaces
+only sessions missing genuine benchmark Opens, preserving already complete
+execution sessions. This is a retrospective label/data-quality repair. It does
+not change features, predeclared policy, or the existing end-of-day cutoff.
+The trainer also accepts `--execution-benchmark`. No daily sync or live registry
+automatically consumes the sidecar. Re-run recovery in a new directory when
+additional genuine source months become available.
+
+## Secondary horizon diagnostic
+
+```bash
+python swing_horizon_research.py --cash /mnt/cash_identity_preserved.parquet \
+  --delivery /mnt/delivery_history.parquet --actions /mnt/corporate_actions.parquet \
+  --out /tmp/swing-horizon-v1
+```
+
+This separate fixed 70/30 delivery MA10 / trailing 60-session total-return rank
+diagnostic takes the top 50 eligible EQ securities at the next exact session
+Open and measures one-, three-, five- and seven-session holds, with non-overlapping
+cohorts in each phase and 20/35/50/75 bps round-trip scenarios. It joins by
+contemporaneous symbol/date for delivery and exact ISIN for price continuity.
+Historical NSE CM calendar exceptions are checked against the cash and delivery
+archives; missing sessions abort. Unresolved corporate actions, missing exact
+exit observations, and full-day locked entry/exit observations remain missing,
+not assumed to be filled. Outputs disclose coverage and conditional P&L.
+Date-level delivery publication timing is unverified; availability before the next
+session Open is an assumption. This is not a reproduction of the production
+allocation or an untouched validation set. No horizon or rule is automatically
+chosen, and all results remain research-only.

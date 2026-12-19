@@ -520,7 +520,9 @@ def _upload_pending_snapshots(store: Any, local_dir: Path, current_name: str) ->
     """Retry local minute shards whose Drive upload was not confirmed."""
     result: dict[str, Any] = {"attempted": 0, "recovered": 0, "errors": []}
     for local_path in sorted(local_dir.glob("snapshot_*.parquet")):
-        if local_path.name == current_name:
+        # Sibling collectors atomically rename .tmp.parquet after writing.
+        # A temporary file is not a finalized artifact or a recovery failure.
+        if local_path.name == current_name or local_path.name.endswith(".tmp.parquet"):
             continue
         marker_path = local_path.with_suffix(".uploaded.json")
         if marker_path.is_file():

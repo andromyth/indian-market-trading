@@ -208,6 +208,27 @@ def test_pending_snapshot_upload_is_retried_once_and_receipt_prevents_reupload(t
     assert len(store.paths) == 1
 
 
+def test_pending_snapshot_recovery_ignores_in_progress_sibling_shard(tmp_path):
+    temp = tmp_path / "snapshot_20261016_1005_w00of02.tmp.parquet"
+    temp.write_bytes(b"in-progress")
+    final = tmp_path / "snapshot_20261016_1000_w00of02.parquet"
+    final.write_bytes(b"finalized")
+    uploads = []
+
+    def upload(local_path, remote_path, mime_type=None):
+        uploads.append(local_path)
+        return {"status": "OK"}
+
+    result = capture._upload_pending_snapshots(
+        SimpleNamespace(upload_or_update=upload), tmp_path,
+        "snapshot_20261016_1005_w01of02.parquet",
+    )
+    assert result == {"attempted": 1, "recovered": 1, "errors": []}
+    assert uploads == [final]
+    assert temp.read_bytes() == b"in-progress"
+    assert not temp.with_suffix(".uploaded.json").exists()
+
+
 def test_service_health_does_not_warn_on_partial_stored_quote_coverage():
     from autonomous_intraday_worker_service import STATE, _record_tick_result
 

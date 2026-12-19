@@ -35,12 +35,13 @@ def calendar():
     return days
 
 
-def load_panel(root):
+def load_panel(root, execution_benchmark=None):
     src = root / "Kaggle_5m_Equity_Source"
     nifty = src / "NIFTY 50_5minute.csv"
     vx = src / "INDIA VIX_5minute.csv"
     args = T.parse_args(["--drive-root", str(root)] +
-                        (["--nifty-open-csv", str(nifty)] if nifty.is_file() else []))
+                        (["--nifty-open-csv", str(nifty)] if nifty.is_file() else []) +
+                        (["--execution-benchmark", str(execution_benchmark)] if execution_benchmark else []))
     table, features, info, audit = T.build_panel(args, calendar()[60:], research=True)
     if table.empty or features != M.FEATURES or not audit or not all(audit.values()):
         raise ValueError("missing panel, feature mismatch or prefix failure")
@@ -262,7 +263,7 @@ def manifest(table, info, audit, mutations):
     src = Path(__file__).resolve().parent
     paths = [src / f"{name}.py" for name in (
         "mis_walk_forward", "mis_replay_metrics", "mis_research_data", "train_intraday_liquid_mis",
-        "intraday_liquid_mis", "features_5m", "assemble_native_5m_bars", "pretrain_pipeline",
+        "intraday_liquid_mis", "nifty_execution_archive", "features_5m", "assemble_native_5m_bars", "pretrain_pipeline",
         "nse_trading_calendar", "retrain_to_close_job", "backtest_5m_hydrate")]
     config = dict(primary=PRIMARY, arms=metrics.ARMS, costs=metrics.COSTS, start=START, split=SPLIT,
                   end=END, refit_sessions=BLOCK, event_minutes=SLOTS, params=PARAMS, rounds=ROUNDS,
@@ -281,10 +282,11 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--drive-root", required=True, type=Path)
+    parser.add_argument("--execution-benchmark", type=Path)
     parser.add_argument("--out", required=True, type=Path, help="New local candidate directory")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
-    table, info, audit = load_panel(args.drive_root)
+    table, info, audit = load_panel(args.drive_root, args.execution_benchmark)
     vx = args.drive_root / "Kaggle_5m_Equity_Source/INDIA VIX_5minute.csv"
     mutations = future_mutation(table, vx if vx.is_file() else None)
     metadata = manifest(table, info, audit, mutations)
