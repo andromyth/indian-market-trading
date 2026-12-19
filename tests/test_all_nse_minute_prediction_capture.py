@@ -287,7 +287,10 @@ def test_run_for_capture_predicts_only_stock_with_stored_quote_without_universe_
     assert written.loc["AAA", "actual_market_value"] == 101.25
     assert written.loc["AAA", "probability_up_session_close"] == pytest.approx(0.8)
     assert written.loc["AAA", "prediction_horizon"] == "session_close"
-    assert written.loc["AAA", "signal"] == "BUY"
+    assert written.loc["AAA", "signal_advisory"] == "BUY"
+    assert written.loc["AAA", "signal"] == "HOLD"
+    assert not written.loc["AAA", "signal_is_tradable"]
+    assert "NO_MATCHING_APPROVED_MIS_VERDICT" in written.loc["AAA", "mis_gate"]
     assert written.loc["AAA", "history_input_mode"] == "CLOSED_5M_HISTORY_ONLY"
     assert written.loc["AAA", "decision_bar_ist"] == minute.isoformat()
     assert written.loc["BBB", "prediction_status"] == "MODEL_INFERENCE_ERROR"

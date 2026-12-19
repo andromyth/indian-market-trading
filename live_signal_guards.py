@@ -290,3 +290,85 @@ def check_model_freshness(
         "max_age_days": int(max_age_days),
         "reason": None,
     }
+
+
+def approved_mis_inputs(root, now):
+    """Only a separately approved local release can supply evidence. Never scan candidates."""
+    import json
+    from pathlib import Path
+
+    directory = Path(root) / "approved_liquid_mis"
+    try:
+        verdict = json.loads((directory / "verdict.json").read_text(encoding="utf-8"))
+        roster = json.loads((directory / f"eligibility_{now:%Y-%m-%d}.json").read_text(encoding="utf-8"))
+        if isinstance(verdict, dict) and isinstance(roster, dict):
+            return verdict, roster
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}, {}
+
+
+def gate_mis_signal(row, now, verdict, eligibility, news_status=None, news_checked=None):
+    """Last write guard, after calibration and fallback. No implicit release or live conversion."""
+    def timestamp(value):
+        try:
+            return pd.Timestamp(value).tz_convert(IST) if value else pd.NaT
+        except (TypeError, ValueError, OverflowError):
+            return pd.NaT
+
+    def number(key):
+        try:
+            val = eligibility.get(key)
+            if isinstance(val, bool):
+                return np.nan
+            x = float(val)
+            return x if np.isfinite(x) else np.nan
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return np.nan
+
+    eligibility = eligibility if isinstance(eligibility, Mapping) else {}
+    verdict = verdict if isinstance(verdict, Mapping) else {}
+    now = pd.Timestamp(now).tz_convert(IST)
+    day = now.normalize()
+    decision = timestamp(row.get("decision_timestamp"))
+    checks = verdict.get("checks")
+    required = {"liquid_net_positive_after_35bps", "liquid_t_stat_ok", "both_sides_net_positive",
+                "concentration_ok", "exit_label_coverage_ok", "no_lookahead", "permutation_ok",
+                "shuffled_control_ok", "benchmark_coverage_ok", "rolling_update_ok", "full_score_coverage"}
+    blocked = []
+    if not (verdict.get("verdict") == "PASS" and verdict.get("live_approved") is True
+            and verdict.get("universe_mode") == "liquid_mis" and verdict.get("execution") == "entry_lag_1bar"
+            and verdict.get("horizon") == "session_exit" and verdict.get("missing_outcomes") == 0
+            and isinstance(checks, dict) and required.issubset(checks) and all(v is True for v in checks.values())
+            and all(isinstance(row.get(k), str) and row[k] and row[k] == verdict.get(k)
+                    for k in ("model_version", "feature_sha256", "model_sha256"))
+            and all(len(row[k]) == 64 and set(row[k]) <= set("0123456789abcdef")
+                    for k in ("feature_sha256", "model_sha256"))):
+        blocked.append("NO_MATCHING_APPROVED_MIS_VERDICT")
+    if not (row.get("prediction_horizon") == "session_exit" and row.get("execution") == "entry_lag_1bar"
+            and timestamp(row.get("target_timestamp_utc")) == day + pd.Timedelta(minutes=910)
+            and day + pd.Timedelta(minutes=560) <= decision <= now < day + pd.Timedelta(minutes=885)
+            and decision == now.floor("5min") and row.get("prediction_health_status") == "PASS"
+            and row.get("data_limited") is False and not row.get("calibration_applied")
+            and not row.get("is_fallback")):
+        blocked.append("ADVISORY_HORIZON_OR_UNVERIFIED_INFERENCE")
+    checked = timestamp(news_checked)
+    if not (news_status == "FRESH" and now - pd.Timedelta(minutes=75) <= checked <= decision):
+        blocked.append("STALE_OR_UNKNOWN_NEWS")
+    if not (row.get("symbol") and eligibility.get("symbol") == row.get("symbol")
+            and eligibility.get("session") == str(day.date())
+            and day <= timestamp(eligibility.get("as_of")) < day + pd.Timedelta(minutes=555)
+            and number("adtv_20d_inr") >= 25e7 and number("prev_close") >= 100
+            and 0 <= number("zero_vol_bar_share_20d") <= .02 and eligibility.get("is_fno") is True
+            and eligibility.get("is_mis_eligible") is True
+            and all(eligibility.get(k) is False for k in ("is_asm", "is_gsm", "is_t2t"))):
+        blocked.append("MISSING_OR_INELIGIBLE_PIT_ROSTER")
+    signal = row.get("signal")
+    row["signal_advisory"] = signal
+    row["mis_gate"] = "|".join(blocked) or "PASS"
+    row["signal_is_tradable"] = not blocked and signal in ("BUY", "SELL")
+    if not row["signal_is_tradable"]:
+        row["signal"] = "ABSTAIN" if signal == "ABSTAIN" else "HOLD"
+    if "signal_calibrated" in row:
+        row.setdefault("calibrated_signal_advisory", row["signal_calibrated"])
+        row["signal_calibrated"] = "HOLD"
