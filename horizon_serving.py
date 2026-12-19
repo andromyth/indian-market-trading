@@ -301,8 +301,9 @@ def forecast_slots_with_horizon_bundle(
             exp_ret = float(c["exp_return"])
             target_px = float(c["target_price"])
             mins_ahead = int(c["minutes_ahead"])
+            # A 15:30 close-policy PASS supplies no short-horizon cost evidence.
             decision = T.horizon_signal(deploy_bundle, p_up, exp_ret, mins_ahead,
-                                        execution_allowed=execution_allowed)
+                                        execution_allowed=execution_allowed and mins_ahead > 30)
             status_label = f"FORECAST +{mins_ahead}m · {origin:%H:%M}"
             item["forecast_prediction"] = {
                 "prediction_status": "MODEL_FORECAST",
@@ -346,7 +347,8 @@ def forecast_slots_with_horizon_bundle(
             limited = (not is_open_slot) and (res.get("ready", 1.0) < 0.70)
             minutes_to_close = T.horizon_minutes(slot_ts)
             decision = T.horizon_signal(deploy_bundle, p_up, exp_ret, minutes_to_close,
-                                        execution_allowed=execution_allowed and not limited and not is_open_slot)
+                                        execution_allowed=(execution_allowed and minutes_to_close > 30
+                                                           and not limited and not is_open_slot))
             base_tag = "OPEN_PRIOR" if is_open_slot else ("REPLAYED_DATA_LIMITED" if limited else "REPLAYED")
             status_label = base_tag
             close_ts = pd.Timestamp(

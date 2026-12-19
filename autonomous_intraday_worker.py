@@ -26,6 +26,7 @@ from market_session_guard import CLOSE, OPEN, is_nse_trading_day
 from delivery_training_universe import benchmark_for_symbol, load_official_nse_universe
 from market_watchlist import build_stock_watchlist, fetch_watchlist_articles
 import calibration_overlay as calibration_overlay_module
+from live_signal_guards import approved_mis_inputs, gate_mis_signal
 
 IST = ZoneInfo("Asia/Kolkata")
 FOLDER_MIME = "application/vnd.google-apps.folder"
@@ -1295,6 +1296,7 @@ class AutonomousIntradayWorker:
         # Refresh the shared Drive PIT archive before building the watchlist.
         self._refresh_news_context_if_due()
         self._refresh_watchlist_if_due()
+        mis_verdict, mis_roster = approved_mis_inputs(self.root, now)
         prediction_slot = all_nse_capture_slot(now, ALL_NSE_CAPTURE_GRACE_MINUTES)
         summary = {
             "cycle": self.cycle_count,
@@ -1603,6 +1605,8 @@ class AutonomousIntradayWorker:
                     record["news_overlay_strength"] = news_context.get("news_signal_strength", 0.0)
                     record["news_overlay_reason"] = news_context.get("news_signal_reason")
                     record["news_overlay_only"] = True
+                    gate_mis_signal(record, now, mis_verdict, mis_roster.get(root),
+                                    self.news_context_status, self.news_manifest.get("checked_at_utc"))
                     prediction_rows.append(record)
                     snapshot["predictions"].append(record)
                     summary["predictions_written"] += 1
@@ -1628,7 +1632,7 @@ class AutonomousIntradayWorker:
                             "active_model_feature_count": row.get("active_model_feature_count"),
                             "missing_model_features": row.get("missing_model_features"),
                         }
-                        for row in predictions
+                        for row in snapshot["predictions"]
                     ],
                 )
             except Exception as exc:
