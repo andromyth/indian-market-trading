@@ -34,6 +34,7 @@ def clock(value):
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--drive-root", type=Path, required=True)
+    p.add_argument("--execution-benchmark", type=Path, help="Verified close-stamped NIFTY execution OHLC sidecar")
     p.add_argument("--nifty-open-csv", type=Path, help="Genuine Kaggle NIFTY 50 bar-start OHLC")
     p.add_argument("--mis-roster", type=Path, help="Pre-open, effective-session snapshots (CSV or parquet)")
     p.add_argument("--universe-mode", choices=["liquid_mis", "all"], default="liquid_mis")
@@ -117,10 +118,19 @@ def build_panel(a, holdout, *, research=False):
     mf = F.market_features_5m(market) if len(market) else None
     market_close = market.Close.groupby(market.index.normalize()).last()
     benchmark = data.execution_benchmark(market, a.nifty_open_csv)
+    sidecar = a.execution_benchmark
+    if sidecar is not None:
+        from nifty_execution_archive import normalize, recover_opens
+        if not sidecar.is_file():
+            raise FileNotFoundError(sidecar)
+        recovered = normalize(pd.read_parquet(sidecar))
+        if not recovered.index.equals(recovered.index.floor("5min")):
+            raise ValueError("execution benchmark must be close-stamped five-minute bars")
+        benchmark, _ = recover_opens(market.Close, benchmark, recovered)
     if a.target_mode == "excess" and benchmark.empty:
         raise ValueError("excess requires genuine NIFTY Opens")
     roster = a.mis_roster or a.drive_root / "production_data/nse_official/context/pit_mis_roster.parquet"
-    inputs = [*sources, *paths.values(), *[p for p in (nifty, a.nifty_open_csv, roster) if p and p.is_file()]]
+    inputs = [*sources, *paths.values(), *[p for p in (nifty, a.nifty_open_csv, sidecar, roster) if p and p.is_file()]]
     hashes = data.fingerprint(inputs, a.drive_root)
     if a.mis_roster and not a.mis_roster.is_file():
         raise FileNotFoundError(a.mis_roster)
@@ -175,6 +185,7 @@ def build_panel(a, holdout, *, research=False):
             "liquid_decision_rows": eligible_rows, "post_filter_fno_available_share": None,
             "post_filter_fno_coverage": {name: None for name in F.FNO_COLS}, "fno_files": [str(p) for p in sources],
             "benchmark_file": str(nifty) if nifty else None,
+            "execution_benchmark_sidecar": str(sidecar) if sidecar else None,
             "benchmark_execution_price": "Open" if len(benchmark) else None,
             "benchmark_open_observations": len(benchmark),
             "input_sha256": hashes, "feature_sha256": data.digest(features)}
