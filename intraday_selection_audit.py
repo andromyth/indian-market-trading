@@ -1,7 +1,9 @@
 """After-hours audit of the pinned NSE roster. No changes to serving or trading."""
 from __future__ import annotations
 
+import gzip
 import hashlib
+import io
 import json
 import tempfile
 from datetime import datetime, timedelta
@@ -10,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import intraday_session_timing as timing
 from intraday_symbol_calibration import POLICY, WINDOW, matched_control, observations, rank, settle
 from market_session_guard import IST, OPEN, latest_auditable_nse_session
 from nse_trading_calendar import next_trading_day, previous_trading_day
@@ -51,14 +54,17 @@ def audit_slot(slot, roster, snapshot, prediction, on_time=True):
     observed = stamp(s.quote_observed_at_ist)
     fresh = observed.ge(slot) & observed.lt(slot + timedelta(minutes=5))
     price = pd.to_numeric(s.actual_observed_price, errors="coerce")
-    usable = fresh & s.quote_status.eq("PASS") & price.gt(0) & np.isfinite(price)
+    repair = s.get("quote_source", pd.Series("", index=s.index)).eq("NSE_5M_ARCHIVE_REPAIR").fillna(False)
+    usable = fresh & ~repair & s.quote_status.eq("PASS") & price.gt(0) & np.isfinite(price)
     out = pd.DataFrame({"slot": slot.strftime("%H%M"), "price": price.where(usable),
                         "volume": pd.to_numeric(s.day_volume, errors="coerce")}, index=s.index)
-    out["quote"] = np.select([s.quote_status.isna(), ~fresh, ~usable],
-                             ["MISSING", "STALE", "INVALID"], "OK")
+    out["previous_close"] = pd.to_numeric(s.get("previous_close", np.nan), errors="coerce")
+    out["quote"] = np.select([s.quote_status.isna(), repair, ~fresh, ~usable],
+                             ["MISSING", "LATE_OR_REPAIRED", "STALE", "INVALID"], "OK")
     if prediction is None:
         return out.reset_index()
-    p = aligned(prediction, roster, "snapshot_minute_ist", slot)[COLS]
+    # A whole slot can be warming up and omit model-only fields.
+    p = aligned(prediction, roster, "snapshot_minute_ist", slot).reindex(columns=COLS)
     out["p"] = pd.to_numeric(p.probability_up_session_close, errors="coerce")
     out["expected"] = pd.to_numeric(p.expected_return_session_close, errors="coerce")
     out["model_version"] = p.model_version
@@ -94,7 +100,7 @@ def reconcile(frames):
     panel["close"] = panel.symbol.map(labels)
     panel.loc[panel.reason.eq("OK") & panel.close.isna(), "reason"] = "MISSING_CLOSE"
     panel["valid"] = panel.reason.eq("OK")
-    if panel.loc[panel.valid, "forecast_key"].duplicated().any():
+    if panel.loc[panel.reason.isin(["OK", "MISSING_CLOSE"]), "forecast_key"].duplicated().any():
         raise ValueError("DUPLICATE_FORECAST")
     return panel
 
@@ -115,7 +121,7 @@ def diagnostics(panel):
     return {"coverage": coverage.reset_index().to_dict("records"),
             "reasons": forecast.reason.value_counts().to_dict(),
             "modes": sorted(forecast["mode"].dropna().unique()),
-            "models": sorted(valid.model_version.unique()),
+            "models": sorted(forecast.loc[forecast.reason.isin(["OK", "MISSING_CLOSE"]), "model_version"].unique()),
             "brier": float(((valid.p - valid.up) ** 2).mean()) if len(valid) else None,
             "reliability": bins.reset_index().round(5).to_dict("records")}
 
@@ -182,6 +188,10 @@ def put(store, path, data):
 def validate_panel(panel):
     if not panel.valid.any():
         raise ValueError("NO_SETTLED_FORECASTS")
+
+
+def validate_benchmark(panel):
+    validate_panel(panel)
     if not panel.loc[panel.slot.eq("1130"), "valid"].any():
         raise ValueError("NO_VALID_DECISION_ROWS")
     for slot in ("1135", "1510"):
@@ -201,7 +211,7 @@ def bootstrap(store, day, roster):
         try:
             files = inventory(store, day)
             panel = read_panel(store, day, roster, files, compact=True)
-            validate_panel(panel)
+            validate_benchmark(panel)
         except (ValueError, KeyError) as error:
             print(f"History stops at {day} · {str(error)[:120]}")
             break
@@ -210,7 +220,7 @@ def bootstrap(store, day, roster):
 
 
 def build(day, panel, previous, history):
-    validate_panel(panel)
+    validate_benchmark(panel)
     info = diagnostics(panel)
     today = observations(panel)
     session = day.isoformat()
@@ -227,6 +237,50 @@ def build(day, panel, previous, history):
             "unresolved": int(today.net10.isna().sum()),
             "status": "WARMING" if len(history) < WINDOW else "WATCH_ONLY" if chosen else "NO_SELECTION",
             "calibration_id": digest(encode(history))}, history
+
+
+def timing_state(store, day, previous, roster_hash):
+    """Re-use complete audited partitions. Compact 11:30 history cannot seed other times."""
+    saved = (previous or {}).get("timing", {})
+    if saved.get("version") == timing.VERSION:
+        payload = _download_bytes(store, saved["state_path"])
+        if not payload or digest(payload) != saved["state_hash"]:
+            raise IOError("TIMING_CHECKSUM_FAILED")
+        state = json.loads(gzip.decompress(payload))
+        if state["through"] != previous["session"] or state["roster_hash"] != roster_hash:
+            raise IOError("TIMING_SESSION_MISMATCH")
+        return {d: pd.DataFrame(rows, columns=timing.KEYS + ["bps"])
+                for d, rows in state["history"].items()}, state["days"]
+    history = {}
+    for _ in range(WINDOW - 1):
+        day = previous_trading_day(day)
+        root = f"{ROOT}/{day:%Y/%m/%d}"
+        report = json.loads(_download_bytes(store, f"{root}/report.json") or b"{}")
+        if (report.get("session") != day.isoformat() or report.get("roster_hash") != roster_hash
+                or report.get("action") != "NO_TRADE" or not report.get("partition", "").startswith(root + "/")):
+            break
+        data = _download_bytes(store, report["partition"])
+        if not data:
+            break
+        panel = pd.read_parquet(io.BytesIO(data))
+        if "previous_close" not in panel:
+            panel["previous_close"] = np.nan
+        if set(panel.slot) != {s.strftime("%H%M") for s in slots(day)}:
+            break
+        history[day.isoformat()] = timing.training_rows(timing.outcomes(panel, timing.ranks(panel)))
+    return dict(sorted(history.items())), []
+
+
+def timing_report(store, day, previous, roster_hash, panel):
+    history, days = timing_state(store, day, previous, roster_hash)
+    report, history, days = timing.advance(day.isoformat(), panel, history, days)
+    state = {"through": day.isoformat(), "roster_hash": roster_hash,
+             "history": {d: records(frame) for d, frame in history.items()}, "days": days}
+    payload = gzip.compress(encode(state), compresslevel=3, mtime=0)
+    checksum = digest(payload)
+    path = f"{ROOT}/{day:%Y/%m/%d}/timing_{checksum}.json.gz"
+    put(store, path, payload)
+    return {**report, "state_path": path, "state_hash": checksum}
 
 
 def publish(store, now):
@@ -263,18 +317,31 @@ def publish(store, now):
         files = inventory(store, day)
         source = digest(encode(files))
         panel = read_panel(store, day, roster, files)
-        if previous is None:
-            validate_panel(panel)
-            history = bootstrap(store, day, roster)
+        try:
+            validate_benchmark(panel)
+        except ValueError as error:
+            # Intraday holding periods have their own exits. A repaired close
+            # is never a label, and an absent control is never a zero-return day.
+            if not (panel.slot.isin(timing.PERIOD) & panel.reason.isin(["OK", "MISSING_CLOSE"])).any():
+                raise
+            history = {}
+            info = {**diagnostics(panel), "history_days": 0, "evaluation": [], "shortlist": [],
+                    "pooled": [], "random": [], "opportunities": 0, "unresolved": 0,
+                    "status": "BENCHMARK_UNAVAILABLE", "benchmark_error": str(error),
+                    "calibration_id": digest(encode(history))}
+        else:
+            if previous is None:
+                history = bootstrap(store, day, roster)
+            info, history = build(day, panel, previous, history)
         partition = f"{root}/{source}.parquet"
         put(store, partition, panel.to_parquet(index=False))
-        info, history = build(day, panel, previous, history)
     except (ValueError, KeyError) as error:
         report = {**base, "status": "DATA_BLOCKED", "reason": str(error)[:300]}
         if panel is not None:
             report.update(diagnostics(panel))
         put(store, f"{root}/blocked.json", encode(report))
     else:
+        info["timing"] = timing_report(store, day, previous, base["roster_hash"], panel)
         history_path = f"{root}/history_{info['calibration_id']}.json"
         put(store, history_path, encode(history))
         report = {**base, **info, "partition": partition, "source_hash": source,
@@ -291,5 +358,5 @@ if __name__ == "__main__":
 
     status = publish(GoogleDriveStore(), datetime.now(IST))
     print(f"After-hours selection {status} · NO_TRADE")
-    if status == "DATA_BLOCKED":
+    if status in ("DATA_BLOCKED", "BENCHMARK_UNAVAILABLE"):
         print("::warning::Incomplete selection data. See the Selection view.")

@@ -15,6 +15,11 @@ POLICY = "v1-1130-1135-1510"
 KEYS = ["model_version", "side", "bin"]
 
 
+def charges(buy, sell):
+    # Estimated ProZero charges from the frozen experiment. No subscription.
+    return .00025 * sell + .00003 * buy + 1.18 * (.0000317 * (buy + sell) + .02)
+
+
 def observations(panel):
     """The opportunity is defined before seeing the entry, exit or close."""
     sample = panel.loc[panel.slot.eq("1130") & panel.reason.isin(["OK", "MISSING_CLOSE"])].copy()
@@ -32,8 +37,7 @@ def observations(panel):
     long = sample.side.eq("BUY")
     buy = qty * sample.entry.where(long, sample.exit)
     sell = qty * sample.exit.where(long, sample.entry)
-    # Estimated ProZero charges from the frozen experiment. No subscription.
-    fees = .00025 * sell + .00003 * buy + 1.18 * (.0000317 * (buy + sell) + .02)
+    fees = charges(buy, sell)
     sample["gross"] = sell - buy
     sample["fees"] = fees
     resolved = (qty >= 1) & sample.close.notna()

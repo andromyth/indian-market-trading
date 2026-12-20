@@ -5,10 +5,11 @@ from datetime import datetime
 import pandas as pd
 import streamlit as st
 
+import intraday_session_timing as timing
 from intraday_selection_audit import LATEST, POLICY, WINDOW, digest, encode
 from market_session_guard import IST, latest_auditable_nse_session
 from nse_trading_calendar import next_trading_day
-from prediction_universe import _download_bytes, authoritative_roster
+from prediction_universe import PREDICTIONS_ROOT, _download_bytes, authoritative_roster
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -34,9 +35,135 @@ def comparison(days):
     return pd.DataFrame(results)
 
 
-def render(report, now):
+def clock(slot):
+    return f"{slot[:2]}:{slot[2:]}"
+
+
+def show_board(rows, frozen, slot):
+    if not rows:
+        st.caption("No qualifying names at this time.")
+        return
+    leaders = pd.DataFrame(rows)
+    selected = timing.matches(leaders, frozen)
+    horizon = {} if selected.empty else selected.groupby("symbol").minutes.apply(
+        lambda group: ", ".join(map(str, group))).to_dict()
+    st.caption(f"{clock(slot)} decision → {clock(timing.ENTRY[slot])} simulated entry. "
+               + ("Opening move from the prior close." if slot < "0930" else "Forecast to 15:30."))
+    st.dataframe(pd.DataFrame({
+        "Rank": leaders["rank"], "Symbol": leaders.symbol, "Side": leaders.side,
+        "Price ₹": leaders.price, "Magnitude (bps)": leaders.strength.round(1),
+        "Qualified holds (min)": [horizon.get(symbol, "—") for symbol in leaders.symbol],
+    }), hide_index=True, width="stretch")
+
+
+def current_board(manifest, now, roster):
+    """Never carry the preceding slot or a late recovery into the current slot."""
+    current = pd.Timestamp(now).tz_convert(IST)
+    slot = current.floor("5min")
+    payload = manifest.get("selection_research") or {}
+    if (manifest.get("status") != "STORED" or payload.get("action") != "NO_TRADE"
+            or payload.get("version") != timing.VERSION or payload.get("slot") not in timing.PERIOD
+            or payload["slot"] != slot.strftime("%H%M")
+            or pd.Timestamp(manifest.get("cycle_minute_ist")) != slot
+            or not slot <= pd.Timestamp(manifest.get("finished_at_utc")) <= current
+            or payload.get("roster_hash") != digest(encode(roster))
+            or any(row["slot"] != payload["slot"] or row["symbol"] not in roster for row in payload["rows"])):
+        return None
+    return payload
+
+
+@st.fragment(run_every=60)
+def live_view(get_store, report):
+    now = datetime.now(IST)
+    if now.date().isoformat() != report["target"]:
+        return
+    if now.strftime("%H%M") >= "1440":
+        st.caption("Entry window closed. Existing simulations exit by 15:10.")
+        return
+    if now.strftime("%H%M") < "0915":
+        return
+    st.subheader("Current five-minute ranking")
+    try:
+        manifest = json.loads(_download_bytes(get_store(), f"{PREDICTIONS_ROOT}/latest_manifest.json") or b"{}")
+        board = current_board(manifest, datetime.now(IST), authoritative_roster())
+    except Exception:
+        board = None
+    if board is None:
+        st.caption("Waiting for a verified current-slot ranking.")
+        return
+    show_board(board["rows"], report.get("timing", {}).get("next_profile", []), board["slot"])
+
+
+def timing_view(report):
+    study = report.get("timing")
+    if not study or study.get("version") != timing.VERSION:
+        st.caption("Session timing will appear after the next full audit.")
+        return
+    st.subheader("Decision window × holding period")
+    st.caption(f"{study['sessions']} sessions evaluated · {study['history_days']} of {WINDOW} "
+               "sessions in calibration. Each cell simulates its own ₹25,000 account. "
+               "Do not add cells together.")
+    method = st.radio("Selection rule", ["Raw ranking", "Calibrated"], horizontal=True)
+    basis = "raw" if method == "Raw ranking" else "calibrated"
+    a, b = st.columns(2)
+    metric = a.selectbox("Show", ["Net ₹", "Trades", "Drawdown ₹", "Wins", "Unresolved", "Rejected"])
+    slip = b.selectbox("Round-trip slippage", ["10", "5"], format_func=lambda s: s + " bps")
+    field = {"Net ₹": "net", "Drawdown ₹": "drawdown"}.get(metric, metric.lower())
+    entries = {(r["period"], r["minutes"]): r[slip] for r in study["grid"] if r["method"] == basis}
+    table = []
+    for start, end in timing.WINDOWS:
+        row = {"IST": f"{clock(start)}–{clock(end)}"}
+        for h in timing.HORIZONS:
+            item = entries[start, h]
+            value = item[field]
+            if field in ("net", "drawdown"):
+                value = "Pending" if value is None else f"{value:,.2f}" if item["trades"] else "—"
+            row[f"{h}m"] = value
+        table.append(row)
+    st.dataframe(pd.DataFrame(table), hide_index=True, width="stretch")
+    st.caption("First qualifying decision per window and duration. A dash means no fills. "
+               "Pending means a price is missing. The final decision is 14:35. "
+               "Holds that would end after 15:10 are excluded.")
+    st.markdown("#### One position at a time")
+    st.caption("Uses only previous sessions’ calibration. One rotation to a different name "
+               "is allowed after a profitable exit. Estimated ProZero costs included.")
+    results = study["rotation"]
+    st.dataframe(pd.DataFrame([{"Slippage": s + " bps", "Trades": r["trades"], "Wins": r["wins"],
+                                "Net ₹": r["net"], "Drawdown ₹": r["drawdown"],
+                                "Unresolved": r["unresolved"]} for s, r in results.items()]),
+                 hide_index=True, width="stretch")
+    if study["latest_rotation"][slip]:
+        st.dataframe(pd.DataFrame(study["latest_rotation"][slip]), hide_index=True, width="stretch")
+    st.markdown(f"#### Conditional watchlist · {report['target']}")
+    picks = study["next_profile"]
+    if picks:
+        st.dataframe(pd.DataFrame([{"From": clock(p["period"]), "Symbol": p["symbol"], "Side": p["side"],
+                                    "Hold (min)": p["minutes"], "Days": p["days"],
+                                    "Net estimate (bps)": round(p["score"], 2)} for p in picks]),
+                     hide_index=True, width="stretch")
+    else:
+        st.write("No combination has qualified yet.")
+    st.caption(f"At least {timing.MIN_DAYS} distinct usable dates and a positive lower bound at "
+               "10 bps are required. Each name must qualify again at the decision time. "
+               "Multiple comparisons can produce apparent winners.")
+    with st.expander(f"Review five-minute rankings · {report['session']}"):
+        slot = st.selectbox("Decision time", list(timing.PERIOD), format_func=clock)
+        show_board([r for r in study["leaders"] if r["slot"] == slot], study["evaluated_profile"], slot)
+        outcomes = study["outcomes"].get(slot, [])
+        if outcomes:
+            by_symbol = {}
+            for row in outcomes:
+                net = row["net" + slip]
+                by_symbol.setdefault(row["symbol"], {})[f"{row['minutes']}m"] = (
+                    f"{net:,.2f}" if net is not None else row["result"].title())
+            st.caption(f"Simulated net ₹ at {slip} bps for this slot. Each hold is a separate test.")
+            st.dataframe(pd.DataFrame([{"Symbol": name, **values} for name, values in by_symbol.items()]),
+                         width="stretch", hide_index=True)
+
+
+def render(report, now, get_store=None):
     st.title("Intraday selection")
-    st.caption("NSE cash  /  After-hours research  /  IST")
+    st.caption("NSE cash  /  Session research  /  IST")
     st.info("NO_TRADE  ·  Watch only. Broker eligibility is unverified. Live signals stay unchanged.")
     session = latest_auditable_nse_session(now)
     target = next_trading_day(session)
@@ -49,7 +176,7 @@ def render(report, now):
             or len(roster) != 500 or report.get("roster_hash") != digest(encode(roster))):
         st.warning(f"Report unavailable or out of date. Waiting for {session:%d %b %Y}.")
         return
-    st.subheader(f"Watchlist for {target:%A, %d %b %Y}")
+    st.subheader(f"{target:%A, %d %b %Y}")
     st.caption(f"Based on the {session:%d %b} close · Current 500-symbol roster")
     if report["status"] == "DATA_BLOCKED":
         st.error("DATA_BLOCKED · " + report["reason"])
@@ -57,30 +184,38 @@ def render(report, now):
             st.dataframe(pd.DataFrame(report["coverage"]), hide_index=True, width="stretch")
         return
     coverage = pd.DataFrame(report["coverage"])
-    if (report["status"] not in ("WARMING", "WATCH_ONLY", "NO_SELECTION")
+    if (report["status"] not in ("WARMING", "WATCH_ONLY", "NO_SELECTION", "BENCHMARK_UNAVAILABLE")
             or sorted(coverage.symbol) != roster):
         st.error("Invalid report. Watchlist hidden.")
         return
     a, b, c = st.columns(3)
-    a.metric("Sessions", f"{report['history_days']} / {WINDOW}")
+    a.metric("Benchmark days", f"{report['history_days']} / {WINDOW}")
     b.metric("Names scored", f"{(coverage.eligible > 0).sum()} / 500")
     c.metric("Close prices", f"{coverage.close_available.sum()} / 500")
-    if report["status"] == "WARMING":
-        st.progress(report["history_days"] / WINDOW)
-        st.write("Building the calibration window. No names ranked yet.")
-    elif report["status"] == "WATCH_ONLY" and report["shortlist"]:
-        picks = pd.DataFrame(report["shortlist"])
-        picks.index = range(1, len(picks) + 1)
-        st.dataframe(picks[["symbol", "side", "days", "score", "lower", "upper"]].rename(columns={
-            "symbol": "Symbol", "side": "Side", "days": "Days", "score": "Score (bps)",
-            "lower": "Low (bps)", "upper": "High (bps)"}), width="stretch")
-        st.caption("Ranked by frequency-weighted estimated net return. Bounds describe historical "
-                   "mean returns before accounting for multiple comparisons.")
-    else:
-        st.write("No symbols met the evidence requirements. The list stays empty.")
     st.caption("Serving modes · " + ", ".join(report["modes"]))
-    replay, calibration, quality = st.tabs(["Backtest", "Calibration", "Coverage"])
+    if report["brier"] is None:
+        st.warning("No verified 15:30 labels. Close accuracy and the benchmark are unavailable. "
+                   "The timing study uses separate intraday exit quotes.")
+    if get_store is not None and now.date() == target:
+        live_view(get_store, report)
+    replay, timing_tab, calibration, quality = st.tabs(
+        ["11:30 benchmark", "Session timing", "Calibration", "Coverage"], default="Session timing")
     with replay:
+        if report["status"] == "BENCHMARK_UNAVAILABLE":
+            st.warning("Benchmark unavailable · " + report["benchmark_error"])
+        elif report["status"] == "WARMING":
+            st.progress(report["history_days"] / WINDOW)
+            st.write("Building the calibration window. No names ranked yet.")
+        elif report["status"] == "WATCH_ONLY" and report["shortlist"]:
+            picks = pd.DataFrame(report["shortlist"])
+            picks.index = range(1, len(picks) + 1)
+            st.dataframe(picks[["symbol", "side", "days", "score", "lower", "upper"]].rename(columns={
+                "symbol": "Symbol", "side": "Side", "days": "Days", "score": "Score (bps)",
+                "lower": "Low (bps)", "upper": "High (bps)"}), width="stretch")
+            st.caption("Ranked by frequency-weighted estimated net return. Bounds describe historical "
+                       "mean returns before accounting for multiple comparisons.")
+        else:
+            st.write("No symbols met the evidence requirements. The list stays empty.")
         st.subheader("Next-session results")
         st.caption("₹25,000 · One position · 11:30 decision → 11:35 entry → 15:10 exit. "
                    "Estimated ProZero fees plus round-trip slippage. Cash earns ₹0.")
@@ -98,12 +233,15 @@ def render(report, now):
             st.write("Results appear after the first frozen list reaches its next close.")
         st.caption(f"Latest session · {report['opportunities']} opportunities · "
                    f"{report['unresolved']} unresolved")
+    with timing_tab:
+        timing_view(report)
     with calibration:
         st.subheader("15:30 forecast accuracy")
-        st.caption("All valid forecasts from the latest session, grouped by hour and lower probability "
+        st.caption("Compared to the 15:30 snapshot. Grouped by hour and lower probability "
                    "band (%). Predicted and observed rates are fractions. Lower Brier scores are better.")
-        st.metric("Brier score", f"{report['brier']:.4f}")
-        st.dataframe(pd.DataFrame(report["reliability"]), width="stretch", hide_index=True)
+        if report["brier"] is not None:
+            st.metric("Brier score", f"{report['brier']:.4f}")
+            st.dataframe(pd.DataFrame(report["reliability"]), width="stretch", hide_index=True)
     with quality:
         st.subheader("Forecast coverage")
         st.caption("Counts per symbol across 75 pre-close slots. Quote times reflect collector observations.")
@@ -123,6 +261,6 @@ def page(get_store):
         st.error("Intraday selection · Drive report unavailable. NO_TRADE.")
         return
     try:
-        render(report, datetime.now(IST))
+        render(report, datetime.now(IST), get_store)
     except (KeyError, TypeError, ValueError, AttributeError):
         st.error("Incomplete selection report. NO_TRADE.")
