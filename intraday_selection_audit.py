@@ -74,7 +74,7 @@ def audit_slot(slot, roster, snapshot, prediction, on_time=True):
     target = slot.replace(hour=15, minute=30)
     valid_time = (stamp(p.decision_bar_ist).eq(slot) & stamp(p.target_timestamp).eq(target)
                   & p.prediction_horizon.eq("session_close"))
-    version = stamp(p.model_version.astype("string").str.extract(r"__v(\d{4}-\d{2}-\d{2})__", expand=False))
+    version = stamp(p.model_version.astype("string").str.extract(r"__v(\d{4}-\d{2}-\d{2})(?:-[0-9a-fA-F]{7,40})?__", expand=False))
     age = (pd.Timestamp(slot.date(), tz="UTC") - version).dt.days
     checks = [
         (p.prediction_status.isna(), "MISSING_PREDICTION"),

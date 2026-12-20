@@ -38,3 +38,31 @@ The 15:30 forecast is scored against the 15:30 quote for Brier score and hourly 
 4. The next session must independently produce a matching symbol, direction and version. Simulate the first match and compare with pooled scores, a deterministic random list matching list length and side counts, and the strongest absolute expected return among eligible intraday names. Missing trade outcomes suppress performance totals. Cash has zero return. The report keeps up to 250 evaluation sessions.
 
 This is a current-roster sensitivity study. Historical MIS permissions, fills and full point-in-time membership are unverified. The previous ₹1,408.37 historical reference and rejected −₹960.10 comparison use different universes or rules. Neither is a profit estimate for this policy.
+
+## Initial historical timing backfill (manual, Drive only)
+
+Run the existing **[2/3] 6 PM IST — Compile ALL-NSE Drive predictions** workflow
+with `mode=selection_history`. Only the historical research job runs; it neither
+compiles new predictions nor starts a Cloud Run job or model training. The script
+requires the current verified pre-open report and replays the 30 exchange dates in
+chronological order. It considers all duplicate day folders without moving or
+deleting anything; ambiguous same-slot files are excluded. Late/repaired decision
+quotes and forecasts remain excluded. The opening period uses original quotes
+only; subsequent windows require all scheduled decision-slot snapshot and
+forecast files to be available on time. An incomplete window cannot substitute a
+later signal. Missing fill/exit prices stay unresolved. Rotation is evaluated
+only on dates with all decision windows complete.
+
+The primary profile retains snapshot-only outcomes and the existing exact
+model-version, minimum-date, and cost gates. The independently reconstructed
+native OHLCV close-price sensitivity uses exact completed 5-minute bar times
+with OHLCV checks, not forward fills. The native archive merges provider and live
+bars without per-row provenance and is not proof of an executable fill; these
+outcomes are never added to the primary calibration. Each date, exclusions,
+source file fingerprints, coverage and the separate sensitivity results are
+recorded in an immutable research JSON. The previous report is preserved.
+Publication updates only timing research within the same verified report
+before the next open, under the existing pipeline concurrency group. It retains
+the benchmark status and NO_TRADE. The checksum-verified timing state then
+rolls into the next session's normal report. A non-publishing run can use
+`python backfill_intraday_selection.py` with configured Drive credentials.

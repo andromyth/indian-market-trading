@@ -103,6 +103,19 @@ def timing_view(report):
     st.caption(f"{study['sessions']} sessions evaluated · {study['history_days']} of {WINDOW} "
                "sessions in calibration. Each cell simulates its own ₹25,000 account. "
                "Do not add cells together.")
+    if "usable_history_days" in study:
+        st.caption(f"{study['usable_history_days']} sessions with usable ranked observations in the history. "
+                   f"{study.get('rotation_eligible_sessions', study['sessions'])} sessions had a complete decision sequence for rotation.")
+    if study.get("backfill"):
+        details = study["backfill"]
+        with st.expander("Historical replay coverage"):
+            st.dataframe(pd.DataFrame([{"Window start": clock(k), "Complete sessions": v}
+                                       for k, v in details["complete_period_counts"].items()]),
+                         hide_index=True, width="stretch")
+            st.caption("Missing, ambiguous and late decision files exclude their entire window. "
+                       "Native candle closes are an independent price-proxy sensitivity, not part of the watchlist calibration.")
+            if details.get("audit_path"):
+                st.caption("Drive audit: " + details["audit_path"])
     method = st.radio("Selection rule", ["Raw ranking", "Calibrated"], horizontal=True)
     basis = "raw" if method == "Raw ranking" else "calibrated"
     a, b = st.columns(2)
