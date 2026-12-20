@@ -120,3 +120,15 @@ def test_publish_amends_only_timing_and_uses_verified_state(monkeypatch):
     assert json.loads(state)["through"] == old["session"]
     assert audit.digest(data[result["timing"]["state_path"]]) == result["timing"]["state_hash"]
     assert result["timing"]["backfill"]["audit_path"] in data
+
+
+def test_dated_version_with_commit_suffix_preserves_age_gate():
+    t = audit.slots(DAY)[27]
+    s, p = pair(t)
+    p["model_version"] = "all_nse_intraday__v2026-12-07-f7fa0101__f7fa0101fc00__READINESS_READY"
+    assert audit.audit_slot(t, ROSTER[:2], s, p).reason.tolist() == ["OK", "OK"]
+    for version in ["all_nse_intraday__v2026-11-01-f7fa0101__abc__READY",
+                    "all_nse_intraday__v2026-12-21-f7fa0101__abc__READY",
+                    "all_nse_intraday__v2026-12-07-arbitrary__abc__READY"]:
+        p["model_version"] = version
+        assert audit.audit_slot(t, ROSTER[:2], s, p).reason.tolist() == ["UNKNOWN_OR_STALE_MODEL"] * 2
