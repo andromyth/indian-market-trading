@@ -82,12 +82,12 @@ def live_board(slot, roster, snapshot, records, now):
             "slot": key, "entry": ENTRY[key], "rows": board(ranks(frame))}
 
 
-def outcomes(panel, leaders):
+def outcomes(panel, leaders, *, settlement=None):
     """Never use a future quote to choose a candidate, size it or shorten a horizon."""
     grid = pd.DataFrame([(s, h, ENTRY[s], end) for (s, h), end in EXITS.items()],
                         columns=["slot", "minutes", "entry_slot", "exit_slot"])
     trades = leaders.merge(grid, on="slot").sort_values(["slot", "rank", "minutes"])
-    quotes = panel.set_index(["symbol", "slot"]).price
+    quotes = (panel if settlement is None else settlement).set_index(["symbol", "slot"]).price
 
     def lookup(slots):
         return quotes.reindex(pd.MultiIndex.from_arrays([trades.symbol, slots])).to_numpy()
@@ -152,7 +152,7 @@ def matches(leaders, frozen):
                                ascending=[True, False, True, True])
 
 
-def evaluate(trades, frozen):
+def evaluate(trades, frozen, *, rotation_eligible=True):
     """Each cell has its own cash account. The rotation below has just one account."""
     selected = matches(trades, frozen)
     cells = []
@@ -164,7 +164,7 @@ def evaluate(trades, frozen):
     rotation = {}
     for slip in (5, 10):
         fills = []
-        for row in selected.itertuples():
+        for row in selected.itertuples() if rotation_eligible else ():
             if fills and (row.slot < fills[0]["exit"] or row.symbol == fills[0]["symbol"]):
                 continue
             net = getattr(row, f"net{slip}")
@@ -174,7 +174,7 @@ def evaluate(trades, frozen):
             if len(fills) == 2 or not np.isfinite(net) or net <= 0:
                 break
         rotation[str(slip)] = fills
-    return {"cells": cells, "rotation": rotation}
+    return {"cells": cells, "rotation": rotation, "rotation_eligible": rotation_eligible}
 
 
 def totals(rows, field):
@@ -197,18 +197,21 @@ def summary(days):
                 grid.append({"method": method, "period": period, "minutes": h,
                              **{s: totals(rows, "net" + s) for s in ("5", "10")}})
     return {"grid": grid, "sessions": len(days),
+            "rotation_eligible_sessions": sum(d.get("rotation_eligible", True) for d in days),
             "rotation": {s: totals([r for d in days for r in d["rotation"][s]], "net")
                          for s in ("5", "10")}}
 
 
-def advance(session, panel, history, days):
+def advance(session, panel, history, days, *, periods=None, settlement=None, coverage=None):
     if any(date >= session for date in history):
         raise ValueError("NON_CAUSAL_TIMING_HISTORY")
     leaders = ranks(panel)
-    trades = outcomes(panel, leaders)
+    if periods is not None:
+        leaders = leaders.loc[leaders.period.isin(periods)]
+    trades = outcomes(panel, leaders, settlement=settlement)
     prior = profile(history)
-    result = evaluate(trades, prior)
-    days = [*days, {"session": session, **result}][-150:]
+    result = evaluate(trades, prior, rotation_eligible=periods is None or set(periods) == {p for p, _ in WINDOWS})
+    days = [*days, {"session": session, **result, **({"coverage": coverage} if coverage is not None else {})}][-150:]
     history = dict(sorted({**history, session: training_rows(trades)}.items())[-WINDOW:])
     # Keep realised outcomes out of the ranking and the live manifest.
     detail = {}
@@ -218,7 +221,8 @@ def advance(session, panel, history, days):
             "net5": round(row.net5, 2) if np.isfinite(row.net5) else None,
             "net10": round(row.net10, 2) if np.isfinite(row.net10) else None,
         })
-    report = {"version": VERSION, "history_days": len(history), "leaders": board(leaders),
+    report = {"version": VERSION, "history_days": len(history), "usable_history_days": sum(not frame.empty for frame in history.values()),
+              "leaders": board(leaders),
               "outcomes": detail,
               "evaluated_profile": prior, "next_profile": profile(history),
               "latest_rotation": result["rotation"], **summary(days)}

@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "live (default) or recover"
+        description: "live (default), recover, selection_history (Drive-only research refresh)"
         required: false
         default: live
       recover_date:
@@ -42,6 +42,7 @@ concurrency:
 jobs:
   dedupe:
     name: Skip duplicate same-day scheduled run
+    if: github.event.inputs.mode != 'selection_history'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -101,7 +102,7 @@ jobs:
   compile:
     name: Compile ALL-NSE Drive predictions (18:00 IST)
     needs: dedupe
-    if: needs.dedupe.outputs.skip != 'true'
+    if: needs.dedupe.outputs.skip != 'true' && github.event.inputs.mode != 'selection_history'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -218,6 +219,7 @@ jobs:
     # The fallback can repair a pending report even when compilation was deduplicated.
     if: >-
       always() && !cancelled() && github.event.inputs.mode != 'recover' &&
+      github.event.inputs.mode != 'selection_history' &&
       (needs.compile.result == 'success' || needs.dedupe.outputs.skip == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -234,3 +236,23 @@ jobs:
           cache: pip
       - run: python -m pip install -r requirements.txt 'pandas<3' 'pyarrow<25'
       - run: python -u intraday_selection_audit.py
+
+  selection-history:
+    name: Backfill existing intraday selection history (Drive only)
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'selection_history'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -r requirements.txt 'pandas<3' 'pyarrow<25' pytest
+      - run: python -m pytest -q tests/test_intraday_selection.py tests/test_intraday_selection_history_backfill.py
+      - run: python -u backfill_intraday_selection.py --publish
