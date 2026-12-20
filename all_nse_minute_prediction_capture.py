@@ -3595,6 +3595,14 @@ class AllNSEMinutePredictor:
             "current_minute_ohlc_complete": False,
             "status": "PROCESSING",
         }
+        # Research only. Use the same quotes and forecasts without another Drive request.
+        try:
+            from intraday_session_timing import live_board
+            board = live_board(minute, sorted(selected_roster), quote_frame, records, pd.Timestamp.now(tz=IST))
+            if board is not None:
+                manifest["selection_research"] = board
+        except Exception as exc:
+            self._log("selection_research_unavailable", error_type=type(exc).__name__)
         persisted = self._persist(records, manifest, minute)
         persistence_confirmed = str(persisted.get("status") or "").upper() in {"STORED", "OK", "PARTIAL"}
         with self._lock:

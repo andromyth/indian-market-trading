@@ -1,17 +1,34 @@
 # Intraday selection
 
-Open **Terminal Mode → Selection** in the existing Streamlit app. The view reads one verified Drive report. It never starts a model fit, opens a paper account, submits a broker order or changes the live serving policy. All lists are research only. The actionable state stays `NO_TRADE`, including when a watchlist is present.
+Open **Terminal Mode → Selection** in the existing Streamlit app. The default **Session timing** tab reads the evening report. During the next session it also checks the latest prediction manifest every minute while the page is open. It never starts a model fit, opens a paper account, submits a broker order or changes the live serving policy. All lists are research only. The actionable state stays `NO_TRADE`, including when a watchlist is present.
 
 ## Nightly operation
 
 The evening compilation workflow runs the selection job after successful compilation. Its existing concurrency group serializes scheduled and manual runs. A deduplicated fallback can retry a blocked report. Recovery runs skip publication. The job checks the NSE session calendar and refuses to publish a previous session's list after the target open. Calendar coverage depends on the dates maintained in `nse_trading_calendar.py`.
 
 - The audit requires all 76 quote and 75 pre-close prediction files. It records one row per slot per roster symbol. Missing, stale, chained, wrong-target, untrained and late inputs are excluded. Drive modification times proxy availability and collector timestamps proxy observation time. A delayed or rewritten file can therefore be conservatively excluded. Unknown model dates and versions more than 30 calendar days old are excluded.
-- The initial run checks up to 29 consecutive earlier sessions. It checks file inventory and reads just the four relevant snapshots and one decision forecast for each. It stops at a gap. Only subsequently frozen lists get next-session performance results. A missed session starts a new contiguous window.
+- The 11:30 benchmark initially checks up to 29 consecutive earlier sessions. It checks file inventory and reads just the four relevant snapshots and one decision forecast for each. It stops at a gap. Only subsequently frozen lists get next-session performance results. A missed session starts a new contiguous window.
 - Under `production_data/intraday_selection/YYYY/MM/DD`, a source metadata hash identifies the audited parquet. The dated report references a checksum-verified 30-session history. Verified reports are frozen. Retries can repair a blocked date before the next open. The UI checks the date, policy, roster and target of `latest.json`. A blocked report is a data warning. Storage and readback failures fail the job.
 - Run `python -m pytest -q tests/test_intraday_selection.py tests/test_market_session_guard.py tests/test_prediction_universe.py` locally. Running `python intraday_selection_audit.py` with configured Drive credentials publishes data. Use the scheduled workflow as the single writer.
 
-## Research protocol
+## Session timing
+
+The existing worker adds `selection_research` to each current prediction manifest. This is a list of up to five research candidates calculated in memory. A ranking error leaves forecast persistence operational. The dashboard hides past or mismatched manifests. Each evening the audit independently reconstructs all decisions from the saved source files, even if nobody opened Streamlit. Deploy the updated worker for the current-slot display. The historical view works with the original snapshot and prediction formats.
+
+| Decision window in IST | Input |
+| --- | --- |
+| 09:15–09:25 | Fresh quote relative to the provider's previous close. A rise tests BUY, a fall tests SELL. Require positive observed volume. |
+| 09:30–10:25, 10:30–11:25, 11:30–12:55, 13:00–13:55, 14:00–14:35 | Eligible 15:30 forecasts with consistent return and probability direction. |
+| 14:40–15:10 | Fills and exits only. No new decisions. |
+| 15:15–15:30 | Quote and forecast audit only. |
+
+- At each of 65 decision times, rank by absolute opening move or forecast return, then symbol. The minimum price is ₹100. Require cumulative volume times price to reach ₹25 crore scaled by the elapsed fraction of the 375-minute session. This is a research liquidity proxy. Opening ranks do not rely on model readiness. The opening gap can reflect corporate actions and stale previous closes.
+- Size whole shares using 99.5% of ₹25,000 at the decision quote. Enter at the next five-minute observation. Reject an entry above 99.8% of capital. Hold for exactly 5, 10, 15, 20, 25, 30 or 60 minutes after entry. Only 449 slot and duration combinations fit before or at 15:10. Apply the same estimated charges as the benchmark. Missing quotes never trigger a substitute trade or a shorter hold.
+- For each symbol, side, decision window, model version and duration, take the first ranked observation each day. Use up to 30 prior sessions with at least ten distinct qualifying dates and complete outcomes. Shrink 10-bps net returns toward their group's pooled mean with 20 prior observations. Require a positive estimate and a positive lower descriptive bound of mean minus 1.96 standard errors. The next-session list is conditional on renewed top-five membership and a matching version and direction. These are exploratory comparisons across many hypotheses.
+- The raw and calibrated tables simulate one independent first attempt per cell per day. The calibrated table uses only the previous profile. The rotation simulation shares one ₹25,000 budget, takes the first qualifying decision ordered by estimated return, rank and shortest duration, and allows one further attempt in a different symbol after a net win. The two slippage scenarios are evaluated independently. A missing outcome suppresses totals. Summaries retain up to 150 consecutive sessions.
+- The timing history is stored in a separate checksummed gzip file. On initial use, the job can reuse up to 29 complete consecutive audited daily partitions. Older panels without a previous close contribute only to later windows. Compact 11:30 history never seeds the timing experiment. Missing benchmark inputs in an otherwise complete panel suspend the benchmark independently. A late or repaired 15:30 quote cannot settle a forecast. If all close labels fail, the timing study can still use timely pre-close forecasts with independent intraday exits. The benchmark and Brier score remain unavailable. Missing source files and days without any usable forecasts block the report.
+
+## Fixed 11:30 benchmark
 
 The 15:30 forecast is scored against the 15:30 quote for Brier score and hourly reliability. The economic experiment separately tests a fixed 11:30 signal with 11:35 and 15:10 snapshot prices. This is a new fixed-clock test. It does not reproduce the earlier dynamic MIS rotation or use the rejected historical winner list.
 
