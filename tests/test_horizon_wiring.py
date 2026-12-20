@@ -114,7 +114,8 @@ def test_horizon_serving_populates_independent_per_slot_forecasts_and_renders_sl
         bundle,
         sym,
         slots,
-        champion_meta={"version": "v2026-12-01"},
+        champion_meta={"version": "v2026-12-01", "horizon_serving_mode": "LIVE",
+                       "horizons": {"close": {"active": True, "verdict": "PASS"}}},
         symbol="SYN01",
         market_df=mkt,
         now_ist=now,
@@ -129,6 +130,11 @@ def test_horizon_serving_populates_independent_per_slot_forecasts_and_renders_sl
     assert table.loc[table["Slot (IST)"] == "12:30 IST", "Status"].iloc[0].startswith("REPLAYED")
     future = table.loc[table["Status"].str.startswith("FORECAST +")]
     assert len(future) == 36  # 12:35 .. 15:30
+    short = [s["forecast_prediction"] for s in slots
+             if 0 < (s.get("forecast_prediction") or {}).get("minutes_ahead", 0) <= 30]
+    assert len(short) == 6
+    assert all(q["signal"] == "HOLD" and q["execution_gate"] == "GATE_FAIL"
+               and "advisory_signal" in q for q in short)
     future_raw_prices = {
         round(float(s["forecast_prediction"]["predicted_price"]), 6)
         for s in slots

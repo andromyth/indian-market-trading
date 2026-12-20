@@ -31,6 +31,7 @@ import pandas as pd
 import os
 
 import calibration_overlay as calibration_overlay_module
+from live_signal_guards import gate_mis_signal
 from all_nse_intraday_model import (
     CALIBRATION_HORIZON_MINUTES,
     HORIZON_NAME,
@@ -3463,6 +3464,11 @@ class AllNSEMinutePredictor:
                             "signal": "HOLD",
                             "error": f"{type(exc).__name__}: {str(exc)[:240]}",
                         })
+
+        # This session-close pipeline has no verified MIS release or PIT news source.
+        # A calibration overlay or a chained price must never bypass the final guard.
+        for row in current_rows:
+            gate_mis_signal(row, minute, {}, {})
 
         # Update the in-memory minute bar cache only after inference used the
         # preceding bars. The current LTP is real; missing OHLC fields stay NaN.
