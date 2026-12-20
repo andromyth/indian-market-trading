@@ -211,3 +211,26 @@ jobs:
           echo "Status: **${{ job.status }}**" >> "$GITHUB_STEP_SUMMARY"
           echo "Fired at: 18:00 IST (12:30 UTC)" >> "$GITHUB_STEP_SUMMARY"
           echo "Next stage: model retraining fires at **22:00 IST** (16:30 UTC)." >> "$GITHUB_STEP_SUMMARY"
+
+  selection:
+    name: Audit intraday selection after close
+    needs: [dedupe, compile]
+    # The fallback can repair a pending report even when compilation was deduplicated.
+    if: >-
+      always() && !cancelled() && github.event.inputs.mode != 'recover' &&
+      (needs.compile.result == 'success' || needs.dedupe.outputs.skip == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -r requirements.txt 'pandas<3' 'pyarrow<25'
+      - run: python -u intraday_selection_audit.py

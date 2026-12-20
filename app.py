@@ -1401,7 +1401,7 @@ with st.sidebar:
     )
     _primary_nav = st.segmented_control(
         "Terminal Mode",
-        ["Live Desk", "Paper Trading"],
+        ["Live Desk", "Paper Trading", "Selection"],
         default="Live Desk",
         key="terminal_primary_nav",
         label_visibility="collapsed",
@@ -1413,6 +1413,12 @@ with st.sidebar:
         value=False,
         key="terminal_dev_mode",
     )
+
+if _primary_nav == "Selection":
+    from intraday_selection_ui import page
+
+    page(_drive_store_resource)
+    st.stop()
 
 if _show_research_tools:
     interface_mode = "Research / Diagnostics"
