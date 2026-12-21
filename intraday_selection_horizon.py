@@ -45,11 +45,11 @@ def label_name(h):
     return f"return_{h}"
 
 
-def prepare(frame, symbol, dates):
+def prepare(frame, symbol, dates, *, horizons=timing.HORIZONS):
     data = archive.prepare(frame, symbol, dates, opening_proxy=True)
     prices = data.price.to_numpy().reshape(len(dates), len(SLOTS))
     # Entry is next completed candle close, then hold h minutes; no overnight carry.
-    for h in timing.HORIZONS:
+    for h in horizons:
         label = np.full(prices.shape, np.nan, dtype="float32")
         for j, slot in enumerate(SLOTS):
             if (slot, h) in timing.EXITS:
@@ -61,7 +61,7 @@ def prepare(frame, symbol, dates):
     return data.drop(columns=["close", "label", "previous_close", "volume"])
 
 
-def vix_context(data, dates, frame=None):
+def vix_context(data, dates, frame=None, *, previous_session=previous_trading_day):
     """Exact preceding exchange date only. No current-day close or stale carry."""
     lookup = {}
     if frame is not None:
@@ -76,7 +76,7 @@ def vix_context(data, dates, frame=None):
             raise ValueError("DUPLICATE_VIX_DATE")
         values = {r.vix_source_date: r for r in v.itertuples()}
         for i, day in enumerate([*dates, next_trading_day(dates[-1])]):
-            prev = previous_trading_day(day)
+            prev = previous_session(day)
             row = values.get(prev)
             if (row is not None and pd.notna(row.vix_available_after_session)
                     and row.vix_available_after_session < day and np.isfinite(row.vix_close_lag)
@@ -90,20 +90,23 @@ def vix_context(data, dates, frame=None):
             "latest_prior_close": lookup.get(len(dates)-1), "target_prior_close": target_vix}
 
 
-def predict(data, day, *, include_net_only=False):
+def predict(data, day, *, include_net_only=False, horizons=timing.HORIZONS,
+            decision_slots=None, extra_bar_features=(), bar_version=POLICY+"-bar"):
     """Fit each entry-to-exit horizon on prior days, with a distinct opening fit."""
     train = data.loc[data.day.between(day - archive.TRAIN_DAYS, day - 1) & data.eligible]
     today = data.loc[data.day.eq(day)].copy()
     today["quote"] = np.where(today.price.notna(), "OK", "MISSING")
     available = today.eligible & today.price.between(100, CAPITAL * .995)
     leaders, net_only = [], []
-    for h in timing.HORIZONS:
+    for h in horizons:
         slots = {s for s in timing.PERIOD if (s, h) in timing.EXITS}
         label = label_name(h)
         for opening in (True, False):
-            features = (["gap"] if opening else archive.FEATURES) + VIX_FEATURES
+            features = (["gap"] if opening else [*archive.FEATURES, *extra_bar_features]) + VIX_FEATURES
             prior = train.loc[train.slot.isin(slots) & train.slot.eq("0915").eq(opening) & np.isfinite(train[label])]
             mask = available & today.slot.isin(slots) & today.slot.eq("0915").eq(opening)
+            if decision_slots is not None:
+                mask &= today.slot.isin(decision_slots)
             if prior.day.nunique() < archive.MIN_TRAIN_DAYS or len(prior) < 200 or not mask.any():
                 continue
             y = prior[label].to_numpy()
@@ -125,7 +128,7 @@ def predict(data, day, *, include_net_only=False):
             rows["side"] = np.where(expected > 0, "BUY", "SELL")
             rows["period"] = rows.slot.map(timing.PERIOD)
             rows["minutes"] = h
-            rows["model_version"] = POLICY + ("-open" if opening else "-bar")
+            rows["model_version"] = POLICY + "-open" if opening else bar_version
             if include_net_only:
                 net_only.append(rows.loc[rows.strength.gt(0)])
             rows = rows.loc[(expected * (prob - .5) > 0) & rows.strength.gt(0)]
