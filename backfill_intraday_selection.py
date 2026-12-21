@@ -274,7 +274,7 @@ def run(store, now, *, publish=False, workers=8):
     report = {**latest, "timing": result}
     benchmark_history = {}
     current_panel = panels[day.isoformat()][0]
-    if latest["status"] == "BENCHMARK_UNAVAILABLE" and "close" in current_panel:
+    if latest["status"] in {"BENCHMARK_UNAVAILABLE", "WARMING"} and "close" in current_panel:
         try:
             audit.validate_benchmark(current_panel)
         except ValueError:
@@ -291,15 +291,20 @@ def run(store, now, *, publish=False, workers=8):
                     continue
                 benchmark_history[ds] = audit.records(audit.observations(panel))
             info, benchmark_history = audit.build(day, current_panel, None, benchmark_history)
-            panel_bytes = current_panel.to_parquet(index=False)
-            source_hash = audit.digest(panel_bytes)
-            partition = f"{root}/{source_hash}.parquet"
-            history_path = f"{root}/history_{info['calibration_id']}.json"
-            report.update(info, partition=partition, source_hash=source_hash, history_path=history_path)
-            report.pop("benchmark_error", None)
-            if publish:
-                audit.put(store, partition, panel_bytes)
-                audit.put(store, history_path, audit.encode(benchmark_history))
+            # A second repair may add historical dates while the benchmark is
+            # warming. Preserve already-published evaluation and never regress
+            # the usable-date count if a source file has since disappeared.
+            if info["history_days"] >= latest.get("history_days", 0):
+                info["evaluation"] = latest.get("evaluation", [])
+                panel_bytes = current_panel.to_parquet(index=False)
+                source_hash = audit.digest(panel_bytes)
+                partition = f"{root}/{source_hash}.parquet"
+                history_path = f"{root}/history_{info['calibration_id']}.json"
+                report.update(info, partition=partition, source_hash=source_hash, history_path=history_path)
+                report.pop("benchmark_error", None)
+                if publish:
+                    audit.put(store, partition, panel_bytes)
+                    audit.put(store, history_path, audit.encode(benchmark_history))
     source["benchmark_status"] = report["status"]
     source["benchmark_history_days"] = report.get("history_days", 0)
     source_bytes = audit.encode({**source, "timing": result})

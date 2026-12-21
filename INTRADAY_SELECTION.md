@@ -63,8 +63,9 @@ source file fingerprints, coverage and the separate sensitivity results are
 recorded in an immutable research JSON. The previous report is preserved.
 Publication updates timing research within the same verified report
 before the next open, under the existing pipeline concurrency group. An unavailable
-benchmark may be rebuilt from verified close labels and usable historical dates;
-NO_TRADE is retained. Existing settled benchmarks are left unchanged. The checksum-verified timing state then
+or warming benchmark may be rebuilt from verified close labels and usable historical
+dates; NO_TRADE and earlier evaluations are retained. The usable-date count cannot
+regress during a replay. Existing qualified benchmarks are left unchanged. The checksum-verified timing state then
 rolls into the next session's normal report. A non-publishing run can use
 `python backfill_intraday_selection.py` with configured Drive credentials.
 
@@ -81,7 +82,7 @@ manifest is stored, matches the exact 15:30 slot, roster size and row count, and
 SHA-256 matches the parquet bytes. Each eligible row needs the exact archive source,
 timestamp basis, UTC/IST close stamp, PASS status and positive finite price.
 Missing or ambiguous provenance remains unresolved. Replaying the existing 30
-sessions in `selection_history` can repair an unavailable benchmark and seed only
+sessions in `selection_history` can repair an unavailable or warming benchmark and seed only
 usable historical benchmark dates. It preserves the original report and maintains
 the 30-session timing history separately. The coverage view reports exact model
 version support and the maximum settled dates per profile; no model versions are

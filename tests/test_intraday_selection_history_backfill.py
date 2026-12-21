@@ -1,6 +1,7 @@
 from datetime import date, timedelta
 
 import pandas as pd
+import pytest
 
 import backfill_intraday_selection as backfill
 import intraday_selection_audit as audit
@@ -183,13 +184,19 @@ def test_late_repaired_close_settles_without_becoming_a_live_price(monkeypatch):
     assert coverage["settled_forecasts"] == 0
 
 
-def test_replay_rebuilds_unavailable_benchmark_without_retroactive_trades(monkeypatch):
+@pytest.mark.parametrize("status,old_days,prior_evaluation", [
+    ("BENCHMARK_UNAVAILABLE", 0, []),
+    ("WARMING", 1, [{"session": "2026-12-16"}]),
+    ("WARMING", 3, [{"session": "2026-12-16"}]),
+])
+def test_replay_rebuilds_unavailable_benchmark_without_retroactive_trades(monkeypatch, status, old_days, prior_evaluation):
     import json
     from datetime import datetime
     now = datetime(2026, 12, 20, 18, tzinfo=audit.IST)
     root = f"{audit.ROOT}/2026/12/18"
     old = {"session": "2026-12-18", "target": "2026-12-21", "action": "NO_TRADE",
-           "status": "BENCHMARK_UNAVAILABLE", "benchmark_error": "NO_SETTLED_FORECASTS",
+           "status": status, "benchmark_error": "NO_SETTLED_FORECASTS",
+           "history_days": old_days, "evaluation": prior_evaluation,
            "roster_hash": audit.digest(audit.encode(ROSTER)), "partition": f"{root}/old.parquet"}
     data = {audit.LATEST: audit.encode(old)}
     class Store:
@@ -223,8 +230,13 @@ def test_replay_rebuilds_unavailable_benchmark_without_retroactive_trades(monkey
     monkeypatch.setattr(backfill, "native_archive", lambda *_: (None, {"status": "ARCHIVE_MISSING"}))
     result = backfill.run(Store(), now, publish=True, workers=1)
     assert result["status"] == "WARMING"
-    assert result["history_days"] == 2 and result["timing"]["history_days"] == 2
-    assert result["action"] == "NO_TRADE" and not result["evaluation"] and not result["shortlist"]
+    assert result["timing"]["history_days"] == 2
+    assert result["action"] == "NO_TRADE" and result["evaluation"] == prior_evaluation
+    if old_days > 2:
+        assert result["history_days"] == old_days and result["partition"] == old["partition"]
+        assert json.loads(data[audit.LATEST]) == result
+        return
+    assert result["history_days"] == 2 and not result["shortlist"]
     assert "benchmark_error" not in result
     assert result["timing"]["backfill"]["settled_forecasts"] == 12
     assert audit.digest(data[result["history_path"]]) == result["calibration_id"]
