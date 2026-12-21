@@ -90,13 +90,13 @@ def vix_context(data, dates, frame=None):
             "latest_prior_close": lookup.get(len(dates)-1), "target_prior_close": target_vix}
 
 
-def predict(data, day):
+def predict(data, day, *, include_net_only=False):
     """Fit each entry-to-exit horizon on prior days, with a distinct opening fit."""
     train = data.loc[data.day.between(day - archive.TRAIN_DAYS, day - 1) & data.eligible]
     today = data.loc[data.day.eq(day)].copy()
     today["quote"] = np.where(today.price.notna(), "OK", "MISSING")
     available = today.eligible & today.price.between(100, CAPITAL * .995)
-    leaders = []
+    leaders, net_only = [], []
     for h in timing.HORIZONS:
         slots = {s for s in timing.PERIOD if (s, h) in timing.EXITS}
         label = label_name(h)
@@ -126,16 +126,22 @@ def predict(data, day):
             rows["period"] = rows.slot.map(timing.PERIOD)
             rows["minutes"] = h
             rows["model_version"] = POLICY + ("-open" if opening else "-bar")
+            if include_net_only:
+                net_only.append(rows.loc[rows.strength.gt(0)])
             rows = rows.loc[(expected * (prob - .5) > 0) & rows.strength.gt(0)]
             leaders.append(rows)
     # Retain every qualifying candidate for symbol evidence, not just the top five.
-    if not leaders:
-        return today, pd.DataFrame(columns=COLS)
-    ranks = pd.concat(leaders, ignore_index=True).sort_values(
-        ["slot", "minutes", "strength", "symbol"], ascending=[True, True, False, True])
-    ranks["rank"] = ranks.groupby(["slot", "minutes"]).cumcount() + 1
-    # Reuse the existing first-decision and profit-gated rotation accounting.
-    return today, ranks.sort_values(["slot", "rank", "minutes"])[COLS].reset_index(drop=True)
+    def ranked(parts):
+        if not parts:
+            return pd.DataFrame(columns=COLS)
+        ranks = pd.concat(parts, ignore_index=True).sort_values(
+            ["slot", "minutes", "strength", "symbol"], ascending=[True, True, False, True])
+        ranks["rank"] = ranks.groupby(["slot", "minutes"]).cumcount() + 1
+        return ranks.sort_values(["slot", "rank", "minutes"])[COLS].reset_index(drop=True)
+
+    # Default preserves existing candidates and ranks without an extra model fit.
+    baseline = ranked(leaders)
+    return (today, baseline, ranked(net_only)) if include_net_only else (today, baseline)
 
 
 def block_results(days):
