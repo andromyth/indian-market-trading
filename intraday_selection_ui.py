@@ -7,6 +7,7 @@ import pandas as pd
 import streamlit as st
 
 import intraday_session_timing as timing
+import intraday_selection_research as research
 from intraday_selection_audit import LATEST, POLICY, WINDOW, digest, encode
 from market_session_guard import IST, latest_auditable_nse_session
 from nse_trading_calendar import next_trading_day
@@ -216,20 +217,87 @@ def timing_view(report):
                          width="stretch", hide_index=True)
 
 
+
+@st.cache_data(ttl=120, show_spinner=False)
+def load_research(_store):
+    return json.loads(_download_bytes(_store, research.LATEST) or b"{}")
+
+
+def research_view(get_store, session, roster):
+    st.subheader("Historical archive research")
+    st.caption("Independent walk-forward baseline · not original forecasts, not an active watchlist.")
+    if get_store is None:
+        return
+    try:
+        study = load_research(get_store())
+    except Exception:
+        st.warning("Archive research report unavailable.")
+        return
+    try:
+        if not study:
+            st.info("Waiting for the first archive research workflow.")
+            return
+        if (study["policy"] != research.POLICY or study["action"] != "NO_TRADE"
+                or study["source"] != "ARCHIVED_OHLCV_RESEARCH"
+                or study["roster_hash"] != digest(encode(roster))):
+            raise ValueError("RESEARCH_REPORT_MISMATCH")
+        if study["session"] != session.isoformat() or study["status"] != "RESEARCH_ONLY":
+            st.warning("Historical research is stale or incomplete. Do not use for today's selection.")
+        st.caption(f"Archive evaluation: {study['evaluation_start']} to {study['session']}")
+        a, b, c = st.columns(3)
+        a.metric("Reconstructed benchmark days", f"{study['benchmark_days']} / {WINDOW}")
+        b.metric("Archive symbols", f"{study['symbols_read']} / {study['symbols_requested']}")
+        c.metric("Prior calibration ready", f"{study['benchmark_calibrated_sessions']} / {WINDOW}")
+        st.caption("These dates never count towards the original 11:30 benchmark.")
+        st.markdown("#### 11:30 benchmark · ₹25,000")
+        st.dataframe(pd.DataFrame([{"Rule": label, "Slippage": s + " bps",
+                                    "Sessions": study["benchmark"][key]["evaluated_sessions"], **totals}
+                                   for key, label in [("liquidity", "Raw"), ("adjusted", "Symbol adjusted"),
+                                                      ("pooled", "Pooled")]
+                                   for s in ("5", "10")
+                                   for totals in [study["benchmark"][key][s]]]),
+                     hide_index=True, width="stretch")
+        st.markdown("#### Session timing · each cell is a separate account")
+        method = st.radio("Research ranking", ["Raw", "Calibrated"], horizontal=True, key="archive_method").lower()
+        slip = st.selectbox("Research round-trip slippage (bps)", ["10", "5"], key="archive_slip")
+        lookup = {(r["period"], r["minutes"]): r[slip] for r in study["grid"] if r["method"] == method}
+        rows = []
+        for start, end in timing.WINDOWS:
+            record = {"IST": f"{clock(start)}–{clock(end)}"}
+            for h in timing.HORIZONS:
+                item = lookup[start, h]
+                record[f"{h}m"] = ("Pending" if item["net"] is None else
+                                     f"{item['net']:,.2f} ({item['trades']})" if item["trades"] else "—")
+            rows.append(record)
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        st.caption("Net ₹ (settled trade count). Earliest decision uses the completed 09:20 bar.")
+        st.markdown("#### Single-position profit-gated rotation")
+        st.dataframe(pd.DataFrame([{"Slippage": s + " bps", **r} for s, r in study["rotation"].items()]),
+                     hide_index=True, width="stretch")
+        with st.expander("Archive coverage, fit cutoffs and limitations"):
+            st.dataframe(pd.DataFrame(study["coverage"]), hide_index=True, width="stretch")
+            for limitation in study["limitations"]:
+                st.write("• " + limitation)
+    except (KeyError, ValueError, TypeError, AttributeError, OSError):
+        st.warning("Archive research report unavailable or invalid.")
+
+
 def render(report, now, get_store=None):
     st.title("Intraday selection")
     st.caption("NSE cash  /  Session research  /  IST")
     st.info("NO_TRADE  ·  Watch only. Broker eligibility is unverified. Live signals stay unchanged.")
     session = latest_auditable_nse_session(now)
     target = next_trading_day(session)
+    roster = authoritative_roster()
     if not report:
         st.warning("Waiting for the first evening report.")
+        research_view(get_store, session, roster)
         return
-    roster = authoritative_roster()
     if (report.get("session") != session.isoformat() or report.get("target") != target.isoformat()
             or report.get("policy") != POLICY or report.get("action") != "NO_TRADE"
             or len(roster) != 500 or report.get("roster_hash") != digest(encode(roster))):
         st.warning(f"Report unavailable or out of date. Waiting for {session:%d %b %Y}.")
+        research_view(get_store, session, roster)
         return
     st.subheader(f"{target:%A, %d %b %Y}")
     st.caption(f"Based on the {session:%d %b} close · Current 500-symbol roster")
@@ -239,6 +307,7 @@ def render(report, now, get_store=None):
             blocked = pd.DataFrame(report["coverage"])
             st.dataframe(blocked[["symbol", *[c for c in blocked if c != "symbol"]]],
                          hide_index=True, width="stretch")
+        research_view(get_store, session, roster)
         return
     coverage = pd.DataFrame(report["coverage"])
     if (report["status"] not in ("WARMING", "WATCH_ONLY", "NO_SELECTION", "BENCHMARK_UNAVAILABLE")
@@ -255,8 +324,10 @@ def render(report, now, get_store=None):
                    "The timing study uses separate intraday exit quotes.")
     if get_store is not None and now.date() == target:
         live_view(get_store, report)
-    replay, timing_tab, calibration, quality = st.tabs(
-        ["11:30 benchmark", "Session timing", "Calibration", "Coverage"], default="Session timing")
+    replay, timing_tab, calibration, quality, archive_tab = st.tabs(
+        ["11:30 benchmark", "Session timing", "Calibration", "Coverage", "Archive research"], default="Session timing")
+    with archive_tab:
+        research_view(get_store, session, roster)
     with replay:
         if report["status"] == "BENCHMARK_UNAVAILABLE":
             st.warning("Benchmark unavailable · " + report["benchmark_error"])
@@ -335,8 +406,7 @@ def page(get_store):
     try:
         report = load_report(get_store())
     except Exception:
-        st.error("Intraday selection · Drive report unavailable. NO_TRADE.")
-        return
+        report = {}  # The independent archive report may still be available.
     try:
         render(report, datetime.now(IST), get_store)
     except (KeyError, TypeError, ValueError, AttributeError):
