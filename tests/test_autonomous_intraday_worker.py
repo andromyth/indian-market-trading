@@ -1171,6 +1171,7 @@ def test_worker_cycle_predicts_session_close_only_on_five_minute_anchors(tmp_pat
     assert predict_calls == [pd.Timestamp("2026-10-13 15:25:00", tz=IST)]
 
     # Post-close finalize at 15:32 IST persists the 15:30:00 closing bar into local parquet.
+    monkeypatch.setattr(worker, "_capture_close_if_needed", lambda slot: {"status": "STORED", "cycle_minute_ist": slot.isoformat()})
     closed = worker.tick_once(datetime(2026, 10, 13, 15, 32, 0, tzinfo=IST))
     assert closed["status"] == "MARKET_CLOSED"
     assert closed["close_bar_finalize"]["status"] == "OK"
@@ -1277,6 +1278,8 @@ def test_close_tick_1530_saves_snapshots_without_prediction_errors(tmp_path, mon
         sys.modules, "persistent_store", SimpleNamespace(GoogleDriveStore=FakeDriveStore)
     )
     capture_slots = []
+    import all_universe_snapshot_assembly as assembly
+    monkeypatch.setattr(assembly, "read_canonical_manifest", lambda *_: None)
     import all_universe_minute_capture as capture_mod
 
     monkeypatch.setattr(
@@ -1330,3 +1333,50 @@ def test_close_tick_1530_saves_snapshots_without_prediction_errors(tmp_path, mon
     assert late_result["status"] == "PASS"
     assert capture_slots == [pd.Timestamp("2026-10-13 15:30:00", tz=IST)]
     assert any(path.endswith("snapshot_20261013_1530.jsonl") for path in uploads)
+
+
+def test_close_capture_precedes_cycle_and_finalize_retries(tmp_path, monkeypatch):
+    import autonomous_intraday_worker as worker_module
+    import all_universe_snapshot_assembly as assembly
+    import persistent_store
+
+    worker = worker_module.AutonomousIntradayWorker(segment="service", root=tmp_path)
+    calls = []
+    outcome = {}
+    monkeypatch.setattr(persistent_store, "GoogleDriveStore", lambda: object())
+    monkeypatch.setattr(assembly, "read_canonical_manifest", lambda *_: outcome or None)
+    monkeypatch.setattr(assembly, "_find_remote", lambda *_: {"id": "snapshot"})
+    monkeypatch.setattr(worker, "_hydrate_daily_ledger", lambda: calls.append("hydrate"))
+    monkeypatch.setattr(worker, "_cycle", lambda: calls.append("cycle") or {"errors": []})
+    monkeypatch.setattr(worker, "_flush", lambda **_: {"status": "OK"})
+    monkeypatch.setattr(worker, "_finalize_session_close_bars", lambda *_: {"status": "OK"})
+
+    def capture(slot, prediction_snapshots=None):
+        calls.append("capture")
+        if calls.count("capture") == 1:
+            return {"status": "ERROR", "cycle_minute_ist": slot.isoformat()}
+        outcome.update(status="STORED", snapshot_persisted=True, quoted_symbol_count=500,
+                       cycle_minute_ist=slot.isoformat())
+        return outcome.copy()
+
+    monkeypatch.setattr(worker, "_capture_universe", capture)
+    t = datetime(2026, 10, 13, 15, 30, tzinfo=IST)
+    first = worker.tick_once(t)
+    assert calls[:3] == ["capture", "hydrate", "cycle"]
+    assert first["all_universe_capture"]["status"] == "ERROR"
+    late = worker.tick_once(t.replace(minute=32))
+    assert late["status"] == "MARKET_CLOSED"
+    assert late["all_universe_capture"]["status"] == "STORED"
+    worker.tick_once(t.replace(minute=33))
+    worker.tick_once(t.replace(minute=35))
+    assert calls.count("capture") == 2
+
+
+def test_close_skips_forward_model_prefetch(monkeypatch):
+    import autonomous_intraday_worker_service as service
+    class NoPrediction:
+        def start(self):
+            raise AssertionError("No model startup needed at close")
+    monkeypatch.setattr(service, "ALL_NSE_MINUTE_PREDICTOR", NoPrediction())
+    assert service._prepare_all_nse_history_before_capture(
+        pd.Timestamp("2026-10-13 15:30", tz=IST))["status"] == "NOT_SCHEDULED"

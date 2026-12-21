@@ -205,6 +205,8 @@ def test_compact_archive_and_missing_slot(monkeypatch):
 
     class Archive:
         def list_folder(self, folder):
+            if folder.endswith("/12"):
+                return [{"id": folder + "/18", "name": "18", "mimeType": "application/vnd.google-apps.folder"}]
             is_pred = folder.startswith(audit.PREDICTIONS_ROOT)
             prefix = "predictions" if is_pred else "snapshot"
             return [dict(name=f"{prefix}_{t:%Y%m%d_%H%M}.parquet", id=t.isoformat(),
@@ -407,3 +409,34 @@ render(st.session_state.report, st.session_state.now)
     app.run()
     assert not app.exception and any("No verified 15:30" in msg.value for msg in app.warning)
     assert all(metric.label != "Brier score" for metric in app.metric)
+
+
+def test_verified_archive_close_is_label_not_price(panel):
+    slot = audit.slots(DAY)[-1]
+    quotes, _ = pair(slot)
+    quotes["quote_source"] = audit.ARCHIVE_CLOSE_SOURCE
+    quotes["quote_timestamp_basis"] = "exchange_5m_bar_close_from_archive"
+    quotes["quote_freshness_status"] = "ARCHIVE_CRON_REPAIR"
+    quotes["quote_observed_at_utc"] = pd.Timestamp(slot).tz_convert("UTC")
+    quotes["actual_observed_price"] = [204., 196.]
+    payload = quotes.to_parquet(index=False)
+    manifest = {"status": "STORED", "snapshot_persisted": True, "archive_repair": True,
+                "source": audit.ARCHIVE_CLOSE_SOURCE, "assembly_mode": "ARCHIVE_REPAIR",
+                "cycle_minute_ist": slot.isoformat(), "snapshot_sha256": audit.digest(payload),
+                "row_count": len(quotes), "expected_symbol_count": len(ROSTER)}
+    close = audit.audit_slot(slot, ROSTER, quotes, None)
+    audit.attach_close_label(close, slot, ROSTER, quotes, manifest, payload)
+    assert close.price.isna().all()
+    assert close.archived_close.notna().sum() == 2
+    tape = audit.reconcile([panel.loc[panel.slot.ne("1530")], close])
+    assert tape.loc[tape.slot.eq("1530"), "price"].isna().all()
+    assert audit.diagnostics(tape)["close_sources"]["ARCHIVE_BAR"] == 2
+    assert audit.diagnostics(tape)["brier"] == pytest.approx(.16)
+    assert tape.valid.sum() == panel.valid.sum()
+    # Invalid manifest, wrong slot, or a non-exact archive observation fail closed.
+    assert audit.verified_archive_close(slot, ROSTER, quotes, manifest, b"tampered").empty
+    assert audit.verified_archive_close(slot - timedelta(minutes=5), ROSTER, quotes, manifest, payload).empty
+    wrong = quotes.copy()
+    wrong["quote_observed_at_ist"] = slot - timedelta(minutes=5)
+    payload2 = wrong.to_parquet(index=False)
+    assert audit.verified_archive_close(slot, ROSTER, wrong, {**manifest, "snapshot_sha256": audit.digest(payload2)}, payload2).empty

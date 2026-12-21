@@ -30,7 +30,7 @@ def timely(item, slot):
     return slot <= audit.stamp(item.get("modifiedTime")) < slot + timedelta(minutes=5)
 
 
-def find_files(store, day, root, prefix, slots):
+def find_files(store, day, root, prefix, slots, *, close_labels=False):
     """Enumerate every matching date folder, never choose the first duplicate."""
     month = _find_remote(store, f"{root}/{day:%Y/%m}")
     folders = [f for f in store.list_folder(month["id"]) if f["name"] == f"{day:%d}"
@@ -52,8 +52,16 @@ def find_files(store, day, root, prefix, slots):
             late.append(key)
         else:
             result[key] = choices[0]
+    count = len(result)
+    if close_labels and prefix == "snapshot":
+        # A late close can provide a label, not a live-decision/entry quote.
+        choices = list(files.get(f"snapshot_{day:%Y%m%d}_1530.parquet", {}).values())
+        manifests = list(files.get(f"manifest_{day:%Y%m%d}_1530.json", {}).values())
+        if len(choices) == len(manifests) == 1:
+            result["1530"] = choices[0]
+            result["close_manifest"] = manifests[0]
     return result, {"folders": len(folders), "missing": missing, "ambiguous": ambiguous, "late": late,
-                    "timely": len(result)}
+                    "timely": count}
 
 
 def complete_periods(snap, pred):
@@ -65,7 +73,7 @@ def complete_periods(snap, pred):
 
 def historical_panel(store, day, roster, pool):
     slots = audit.slots(day)
-    snapshots, sq = find_files(store, day, audit.SNAPSHOT_ROOT, "snapshot", slots)
+    snapshots, sq = find_files(store, day, audit.SNAPSHOT_ROOT, "snapshot", slots, close_labels=True)
     predictions, pq = find_files(store, day, audit.PREDICTIONS_ROOT, "predictions", slots[:-1])
     frames, bad, snap_ok, pred_ok = [], [], set(), set()
 
@@ -88,11 +96,26 @@ def historical_panel(store, day, roster, pool):
                     snap = frame
                 else:
                     pred = frame
-        try:
-            result = audit.audit_slot(t, roster, snap, pred)
-        except (KeyError, ValueError, TypeError):
-            return k, None, False, False
-        return k, result, s is not None, s is not None and p is not None
+            try:
+                result = audit.audit_slot(t, roster, snap, pred)
+                if s and not timely(s, t):
+                    result["price"] = np.nan
+                    result["quote"] = "LATE_OR_REPAIRED"
+                    result.loc[result.reason.eq("OK"), "reason"] = "LATE_OR_REPAIRED"
+                manifest = snapshots.get("close_manifest") if k == "1530" else None
+                if s and manifest and audit.stamp(s.get("modifiedTime")) >= t and audit.stamp(manifest.get("modifiedTime")) >= t:
+                    path = Path(tmp) / "manifest.json"
+                    _download(store, manifest["id"], path)
+                    try:
+                        document = json.loads(path.read_bytes())
+                    except ValueError:
+                        document = {}
+                    audit.attach_close_label(result, t, roster, snap, document,
+                                             (Path(tmp) / "snapshot.parquet").read_bytes())
+            except (KeyError, ValueError, TypeError):
+                return k, None, False, False
+        good = s is not None and timely(s, t)
+        return k, result, good, good and p is not None
 
     for t, (k, frame, good_s, good_p) in zip(slots, pool.map(read, slots)):
         if frame is None:
@@ -109,6 +132,8 @@ def historical_panel(store, day, roster, pool):
     coverage = {"session": day.isoformat(), "snapshot": sq, "prediction": pq,
                 "schema_errors": bad, "complete_periods": periods,
                 "eligible_forecasts": int(panel.reason.isin(["OK", "MISSING_CLOSE"]).sum()),
+                "settled_forecasts": int(panel.valid.sum()),
+                "close_sources": panel.loc[panel.slot.eq("1530"), "close_source"].value_counts().to_dict(),
                 "source_hash": audit.digest(audit.encode({"snapshots": snapshots, "predictions": predictions}))}
     return panel, periods, coverage
 
@@ -212,7 +237,19 @@ def run(store, now, *, publish=False, workers=8):
             proxy, native_history, native_days = timing.advance(ds, panel, native_history, native_days,
                                                                periods=periods, settlement=native.loc[native.session.eq(ds)])
     # Keep reconstructed native-close prices out of the production profile entirely.
-    source = {"coverage": list(coverage.values()), "native": native_info,
+    # Diagnose fragmented exact model versions without pooling dissimilar fits.
+    from collections import defaultdict
+    versions, complete_keys = defaultdict(set), defaultdict(set)
+    for ds, frame in history.items():
+        for row in frame.itertuples(index=False):
+            versions[row.model_version].add(ds)
+            if np.isfinite(row.bps):
+                complete_keys[tuple(getattr(row, k) for k in timing.KEYS)].add(ds)
+    support = {"model_version_days": {v: len(d) for v, d in sorted(versions.items())},
+               "max_settled_dates_per_profile": max(map(len, complete_keys.values()), default=0),
+               "profiles_at_minimum_dates": sum(len(days) >= timing.MIN_DAYS for days in complete_keys.values()),
+               "minimum_dates": timing.MIN_DAYS}
+    source = {"coverage": list(coverage.values()), "native": native_info, "calibration_support": support,
               "native_sensitivity": {k: proxy[k] for k in ["grid", "rotation", "sessions", "rotation_eligible_sessions"]}
               if proxy is not None else None,
               "policy": "historical-timing-replay-v1", "session": day.isoformat(), "target": target.isoformat(),
@@ -224,7 +261,10 @@ def run(store, now, *, publish=False, workers=8):
                            "rotation_eligible_sessions": result["rotation_eligible_sessions"],
                            "complete_period_counts": {period: sum(period in x["complete_periods"] for x in coverage.values())
                                                       for period, _ in timing.WINDOWS},
-                           "native": native_info}
+                           "native": native_info, "calibration_support": support,
+                           "settled_forecasts": sum(x.get("settled_forecasts", 0) for x in coverage.values()),
+                           "verified_archive_close_sessions": sum(x.get("close_sources", {}).get("ARCHIVE_BAR", 0) > 0
+                                                                  for x in coverage.values())}
     state = {"through": day.isoformat(), "roster_hash": roster_hash,
              "history": {d: audit.records(frame) for d, frame in history.items()}, "days": days}
     payload = gzip.compress(audit.encode(state), compresslevel=3, mtime=0)
@@ -232,6 +272,41 @@ def run(store, now, *, publish=False, workers=8):
     state_path = f"{root}/timing_{checksum}.json.gz"
     result.update(state_path=state_path, state_hash=checksum)
     report = {**latest, "timing": result}
+    benchmark_history = {}
+    current_panel = panels[day.isoformat()][0]
+    if latest["status"] in {"BENCHMARK_UNAVAILABLE", "WARMING"} and "close" in current_panel:
+        try:
+            audit.validate_benchmark(current_panel)
+        except ValueError:
+            pass
+        else:
+            # Historical days must have all three benchmark decision/exit slots;
+            # no fabricated history rows or retrospective trading decisions.
+            for ds, (panel, _) in panels.items():
+                if ds == day.isoformat():
+                    continue
+                try:
+                    audit.validate_benchmark(panel)
+                except ValueError:
+                    continue
+                benchmark_history[ds] = audit.records(audit.observations(panel))
+            info, benchmark_history = audit.build(day, current_panel, None, benchmark_history)
+            # A second repair may add historical dates while the benchmark is
+            # warming. Preserve already-published evaluation and never regress
+            # the usable-date count if a source file has since disappeared.
+            if info["history_days"] >= latest.get("history_days", 0):
+                info["evaluation"] = latest.get("evaluation", [])
+                panel_bytes = current_panel.to_parquet(index=False)
+                source_hash = audit.digest(panel_bytes)
+                partition = f"{root}/{source_hash}.parquet"
+                history_path = f"{root}/history_{info['calibration_id']}.json"
+                report.update(info, partition=partition, source_hash=source_hash, history_path=history_path)
+                report.pop("benchmark_error", None)
+                if publish:
+                    audit.put(store, partition, panel_bytes)
+                    audit.put(store, history_path, audit.encode(benchmark_history))
+    source["benchmark_status"] = report["status"]
+    source["benchmark_history_days"] = report.get("history_days", 0)
     source_bytes = audit.encode({**source, "timing": result})
     # Separate immutable research artifact first, even in non-publishing mode.
     output = f"{root}/history_backfill_{audit.digest(source_bytes)}.json"
@@ -247,7 +322,10 @@ def run(store, now, *, publish=False, workers=8):
         audit.put(store, f"{root}/report.json", payload_report)
         audit.put(store, f"{audit.ROOT}/settled.json", payload_report)
         audit.put(store, audit.LATEST, payload_report)
-    print(json.dumps({"output": output, "published": publish, "status": latest["status"],
+    print(json.dumps({"output": output, "published": publish, "status": report["status"],
+                      "benchmark_history_days": report.get("history_days", 0),
+                      "settled_forecasts": result["backfill"]["settled_forecasts"],
+                      "calibration_support": support,
                       "history_days": result["history_days"], "usable_history_days": result["usable_history_days"],
                       "rotation_eligible_sessions": result["rotation_eligible_sessions"],
                       "qualified": len(result["next_profile"]), "rotation": result["rotation"],

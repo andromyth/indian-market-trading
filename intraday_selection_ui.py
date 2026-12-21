@@ -114,6 +114,15 @@ def timing_view(report):
                          hide_index=True, width="stretch")
             st.caption("Missing, ambiguous and late decision files exclude their entire window. "
                        "Native candle closes are an independent price-proxy sensitivity, not part of the watchlist calibration.")
+            if "settled_forecasts" in details:
+                st.caption(f"{details['settled_forecasts']:,} settled forecasts across the replay, including "
+                           f"{details['verified_archive_close_sessions']} sessions with verified archive close labels.")
+            support = details.get("calibration_support", {})
+            if support:
+                st.caption(f"Maximum settled dates per exact profile: {support['max_settled_dates_per_profile']} / "
+                           f"{support['minimum_dates']} required. Model versions are not pooled.")
+                st.dataframe(pd.DataFrame(support["model_version_days"].items(), columns=["Model version", "Dates"]),
+                             hide_index=True, width="stretch")
             if details.get("audit_path"):
                 st.caption("Drive audit: " + details["audit_path"])
     method = st.radio("Selection rule", ["Raw ranking", "Calibrated"], horizontal=True)
@@ -250,8 +259,12 @@ def render(report, now, get_store=None):
         timing_view(report)
     with calibration:
         st.subheader("15:30 forecast accuracy")
-        st.caption("Compared to the 15:30 snapshot. Grouped by hour and lower probability "
+        st.caption("Compared to verified 15:30 quote or exact archived close labels. Grouped by hour and lower probability "
                    "band (%). Predicted and observed rates are fractions. Lower Brier scores are better.")
+        if report.get("close_sources"):
+            st.dataframe(pd.DataFrame(report["close_sources"].items(), columns=["Close label source", "Symbols"]),
+                         hide_index=True, width="stretch")
+            st.caption("Archived closes settle historical forecasts only, never live decisions or simulated fills.")
         if report["brier"] is not None:
             st.metric("Brier score", f"{report['brier']:.4f}")
             st.dataframe(pd.DataFrame(report["reliability"]), width="stretch", hide_index=True)
