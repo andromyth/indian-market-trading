@@ -9,6 +9,7 @@ import streamlit as st
 import intraday_session_timing as timing
 import intraday_selection_research as research
 import intraday_selection_horizon as horizon
+import intraday_selection_pooled as pooled
 from intraday_selection_audit import LATEST, POLICY, WINDOW, digest, encode
 from market_session_guard import IST, latest_auditable_nse_session
 from nse_trading_calendar import next_trading_day
@@ -414,6 +415,78 @@ def selector_view(get_store, session, roster):
 
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def load_pooled(_store):
+    return json.loads(_download_bytes(_store, pooled.LATEST) or b"{}")
+
+
+def pooled_view(get_store, session, roster):
+    st.subheader("Pooled regime calibration")
+    st.caption("09:15 onward · ₹25,000 · 5–60 minute holds · independent research, no live serving.")
+    if get_store is None:
+        st.info("Waiting for the first pooled calibration workflow.")
+        return
+    try:
+        study = load_pooled(get_store())
+        if not study:
+            st.info("Waiting for the first pooled calibration workflow.")
+            return
+        if (study["policy"] != pooled.POLICY or study["action"] != "NO_TRADE"
+                or study["source"] != "ARCHIVED_OHLCV_POOLED"
+                or study["roster_hash"] != digest(encode(roster)) or len(roster) != 500
+                or study["conditional_profiles"]):
+            raise ValueError("POOLED_REPORT_MISMATCH")
+        st.caption(f"Through {study['session']} · {study['symbols_read']} / {study['symbols_requested']} files · "
+                   f"{study['evaluation_days']} retrospective sessions. No orders or watchlist.")
+        if study["session"] != session.isoformat():
+            st.warning("Historical report is not current.")
+        if study["historical_gate_passed"]:
+            st.info("Historical gate passed; prospective validation still required. NO_TRADE.")
+        else:
+            st.warning(f"{study['status']} · No qualified pooled policy.")
+        st.caption(f"Frozen baseline: {study['frozen_baseline_check']} · target VIX regime: "
+                   f"{study['target_regime'] or 'missing'}")
+        slippage = st.selectbox("Round-trip slippage (bps)", ["10", "5"], key="pooled_slip")
+        comparisons, blocks = [], []
+        for cohort, policies in study["comparison"].items():
+            for method, stats in policies.items():
+                comparisons.append({"Window": cohort, "Method": method, "Start": stats["start"],
+                                    "End": stats["end"], **stats["rotation"][slippage]})
+                for block in stats["blocks"]:
+                    blocks.append({"Window": cohort, "Method": method, **block})
+        st.markdown("#### Same forecasts, two selection policies")
+        st.dataframe(pd.DataFrame(comparisons), hide_index=True, width="stretch")
+        st.markdown("#### 30-session consistency · 10 bps")
+        st.dataframe(pd.DataFrame(blocks), hide_index=True, width="stretch")
+        st.caption("Gate: ≥10 settled trades, positive net, zero unresolved in every block; "
+                   "pooled must beat the symbol policy in both disjoint cohorts.")
+        st.markdown("#### Historical group evidence")
+        if study["research_groups"]:
+            groups = pd.DataFrame(study["research_groups"])
+            groups["period"] = groups.period.map(clock)
+            st.dataframe(groups, hide_index=True, width="stretch")
+        else:
+            st.caption("No exact VIX regime / horizon group met the prior evidence gate.")
+        with st.expander("Independent time window × hold results"):
+            cells = [{"Method": "Pooled" if r["method"] == "calibrated" else "Raw",
+                      "Window": clock(r["period"]), "Hold (min)": r["minutes"], **r[slippage]}
+                     for r in study["grid"]]
+            st.caption("Independent cell accounts, 150 sessions. Never sum their P&L.")
+            st.dataframe(pd.DataFrame(cells), hide_index=True, width="stretch")
+        with st.expander("Selected historical symbols at 10 bps"):
+            symbols = [{"Window": c, "Method": m, **row}
+                       for c, policies in study["comparison"].items()
+                       for m, stats in policies.items() for row in stats["rotation_symbols"]]
+            st.dataframe(pd.DataFrame(symbols), hide_index=True, width="stretch")
+        with st.expander("Archive coverage and limitations"):
+            st.dataframe(pd.DataFrame(study["coverage"]), hide_index=True, width="stretch")
+            for limitation in study["limitations"]:
+                st.write("• " + limitation)
+    except (KeyError, ValueError, TypeError, AttributeError, OSError):
+        st.warning("Pooled research report unavailable or invalid. NO_TRADE.")
+
+
+
 def render(report, now, get_store=None):
     st.title("Intraday selection")
     st.caption("NSE cash  /  Session research  /  IST")
@@ -421,10 +494,13 @@ def render(report, now, get_store=None):
     session = latest_auditable_nse_session(now)
     target = next_trading_day(session)
     roster = authoritative_roster()
-    view = st.radio("View", ["Original forecast research", "Daily stock / time selector", "Archive research"],
+    view = st.radio("View", ["Original forecast research", "Daily stock / time selector", "Pooled calibration research", "Archive research"],
                     key="selection_view")
     if view == "Daily stock / time selector":
         selector_view(get_store, session, roster)
+        return
+    if view == "Pooled calibration research":
+        pooled_view(get_store, session, roster)
         return
     if view == "Archive research":
         research_view(get_store, session, roster)
