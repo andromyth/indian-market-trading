@@ -12,6 +12,7 @@ import intraday_selection_horizon as horizon
 import intraday_selection_pooled as pooled
 import intraday_selection_net_diagnostics as netdiag
 import intraday_selection_morning as morning
+import intraday_selection_funnel as funnel
 from intraday_selection_audit import LATEST, POLICY, WINDOW, digest, encode
 from market_session_guard import IST, latest_auditable_nse_session
 from nse_trading_calendar import next_trading_day
@@ -606,6 +607,60 @@ def morning_view(get_store, roster):
         st.warning("Frozen morning report unavailable or invalid. NO_TRADE.")
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def load_funnel(_store):
+    return json.loads(_download_bytes(_store, funnel.LATEST) or b"{}")
+
+
+def funnel_view(get_store, roster):
+    st.subheader("Morning eligibility and signal diagnostics")
+    st.caption("Frozen 10-minute model · 09:30–10:25 decisions · 300 sessions.")
+    st.info("NO_TRADE · Historical diagnostic, not live rankings or a threshold recommendation.")
+    if get_store is None:
+        st.info("Waiting for the first morning funnel audit.")
+        return
+    try:
+        report = load_funnel(get_store())
+        if not report:
+            st.info("Waiting for the first morning funnel audit.")
+            return
+        if (report["policy"] != funnel.POLICY or report["action"] != "NO_TRADE"
+                or report["reference_hash"] != funnel.REFERENCE_HASH or len(roster) != 500
+                or report["roster_hash"] != digest(encode(roster))):
+            raise ValueError("FUNNEL_REPORT_MISMATCH")
+        st.caption(f"{report['session']} · {report['symbols_read']}/{report['symbols_requested']} archive files")
+        if report["status"] != "RETROSPECTIVE_DIAGNOSTICS":
+            st.warning(report["status"])
+        st.caption(f"Frozen replay mismatches: {len(report['reference_mismatch_days'])} days · "
+                   f"Changed source files: {len(report['changed_sources'])} · VIX match: {report['vix_match']}")
+        cohort = st.selectbox("Period", ["All 300 sessions", "extended", "earlier", "recent"], key="funnel_cohort")
+        section = report["all"] if cohort == "All 300 sessions" else report["cohorts"][cohort]
+        counts = section["causes"]
+        total = sum(counts.values())
+        st.markdown("#### First failed gate")
+        st.caption("Rows are stock × decision slot × session; failures are mutually exclusive.")
+        st.dataframe(pd.DataFrame([{"Reason": r, "Rows": counts[r],
+                                    "% of roster slots": 100*counts[r]/total if total else None}
+                                   for r in funnel.CAUSES]), hide_index=True, width="stretch")
+        st.markdown("#### Ranking and directional skill before gates")
+        skill = section["skill"]
+        st.dataframe(pd.DataFrame([{"Measure": k, "Value": skill.get(k)}
+                                   for k in ("scored", "labelled", "mean_abs_forecast_bps", "mean_cost_bps",
+                                             "mean_slot_rank_ic", "mean_slot_auc", "signed_hit_rate",
+                                             "brier", "baseline_brier_05")]), hide_index=True, width="stretch")
+        st.markdown("#### Predicted net edge versus realized net bps")
+        st.caption("Individual hypothetical rows at 10 bps slippage, not a combined account or strategy.")
+        st.dataframe(pd.DataFrame([{"Predicted net bps band": band, **section["bands"][band]}
+                                   for band in funnel.BAND_NAMES]), hide_index=True, width="stretch")
+        with st.expander("Daily funnel and limitations"):
+            st.dataframe(pd.DataFrame([{"Session": d["session"], **d["causes"]} for d in report["daily"]]),
+                         hide_index=True, width="stretch")
+            for limitation in report["limitations"]:
+                st.write("• " + limitation)
+    except (KeyError, ValueError, TypeError, AttributeError, OSError):
+        st.warning("Morning funnel report unavailable or invalid. NO_TRADE.")
+
+
 def render(report, now, get_store=None):
     st.title("Intraday selection")
     st.caption("NSE cash  /  Session research  /  IST")
@@ -613,7 +668,7 @@ def render(report, now, get_store=None):
     session = latest_auditable_nse_session(now)
     target = next_trading_day(session)
     roster = authoritative_roster()
-    view = st.radio("View", ["Original forecast research", "Daily stock / time selector", "Pooled calibration research", "Net-return diagnostics", "Frozen morning research", "Archive research"],
+    view = st.radio("View", ["Original forecast research", "Daily stock / time selector", "Pooled calibration research", "Net-return diagnostics", "Frozen morning research", "Morning signal diagnostics", "Archive research"],
                     key="selection_view")
     if view == "Daily stock / time selector":
         selector_view(get_store, session, roster)
@@ -626,6 +681,9 @@ def render(report, now, get_store=None):
         return
     if view == "Frozen morning research":
         morning_view(get_store, roster)
+        return
+    if view == "Morning signal diagnostics":
+        funnel_view(get_store, roster)
         return
     if view == "Archive research":
         research_view(get_store, session, roster)

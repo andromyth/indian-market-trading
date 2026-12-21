@@ -45,8 +45,9 @@ def label_name(h):
     return f"return_{h}"
 
 
-def prepare(frame, symbol, dates, *, horizons=timing.HORIZONS):
-    data = archive.prepare(frame, symbol, dates, opening_proxy=True)
+def prepare(frame, symbol, dates, *, horizons=timing.HORIZONS, eligibility_audit=False):
+    data = archive.prepare(frame, symbol, dates, opening_proxy=True,
+                           eligibility_audit=eligibility_audit)
     prices = data.price.to_numpy().reshape(len(dates), len(SLOTS))
     # Entry is next completed candle close, then hold h minutes; no overnight carry.
     for h in horizons:
@@ -91,7 +92,8 @@ def vix_context(data, dates, frame=None, *, previous_session=previous_trading_da
 
 
 def predict(data, day, *, include_net_only=False, horizons=timing.HORIZONS,
-            decision_slots=None, extra_bar_features=(), bar_version=POLICY+"-bar"):
+            decision_slots=None, extra_bar_features=(), bar_version=POLICY+"-bar",
+            score_audit=None):
     """Fit each entry-to-exit horizon on prior days, with a distinct opening fit."""
     train = data.loc[data.day.between(day - archive.TRAIN_DAYS, day - 1) & data.eligible]
     today = data.loc[data.day.eq(day)].copy()
@@ -129,6 +131,11 @@ def predict(data, day, *, include_net_only=False, horizons=timing.HORIZONS,
             rows["period"] = rows.slot.map(timing.PERIOD)
             rows["minutes"] = h
             rows["model_version"] = POLICY + "-open" if opening else bar_version
+            if score_audit is not None:
+                # Observer receives a copy of pre-gate scores, not the labels.
+                score_audit(rows.assign(expected_bps=expected * 10000,
+                                        probability=prob, cost_bps=cost,
+                                        direction_agrees=expected * (prob - .5) > 0))
             if include_net_only:
                 net_only.append(rows.loc[rows.strength.gt(0)])
             rows = rows.loc[(expected * (prob - .5) > 0) & rows.strength.gt(0)]

@@ -42,7 +42,14 @@ def session_dates(end):
     return days[::-1]
 
 
-def prepare(frame, symbol, dates, *, opening_proxy=False):
+# First failed gate, in order. These codes are research diagnostics only.
+ELIGIBILITY_FAILURES = ("ELIGIBLE", "CURRENT_BAR_INVALID", "EARLIER_BAR_INVALID",
+                        "PRIOR_20_SESSION_HISTORY_INCOMPLETE", "PRIOR_ADTV_BELOW_25CR",
+                        "PREVIOUS_CLOSE_MISSING", "PRICE_BELOW_100",
+                        "ZERO_CURRENT_VOLUME", "FEATURE_NOT_FINITE")
+
+
+def prepare(frame, symbol, dates, *, opening_proxy=False, eligibility_audit=False):
     """Exact completed-bar grid. Incomplete future bars cannot disqualify a decision."""
     if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.tz is None or not set(OHLCV) <= set(frame):
         raise ValueError("UNVERIFIED_NATIVE_SCHEMA")
@@ -84,6 +91,18 @@ def prepare(frame, symbol, dates, *, opening_proxy=False):
            for name, values in zip(FEATURES, features)},
     })
 
+    if eligibility_audit:
+        # Keep the original eligibility predicate unchanged. Count a mutually
+        # exclusive first failure using precisely the same inputs and cutoff.
+        reason = np.select(
+            [~valid, ~prefix, ~np.isfinite(adtv), adtv < 25e7,
+             ~(previous > 0), cl < 100, vol <= 0,
+             ~np.isfinite(features).all(axis=0)],
+            list(range(1, len(ELIGIBILITY_FAILURES))), default=0).astype("uint8")
+        if not np.array_equal(reason == 0, eligible):
+            raise ValueError("ELIGIBILITY_AUDIT_DIVERGENCE")
+        result["eligibility_failure"] = reason.ravel()
+
     if not opening_proxy:
         return result
     # Native first bar Open is a retrospective proxy for the 09:15 print.
@@ -97,6 +116,8 @@ def prepare(frame, symbol, dates, *, opening_proxy=False):
                           "price": np.where(np.isfinite(opening) & (opening > 0), opening, np.nan),
                           "eligible": open_ok, "previous_close": before,
                           "gap": opening_gap.astype("float32")})
+    if eligibility_audit:
+        proxy["eligibility_failure"] = np.uint8(255)  # Opening proxy is not a completed bar.
     # Only the gap is an opening feature; later candle features remain unknown.
     return pd.concat([result, proxy], ignore_index=True).sort_values(["day", "slot"]).reset_index(drop=True)
 
