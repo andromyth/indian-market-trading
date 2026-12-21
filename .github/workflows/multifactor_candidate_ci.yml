@@ -199,6 +199,7 @@ jobs:
           tests/test_market_session_guard.py
           tests/test_intraday_selection.py
           tests/test_intraday_selection_history_backfill.py
+          tests/test_intraday_selection_research.py
           tests/test_gdrive_auth_precedence.py
           tests/test_prediction_validation_scorecard.py
           tests/test_prediction_ledger_revisions.py
