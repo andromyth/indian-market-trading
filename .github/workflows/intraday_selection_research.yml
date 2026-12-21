@@ -16,7 +16,7 @@ concurrency:
 jobs:
   research:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
       GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
@@ -34,3 +34,6 @@ jobs:
       - run: python -m pytest -q tests/test_intraday_selection_research.py
       - name: Update independent archive research report
         run: python -u intraday_selection_research.py ${{ github.event_name == 'workflow_dispatch' && '--refresh' || '' }}
+      - run: python -m pytest -q tests/test_intraday_selection_horizon.py
+      - name: Update independent stock/time/horizon selector
+        run: python -u intraday_selection_horizon.py ${{ github.event_name == 'workflow_dispatch' && '--refresh' || '' }}

@@ -86,7 +86,8 @@ def outcomes(panel, leaders, *, settlement=None):
     """Never use a future quote to choose a candidate, size it or shorten a horizon."""
     grid = pd.DataFrame([(s, h, ENTRY[s], end) for (s, h), end in EXITS.items()],
                         columns=["slot", "minutes", "entry_slot", "exit_slot"])
-    trades = leaders.merge(grid, on="slot").sort_values(["slot", "rank", "minutes"])
+    keys = ["slot", "minutes"] if "minutes" in leaders else ["slot"]
+    trades = leaders.merge(grid, on=keys).sort_values(["slot", "rank", "minutes"])
     quotes = (panel if settlement is None else settlement).set_index(["symbol", "slot"]).price
 
     def lookup(slots):
