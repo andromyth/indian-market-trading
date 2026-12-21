@@ -197,6 +197,12 @@ def evaluate(trades, frozen, *, rotation_eligible=True):
                           "exit_quote": row.exit_quote,
                           "result": row.result, "net5": round(row.net5, 4) if np.isfinite(row.net5) else None,
                           "net10": round(row.net10, 4) if np.isfinite(row.net10) else None})
+    return {"cells": cells, "rotation": rotate(selected, rotation_eligible=rotation_eligible),
+            "rotation_eligible": rotation_eligible}
+
+
+def rotate(selected, *, rotation_eligible=True):
+    """Run the same fixed-capital single-account execution over a causal ranking."""
     rotation = {}
     for slip in (5, 10):
         fills = []
@@ -210,7 +216,7 @@ def evaluate(trades, frozen, *, rotation_eligible=True):
             if len(fills) == 2 or not np.isfinite(net) or net <= 0:
                 break
         rotation[str(slip)] = fills
-    return {"cells": cells, "rotation": rotation, "rotation_eligible": rotation_eligible}
+    return rotation
 
 
 def totals(rows, field):

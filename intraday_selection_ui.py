@@ -10,6 +10,7 @@ import intraday_session_timing as timing
 import intraday_selection_research as research
 import intraday_selection_horizon as horizon
 import intraday_selection_pooled as pooled
+import intraday_selection_net_diagnostics as netdiag
 from intraday_selection_audit import LATEST, POLICY, WINDOW, digest, encode
 from market_session_guard import IST, latest_auditable_nse_session
 from nse_trading_calendar import next_trading_day
@@ -487,6 +488,68 @@ def pooled_view(get_store, session, roster):
 
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def load_net_diagnostics(_store):
+    return json.loads(_download_bytes(_store, netdiag.LATEST) or b"{}")
+
+
+def net_diagnostics_view(get_store, session, roster):
+    st.subheader("Net-return diagnostics")
+    st.caption("Historical only · ₹25,000 · single position · 09:15–14:35 IST · exit by 15:10.")
+    if get_store is None:
+        st.info("Waiting for the first net-return diagnostics workflow.")
+        return
+    try:
+        report = load_net_diagnostics(get_store())
+        if not report:
+            st.info("Waiting for the first net-return diagnostics workflow.")
+            return
+        if (report["policy"] != netdiag.POLICY or report["action"] != "NO_TRADE"
+                or report["source"] != "ARCHIVED_OHLCV_NET_DIAGNOSTICS"
+                or report["conditional_profiles"] or len(roster) != 500
+                or report["roster_hash"] != digest(encode(roster))):
+            raise ValueError("NET_DIAGNOSTICS_REPORT_MISMATCH")
+        st.caption(f"Through {report['session']} · {report['evaluation_days']} evaluation sessions · "
+                   f"frozen baseline: {report['frozen_baseline_check']}")
+        if report["session"] != session.isoformat():
+            st.warning("Frozen historical report, not today's selection.")
+        if report["status"] != "RETROSPECTIVE_ONLY":
+            st.warning(f"{report['status']} · comparison is not verified.")
+        st.info("NO_TRADE · Neither raw nor calibrated research is a live signal.")
+        slip = st.selectbox("Round-trip slippage (bps)", ["10", "5"], key="netdiag_slip")
+        comparisons, blocks = [], []
+        for cohort, methods in report["comparison"].items():
+            for method, results in methods.items():
+                comparisons.append({"Cohort": cohort, "Method": method, **results["rotation"][slip]})
+                blocks.extend({"Method": method, **b} for b in results["blocks"])
+        st.markdown("#### Single-account comparisons")
+        st.dataframe(pd.DataFrame(comparisons), hide_index=True, width="stretch")
+        with st.expander("30-session consistency at 10 bps"):
+            st.dataframe(pd.DataFrame(blocks), hide_index=True, width="stretch")
+        st.markdown("#### Why calibration rejected groups")
+        variant = st.radio("Candidate rule", ["agreement", "net"], key="netdiag_variant", horizontal=True)
+        diag = report["diagnostics"][variant]
+        st.caption("Counts are group × prior-session cutoffs, not trades. Reasons can overlap "
+                   "within a stage; later gates are checked only if earlier gates pass.")
+        st.dataframe(pd.DataFrame([{"Reason or stage": k, "Count": v}
+                                   for k, v in diag["total"].items()]), hide_index=True, width="stretch")
+        with st.expander("Group-specific rejection counts"):
+            st.dataframe(pd.DataFrame(diag["by_group"]), hide_index=True, width="stretch")
+        with st.expander("Latest prior-window evidence"):
+            st.dataframe(pd.DataFrame(diag["latest_groups"]), hide_index=True, width="stretch")
+        st.markdown("#### 09:30–10:30 independent holding periods")
+        st.caption("Previously identified window; exploratory only. Each hold uses its own account.")
+        rows = [{"Cohort": cohort, "Hold (min)": r["minutes"], **r[slip]}
+                for cohort, variants in report["morning_grid"].items() for r in variants[variant]]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        with st.expander("Coverage and limitations"):
+            st.dataframe(pd.DataFrame(report["coverage"]), hide_index=True, width="stretch")
+            for limitation in report["limitations"]:
+                st.write("• " + limitation)
+    except (KeyError, ValueError, TypeError, AttributeError, OSError):
+        st.warning("Net-return diagnostics report unavailable or invalid. NO_TRADE.")
+
+
 def render(report, now, get_store=None):
     st.title("Intraday selection")
     st.caption("NSE cash  /  Session research  /  IST")
@@ -494,13 +557,16 @@ def render(report, now, get_store=None):
     session = latest_auditable_nse_session(now)
     target = next_trading_day(session)
     roster = authoritative_roster()
-    view = st.radio("View", ["Original forecast research", "Daily stock / time selector", "Pooled calibration research", "Archive research"],
+    view = st.radio("View", ["Original forecast research", "Daily stock / time selector", "Pooled calibration research", "Net-return diagnostics", "Archive research"],
                     key="selection_view")
     if view == "Daily stock / time selector":
         selector_view(get_store, session, roster)
         return
     if view == "Pooled calibration research":
         pooled_view(get_store, session, roster)
+        return
+    if view == "Net-return diagnostics":
+        net_diagnostics_view(get_store, session, roster)
         return
     if view == "Archive research":
         research_view(get_store, session, roster)

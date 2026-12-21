@@ -79,7 +79,7 @@ def training_rows(trades, date, band):
     return means.reset_index()[DAILY]
 
 
-def profiles(history, decision_date):
+def profiles(history, decision_date, *, diagnostics=None):
     """Equal weight per prior *session*, not per correlated stock or five-minute row."""
     if any(d >= decision_date for d in history):
         raise ValueError("NON_CAUSAL_POOLED_HISTORY")
@@ -101,27 +101,56 @@ def profiles(history, decision_date):
         settled = int(g.settled.sum())
         symbols = len({s for names in g.symbols for s in names})
         filled = int(g.leader_filled.sum())
-        if (n < MIN_GROUP_DAYS or settled < MIN_SYMBOL_DAYS or symbols < MIN_SYMBOLS
-                or filled < MIN_LEADER_FILLS or g.unresolved.sum() or g["mean"].isna().any()
-                or g.leader.isna().any()):
+        # Log all support failures, then the parent and economics stages only
+        # when reached. Diagnostics never loosen a guard or affect selection.
+        reasons = [reason for reason, failed in (
+            ("MIN_DATES", n < MIN_GROUP_DAYS),
+            ("MIN_SYMBOL_DAYS", settled < MIN_SYMBOL_DAYS),
+            ("MIN_SYMBOLS", symbols < MIN_SYMBOLS),
+            ("MIN_LEADER_FILLS", filled < MIN_LEADER_FILLS),
+            ("UNRESOLVED_GROUP", bool(g.unresolved.sum())),
+            ("MISSING_GROUP_MEAN", bool(g["mean"].isna().any())),
+            ("MISSING_LEADER", bool(g.leader.isna().any())),
+        ) if failed]
+        evidence = {**dict(zip(GROUP, key)), "minutes": int(key[3]),
+                    "days": int(n), "symbol_days": settled, "symbols": symbols,
+                    "leader_fills": filled, "unresolved": int(g.unresolved.sum()),
+                    "rejected": int(g.rejected.sum())}
+        def record(stage, failures, metrics=None):
+            if diagnostics is not None:
+                diagnostics.append({**evidence, **(metrics or {}), "stage": stage,
+                                    "reasons": failures})
+        if reasons:
+            record("SUPPORT", reasons)
             continue
         mu = float(g["mean"].mean())
         std = float(g["mean"].std(ddof=1))
         lower = mu - 1.96 * std / np.sqrt(n)
         parent_row = parent.loc[key[:-1]]
-        if parent_row.unresolved or not np.isfinite(parent_row["mean"]):
+        reasons = [reason for reason, failed in (
+            ("UNRESOLVED_PARENT", bool(parent_row.unresolved)),
+            ("MISSING_PARENT_MEAN", not np.isfinite(parent_row["mean"])),
+        ) if failed]
+        if reasons:
+            record("PARENT", reasons)
             continue
         broad = float(parent_row["mean"])
         score = (n * mu + timing.PRIOR * broad) / (n + timing.PRIOR)
         leader = float(g.leader.mean())
-        # Require positive first-leader evidence as well as pooled group evidence.
-        if lower > 0 and score > 0 and leader > 0:
+        reasons = [reason for reason, passed in (
+            ("NONPOSITIVE_LOWER", lower > 0),
+            ("NONPOSITIVE_SHRUNK_SCORE", score > 0),
+            ("NONPOSITIVE_FIRST_LEADER", leader > 0),
+        ) if not passed]
+        metrics = {"mean": mu, "lower": float(lower), "parent_mean": broad,
+                   "leader_mean": leader, "score": score}
+        record("ECONOMICS" if reasons else "PASSED", reasons,
+               {k: round(v, 5) if np.isfinite(v) else None for k, v in metrics.items()})
+        if not reasons:
             out.append({**dict(zip(GROUP, key)), "minutes": int(key[3]),
                         "days": int(n), "symbol_days": settled,
                         "symbols": symbols, "leader_fills": filled,
-                        "mean": round(mu, 5), "lower": round(float(lower), 5),
-                        "parent_mean": round(broad, 5), "leader_mean": round(leader, 5),
-                        "score": round(score, 5)})
+                        **{k: round(v, 5) for k, v in metrics.items()}})
     return sorted(out, key=lambda r: (-r["score"], r["period"], r["minutes"], r["side"], r["regime"]))
 
 
