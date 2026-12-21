@@ -26,11 +26,11 @@ The existing worker adds `selection_research` to each current prediction manifes
 - Size whole shares using 99.5% of ₹25,000 at the decision quote. Enter at the next five-minute observation. Reject an entry above 99.8% of capital. Hold for exactly 5, 10, 15, 20, 25, 30 or 60 minutes after entry. Only 449 slot and duration combinations fit before or at 15:10. Apply the same estimated charges as the benchmark. Missing quotes never trigger a substitute trade or a shorter hold.
 - For each symbol, side, decision window, model version and duration, take the first ranked observation each day. Use up to 30 prior sessions with at least ten distinct qualifying dates and complete outcomes. Shrink 10-bps net returns toward their group's pooled mean with 20 prior observations. Require a positive estimate and a positive lower descriptive bound of mean minus 1.96 standard errors. The next-session list is conditional on renewed top-five membership and a matching version and direction. These are exploratory comparisons across many hypotheses.
 - The raw and calibrated tables simulate one independent first attempt per cell per day. The calibrated table uses only the previous profile. The rotation simulation shares one ₹25,000 budget, takes the first qualifying decision ordered by estimated return, rank and shortest duration, and allows one further attempt in a different symbol after a net win. The two slippage scenarios are evaluated independently. A missing outcome suppresses totals. Summaries retain up to 150 consecutive sessions.
-- The timing history is stored in a separate checksummed gzip file. On initial use, the job can reuse up to 29 complete consecutive audited daily partitions. Older panels without a previous close contribute only to later windows. Compact 11:30 history never seeds the timing experiment. Missing benchmark inputs in an otherwise complete panel suspend the benchmark independently. A late or repaired 15:30 quote cannot settle a forecast. If all close labels fail, the timing study can still use timely pre-close forecasts with independent intraday exits. The benchmark and Brier score remain unavailable. Missing source files and days without any usable forecasts block the report.
+- The timing history is stored in a separate checksummed gzip file. On initial use, the job can reuse up to 29 complete consecutive audited daily partitions. Older panels without a previous close contribute only to later windows. Compact 11:30 history never seeds the timing experiment. Missing benchmark inputs in an otherwise complete panel suspend the benchmark independently. Late quote observations cannot settle forecasts. A checksum-verified archive repair containing an exact 15:30 bar may settle the historical forecast label only; its price is never used for live rankings or simulated fills. If all close labels fail, the timing study can still use timely pre-close forecasts with independent intraday exits. The benchmark and Brier score remain unavailable. Missing source files and days without any usable forecasts block the report.
 
 ## Fixed 11:30 benchmark
 
-The 15:30 forecast is scored against the 15:30 quote for Brier score and hourly reliability. The economic experiment separately tests a fixed 11:30 signal with 11:35 and 15:10 snapshot prices. This is a new fixed-clock test. It does not reproduce the earlier dynamic MIS rotation or use the rejected historical winner list.
+The 15:30 forecast is scored against the verified 15:30 quote or exact archived bar close (with source counts reported) for Brier score and hourly reliability. The economic experiment separately tests a fixed 11:30 signal with 11:35 and 15:10 snapshot prices. This is a new fixed-clock test. It does not reproduce the earlier dynamic MIS rotation or use the rejected historical winner list.
 
 1. Require a price from ₹100 to the ₹25,000 cash limit less a 0.2% reserve. Use cumulative volume times current price of at least ₹25 crore as an intraday liquidity proxy. Require probability direction and expected return to agree. A neutral forecast is skipped. Use one whole-share position without leverage, at most once per session.
 2. Estimate net rupees from the prior ProZero research assumptions. Subtract 0.025% of sell value, 0.003% of buy value, and 1.18 times (0.00317% of combined value plus ₹0.02), then 5 or 10 bps of entry value. Subscription, forced exit, rounding and actual fills are unverified. Missing outcomes stay unresolved.
@@ -61,8 +61,28 @@ bars without per-row provenance and is not proof of an executable fill; these
 outcomes are never added to the primary calibration. Each date, exclusions,
 source file fingerprints, coverage and the separate sensitivity results are
 recorded in an immutable research JSON. The previous report is preserved.
-Publication updates only timing research within the same verified report
-before the next open, under the existing pipeline concurrency group. It retains
-the benchmark status and NO_TRADE. The checksum-verified timing state then
+Publication updates timing research within the same verified report
+before the next open, under the existing pipeline concurrency group. An unavailable
+benchmark may be rebuilt from verified close labels and usable historical dates;
+NO_TRADE is retained. Existing settled benchmarks are left unchanged. The checksum-verified timing state then
 rolls into the next session's normal report. A non-publishing run can use
 `python backfill_intraday_selection.py` with configured Drive credentials.
+
+### Closing snapshot reliability and historical settlement
+
+The 15:30 tick prioritizes universe capture over model prefetch, watchlist inference
+and ledger hydration. The existing 15:32 finalizer may retry a missing close within
+the configured slot grace, but must preserve a stored canonical close. After that
+window, missing closes remain missing as live quotes. No new scheduler or retrain
+job is required; deploying the worker change requires a separate reviewed release.
+
+An archive repair is accepted as a closing **label only** when the unique canonical
+manifest is stored, matches the exact 15:30 slot, roster size and row count, and its
+SHA-256 matches the parquet bytes. Each eligible row needs the exact archive source,
+timestamp basis, UTC/IST close stamp, PASS status and positive finite price.
+Missing or ambiguous provenance remains unresolved. Replaying the existing 30
+sessions in `selection_history` can repair an unavailable benchmark and seed only
+usable historical benchmark dates. It preserves the original report and maintains
+the 30-session timing history separately. The coverage view reports exact model
+version support and the maximum settled dates per profile; no model versions are
+combined merely to reach the ten-date threshold.

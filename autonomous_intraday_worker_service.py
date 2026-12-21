@@ -995,8 +995,12 @@ def _prepare_all_nse_history_before_capture(
     stamp = pd.Timestamp.now(tz=IST) if now is None else pd.Timestamp(now)
     stamp = stamp.tz_localize(IST) if stamp.tzinfo is None else stamp.tz_convert(IST)
     minute = stamp.floor("min")
+    slot = all_nse_capture_slot(minute)
+    if slot is not None and not _is_prediction_eligible_slot(slot):
+        return {"status": "NOT_SCHEDULED", "minute": minute.isoformat(),
+                "reason": "Closing quote has no forward target; prioritize close capture."}
     ALL_NSE_MINUTE_PREDICTOR.start()
-    if all_nse_capture_slot(minute) is None:
+    if slot is None:
         return {"status": "NOT_SCHEDULED", "minute": minute.isoformat()}
     try:
         result = ALL_NSE_MINUTE_PREDICTOR._schedule_current_session_history_refresh(minute)

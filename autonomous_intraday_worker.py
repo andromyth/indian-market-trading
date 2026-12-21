@@ -1719,6 +1719,91 @@ class AutonomousIntradayWorker:
                 errors.append({"symbol": sym, "error": f"{type(exc).__name__}: {exc}"})
         return {"status": "OK" if not errors else "PARTIAL", "symbols_updated": updated, "errors": errors}
 
+    def _capture_universe(self, capture_slot: pd.Timestamp, prediction_snapshots=None) -> dict[str, Any]:
+        """Collect and persist the scheduled universe without depending on watchlist inference."""
+        try:
+            if ALL_NSE_CAPTURE_WORKERS > 1:
+                # One coordinated process: parallel shard collectors share
+                # the in-process INDstocks gate, then one explicit assembly
+                # validates all shards before publishing the canonical file.
+                from all_universe_minute_capture import (
+                    capture_all_universe_minute_snapshot_sharded,
+                )
+
+                all_universe_capture = capture_all_universe_minute_snapshot_sharded(
+                    now=capture_slot,
+                    worker_root=self.root,
+                    daily_ledger=self.daily_ledger,
+                    prediction_snapshots=prediction_snapshots,
+                    worker_count=ALL_NSE_CAPTURE_WORKERS,
+                )
+            else:
+                from all_universe_minute_capture import (
+                    capture_all_universe_minute_snapshot,
+                )
+
+                all_universe_capture = capture_all_universe_minute_snapshot(
+                    now=capture_slot,
+                    worker_root=self.root,
+                    daily_ledger=self.daily_ledger,
+                    prediction_snapshots=prediction_snapshots,
+                )
+            if (
+                all_universe_capture.get("status") not in {"OK", "STORED", "PARTIAL"}
+                and all_universe_capture.get("snapshot_persisted") is not True
+            ):
+                _log(
+                    "all_universe_minute_capture_degraded",
+                    minute=capture_slot.isoformat(),
+                    capture_slot=pd.Timestamp(capture_slot).isoformat(),
+                    capture_status=all_universe_capture.get("status"),
+                    shard_count_completed=all_universe_capture.get("shard_count_completed"),
+                    shard_count_expected=all_universe_capture.get("shard_count_expected"),
+                    expected_symbol_count=all_universe_capture.get("expected_symbol_count"),
+                    quoted_symbol_count=all_universe_capture.get("quoted_symbol_count"),
+                    missing_quote_count=all_universe_capture.get("missing_quote_count"),
+                    snapshot_drive_path=all_universe_capture.get("snapshot_drive_path"),
+                    error=all_universe_capture.get("error"),
+                )
+        except Exception as exc:
+            capture_error = f"{type(exc).__name__}: {exc}"
+            all_universe_capture = {
+                "status": "ERROR",
+                "error": capture_error,
+                "cycle_minute_ist": capture_slot.isoformat(),
+            }
+            _log(
+                "all_universe_minute_capture_failed",
+                minute=capture_slot.isoformat(),
+                error=capture_error,
+            )
+        return all_universe_capture
+
+    def _capture_close_if_needed(self, slot: pd.Timestamp) -> dict[str, Any]:
+        """Retry the closing quote only while its five-minute bucket is current.
+
+        A valid stored close must not be overwritten by a later finalizer, even
+        when it is served by a cold process. Archived repairs are kept intact.
+        """
+        from all_universe_snapshot_assembly import canonical_artifact_names, read_canonical_manifest, _find_remote
+        from persistent_store import GoogleDriveStore
+
+        try:
+            store = GoogleDriveStore()
+            manifest = read_canonical_manifest(store, slot, self.root)
+            if (manifest and manifest.get("status") == "STORED"
+                    and manifest.get("snapshot_persisted") is True
+                    and int(manifest.get("quoted_symbol_count") or 0) > 0
+                    and pd.Timestamp(manifest.get("cycle_minute_ist")) == slot
+                    and _find_remote(store, canonical_artifact_names(slot)["snapshot_remote"])):
+                return manifest
+        except Exception as exc:
+            # Do not overwrite a potentially valid close when the read failed.
+            return {"status": "ERROR", "cycle_minute_ist": slot.isoformat(),
+                    "error": f"Close existence check failed: {type(exc).__name__}: {exc}"}
+        # The close does not need forward predictions or the news watchlist.
+        return self._capture_universe(slot)
+
     def tick_once(self, now_value: datetime | None = None) -> dict[str, Any]:
         """Execute one prediction cycle for the persistent Cloud Run service.
 
@@ -1755,6 +1840,10 @@ class AutonomousIntradayWorker:
                 self.last_tick_key = None
 
         self._ensure_paths(now)
+        capture_slot = all_nse_capture_slot(now, ALL_NSE_CAPTURE_GRACE_MINUTES)
+        close_capture = None
+        if capture_slot is not None and capture_slot.time() == CLOSE:
+            close_capture = self._capture_close_if_needed(capture_slot)
         session_tick_end = (
             datetime.combine(now_dt.date(), CLOSE) + timedelta(minutes=2)
         ).time()
@@ -1800,12 +1889,14 @@ class AutonomousIntradayWorker:
                 "at_ist": now_dt.isoformat(),
                 "nse_trading_day": is_nse_trading_day(now_dt.date()),
                 "close_bar_finalize": close_bar_finalize,
+                **({"all_universe_capture": close_capture} if close_capture is not None else {}),
                 "run_status": self.run_status,
             }
 
         slot_key = now.floor("5min").isoformat()
         if self.last_tick_key == slot_key:
-            return {"status": "DUPLICATE_MINUTE_SKIPPED", "minute": slot_key}
+            return {"status": "DUPLICATE_MINUTE_SKIPPED", "minute": slot_key,
+                    **({"all_universe_capture": close_capture} if close_capture is not None else {})}
 
         try:
             self._hydrate_daily_ledger()
@@ -1813,7 +1904,8 @@ class AutonomousIntradayWorker:
             error = f"{type(exc).__name__}: {exc}"
             self.run_status = "PERSISTENCE_ERROR"
             _log("daily_prediction_ledger_hydration_failed", minute=slot_key, error=error)
-            return {"status": "PERSISTENCE_ERROR", "minute": slot_key, "error": error}
+            return {"status": "PERSISTENCE_ERROR", "minute": slot_key, "error": error,
+                    **({"all_universe_capture": close_capture} if close_capture is not None else {})}
 
         self.last_tick_key = slot_key
         self.run_status = "RUNNING"
@@ -1838,7 +1930,6 @@ class AutonomousIntradayWorker:
         finally:
             self._tick_now_override = None
 
-        capture_slot = all_nse_capture_slot(now, ALL_NSE_CAPTURE_GRACE_MINUTES)
         # Save the compact prediction + contemporaneous actual-price snapshot on
         # every scheduled worker tick. The larger bars and append-only daily
         # ledger remain batched to control Drive writes.
@@ -1866,63 +1957,10 @@ class AutonomousIntradayWorker:
         # All quote-observation timestamps remain the actual collection times.
         # A tick that arrives a few minutes late still fills its anchor slot.
         if capture_slot is not None:
-            try:
-                if ALL_NSE_CAPTURE_WORKERS > 1:
-                    # One coordinated process: parallel shard collectors share
-                    # the in-process INDstocks gate, then one explicit assembly
-                    # validates all shards before publishing the canonical file.
-                    from all_universe_minute_capture import (
-                        capture_all_universe_minute_snapshot_sharded,
-                    )
-
-                    all_universe_capture = capture_all_universe_minute_snapshot_sharded(
-                        now=capture_slot,
-                        worker_root=self.root,
-                        daily_ledger=self.daily_ledger,
-                        prediction_snapshots=self.last_minute_snapshot_rows,
-                        worker_count=ALL_NSE_CAPTURE_WORKERS,
-                    )
-                else:
-                    from all_universe_minute_capture import (
-                        capture_all_universe_minute_snapshot,
-                    )
-
-                    all_universe_capture = capture_all_universe_minute_snapshot(
-                        now=capture_slot,
-                        worker_root=self.root,
-                        daily_ledger=self.daily_ledger,
-                        prediction_snapshots=self.last_minute_snapshot_rows,
-                    )
-                result["all_universe_capture"] = all_universe_capture
-                if (
-                    all_universe_capture.get("status") not in {"OK", "STORED", "PARTIAL"}
-                    and all_universe_capture.get("snapshot_persisted") is not True
-                ):
-                    _log(
-                        "all_universe_minute_capture_degraded",
-                        minute=slot_key,
-                        capture_slot=pd.Timestamp(capture_slot).isoformat(),
-                        capture_status=all_universe_capture.get("status"),
-                        shard_count_completed=all_universe_capture.get("shard_count_completed"),
-                        shard_count_expected=all_universe_capture.get("shard_count_expected"),
-                        expected_symbol_count=all_universe_capture.get("expected_symbol_count"),
-                        quoted_symbol_count=all_universe_capture.get("quoted_symbol_count"),
-                        missing_quote_count=all_universe_capture.get("missing_quote_count"),
-                        snapshot_drive_path=all_universe_capture.get("snapshot_drive_path"),
-                        error=all_universe_capture.get("error"),
-                    )
-            except Exception as exc:
-                capture_error = f"{type(exc).__name__}: {exc}"
-                result["all_universe_capture"] = {
-                    "status": "ERROR",
-                    "error": capture_error,
-                    "cycle_minute_ist": slot_key,
-                }
-                _log(
-                    "all_universe_minute_capture_failed",
-                    minute=slot_key,
-                    error=capture_error,
-                )
+            result["all_universe_capture"] = (
+                close_capture if close_capture is not None else
+                self._capture_universe(capture_slot, self.last_minute_snapshot_rows)
+            )
         else:
             result["all_universe_capture"] = {
                 "status": "NOT_SCHEDULED",

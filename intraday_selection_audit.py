@@ -20,6 +20,7 @@ from prediction_universe import PREDICTIONS_ROOT, SNAPSHOT_ROOT, _download_bytes
 
 ROOT = "production_data/intraday_selection"
 LATEST = f"{ROOT}/latest.json"
+ARCHIVE_CLOSE_SOURCE = "NSE_5M_ARCHIVE_REPAIR"
 COLS = ["prediction_status", "trained_for_symbol", "data_limited", "decision_bar_ist",
         "target_timestamp", "prediction_horizon", "model_version", "model_serving_mode",
         "reference_price_source", "reference_price", "probability_up_session_close",
@@ -54,7 +55,7 @@ def audit_slot(slot, roster, snapshot, prediction, on_time=True):
     observed = stamp(s.quote_observed_at_ist)
     fresh = observed.ge(slot) & observed.lt(slot + timedelta(minutes=5))
     price = pd.to_numeric(s.actual_observed_price, errors="coerce")
-    repair = s.get("quote_source", pd.Series("", index=s.index)).eq("NSE_5M_ARCHIVE_REPAIR").fillna(False)
+    repair = s.get("quote_source", pd.Series("", index=s.index)).eq(ARCHIVE_CLOSE_SOURCE).fillna(False)
     usable = fresh & ~repair & s.quote_status.eq("PASS") & price.gt(0) & np.isfinite(price)
     out = pd.DataFrame({"slot": slot.strftime("%H%M"), "price": price.where(usable),
                         "volume": pd.to_numeric(s.day_volume, errors="coerce")}, index=s.index)
@@ -93,11 +94,53 @@ def audit_slot(slot, roster, snapshot, prediction, on_time=True):
     return out.reset_index()
 
 
+def verified_archive_close(slot, roster, snapshot, manifest, snapshot_bytes):
+    """Exact archive bar as an outcome label only; never an executable quote."""
+    if (slot.strftime("%H%M") != "1530" or not isinstance(manifest, dict)
+            or manifest.get("status") != "STORED"
+            or manifest.get("snapshot_persisted") is not True
+            or manifest.get("archive_repair") is not True
+            or manifest.get("source") != ARCHIVE_CLOSE_SOURCE
+            or manifest.get("assembly_mode") != "ARCHIVE_REPAIR"
+            or stamp(manifest.get("cycle_minute_ist")) != slot
+            or manifest.get("snapshot_sha256") != digest(snapshot_bytes)
+            or manifest.get("row_count") != len(snapshot)
+            or manifest.get("expected_symbol_count") != len(roster)):
+        return pd.Series(dtype=float)
+    required = {"quote_source", "quote_timestamp_basis", "quote_freshness_status",
+                "quote_observed_at_utc", "quote_observed_at_ist", "quote_status",
+                "actual_observed_price"}
+    if not required.issubset(snapshot):
+        return pd.Series(dtype=float)
+    s = aligned(snapshot, roster, "cycle_minute_ist", slot)
+    price = pd.to_numeric(s.actual_observed_price, errors="coerce")
+    eligible = (s.quote_source.eq(ARCHIVE_CLOSE_SOURCE)
+                & s.quote_timestamp_basis.eq("exchange_5m_bar_close_from_archive")
+                & s.quote_freshness_status.eq("ARCHIVE_CRON_REPAIR")
+                & stamp(s.quote_observed_at_ist).eq(slot)
+                & stamp(s.quote_observed_at_utc).eq(slot)
+                & s.quote_status.eq("PASS") & price.gt(0) & np.isfinite(price))
+    return price.where(eligible).dropna()
+
+
+def attach_close_label(frame, slot, roster, snapshot, manifest, snapshot_bytes):
+    labels = verified_archive_close(slot, roster, snapshot, manifest, snapshot_bytes)
+    if not labels.empty:
+        frame["archived_close"] = frame.symbol.map(labels)
+    return frame
+
+
 def reconcile(frames):
     panel = pd.concat(frames, ignore_index=True)
     close = panel.slot.eq("1530")
-    labels = panel.loc[close].set_index("symbol").price
+    closing = panel.loc[close].set_index("symbol")
+    live = closing.price
+    archive = closing.get("archived_close", pd.Series(np.nan, index=closing.index))
+    labels = live.combine_first(archive)
+    sources = pd.Series(np.select([live.notna(), archive.notna()],
+                                 ["LIVE_QUOTE", "ARCHIVE_BAR"], "MISSING"), index=closing.index)
     panel["close"] = panel.symbol.map(labels)
+    panel["close_source"] = panel.symbol.map(sources).fillna("MISSING")
     panel.loc[panel.reason.eq("OK") & panel.close.isna(), "reason"] = "MISSING_CLOSE"
     panel["valid"] = panel.reason.eq("OK")
     if panel.loc[panel.reason.isin(["OK", "MISSING_CLOSE"]), "forecast_key"].duplicated().any():
@@ -118,7 +161,9 @@ def diagnostics(panel):
     valid["period"] = valid.slot.str[:2] + ":00"
     bins = valid.groupby(["period", "band"]).agg(
         forecasts=("p", "size"), predicted=("p", "mean"), observed=("up", "mean"))
+    close_sources = panel.loc[panel.slot.eq("1530"), "close_source"].value_counts().to_dict() if "close_source" in panel else {}
     return {"coverage": coverage.reset_index().to_dict("records"),
+            "close_sources": close_sources,
             "reasons": forecast.reason.value_counts().to_dict(),
             "modes": sorted(forecast["mode"].dropna().unique()),
             "models": sorted(forecast.loc[forecast.reason.isin(["OK", "MISSING_CLOSE"]), "model_version"].unique()),
@@ -132,8 +177,15 @@ def inventory(store, day):
     results, missing = {}, []
     for root, prefix, times in [(SNAPSHOT_ROOT, "snapshot", slots(day)),
                                 (PREDICTIONS_ROOT, "predictions", slots(day)[:-1])]:
-        folder = _find_remote(store, f"{root}/{day:%Y/%m/%d}")
-        files = store.list_folder(folder["id"]) if folder else []
+        month = _find_remote(store, f"{root}/{day:%Y/%m}")
+        folders = [f for f in store.list_folder(month["id"])
+                   if f["name"] == f"{day:%d}" and f.get("mimeType") == "application/vnd.google-apps.folder"] if month else []
+        files = list({f["id"]: f for folder in folders for f in store.list_folder(folder["id"])}.values())
+        if prefix == "snapshot":
+            name = f"manifest_{day:%Y%m%d}_1530.json"
+            matches = [f for f in files if f["name"] == name]
+            if len(matches) == 1:
+                results[name] = matches[0]
         for t in times:
             name = f"{prefix}_{t:%Y%m%d_%H%M}.parquet"
             matches = [f for f in files if f["name"] == name]
@@ -167,10 +219,22 @@ def read_panel(store, day, roster, files, *, compact=False):
                 pred = None
             timely = all(t <= stamp(item.get("modifiedTime")) < t + timedelta(minutes=5)
                          for item in (snap, pred) if item)
-            frame = audit_slot(t, roster, read(snap), read(pred) if pred else None, timely)
+            snapshot = read(snap)
+            frame = audit_slot(t, roster, snapshot, read(pred) if pred else None, timely)
             if not t <= stamp(snap.get("modifiedTime")) < t + timedelta(minutes=5):
                 frame["price"] = np.nan
                 frame["quote"] = "LATE_OR_REPAIRED"
+            if t.strftime("%H%M") == "1530":
+                manifest_item = files.get(f"manifest_{t:%Y%m%d_%H%M}.json")
+                if manifest_item and stamp(snap.get("modifiedTime")) >= t and stamp(manifest_item.get("modifiedTime")) >= t:
+                    path = Path(tmp) / manifest_item["name"]
+                    _download(store, manifest_item["id"], path)
+                    try:
+                        manifest = json.loads(path.read_bytes())
+                    except ValueError:
+                        manifest = {}
+                    attach_close_label(frame, t, roster, snapshot, manifest,
+                                       (Path(tmp) / snap["name"]).read_bytes())
             frames.append(frame)
     return reconcile(frames)
 
@@ -226,7 +290,10 @@ def build(day, panel, previous, history):
     session = day.isoformat()
     outcome = settle(previous, today, session)
     history = {**history, session: records(today)}
-    history = {d: history[d] for d in sorted(history)[-WINDOW:]}
+    cutoff = day
+    for _ in range(WINDOW - 1):
+        cutoff = previous_trading_day(cutoff)
+    history = {d: history[d] for d in sorted(history) if cutoff.isoformat() <= d <= session}
     chosen, pooled = rank(history, today)
     evaluation = previous["evaluation"] if previous else []
     if outcome:
@@ -320,7 +387,7 @@ def publish(store, now):
         try:
             validate_benchmark(panel)
         except ValueError as error:
-            # Intraday holding periods have their own exits. A repaired close
+            # Intraday holding periods have their own exits. An unverified close
             # is never a label, and an absent control is never a zero-return day.
             if not (panel.slot.isin(timing.PERIOD) & panel.reason.isin(["OK", "MISSING_CLOSE"])).any():
                 raise
