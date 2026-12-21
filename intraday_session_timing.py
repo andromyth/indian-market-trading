@@ -46,7 +46,7 @@ def ranks(panel):
     forecast = (rows.reason.isin(["OK", "MISSING_CLOSE"])
                 & ((rows.p - .5) * rows.expected > 0))
     edge = gap.where(early, rows.expected.where(forecast))
-    elapsed = rows.slot.map(minute) - minute("0915")
+    elapsed = rows.slot.map(minute).astype(float) - minute("0915")
     liquid = (np.isfinite(rows.volume) & rows.volume.gt(0)
               & (rows.volume * rows.price >= 25e7 * elapsed / 375))
     rows["model_version"] = rows.model_version.where(~early, OPENING)
