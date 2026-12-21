@@ -1889,3 +1889,64 @@ def test_run_for_capture_hoists_thresholds_batches_inference_and_reuses_market_f
     assert counts["latest_features"] == 3
     assert counts["batch_proba"] == 1
     assert counts["batch_reg"] == 1
+
+
+def test_hourly_opening_recovery_reuses_requests_and_archives_older_bars(tmp_path, monkeypatch):
+    import indstocks_client
+
+    predictor = capture.AllNSEMinutePredictor(tmp_path)
+    minute = pd.Timestamp("2026-12-18 11:00", tz=IST)
+    opening = minute.normalize() + pd.Timedelta(hours=9, minutes=20)
+    predictor._seed_ready = predictor._seed_complete = True
+    predictor._codes = {"AAA": "NSE_100", "BBB": "NSE_101"}
+    predictor._nifty_code = None
+    monkeypatch.setattr(capture, "HISTORY_BATCH_SIZE", 1)
+    monkeypatch.setattr(predictor, "_reserve_history_request_slot", lambda: None)
+    monkeypatch.setattr(predictor, "_fetch_yahoo_nifty_history", lambda _: pd.DataFrame())
+    predictor._history = {
+        "AAA": pd.DataFrame({"Open": 100., "High": 101., "Low": 99.,
+                             "Close": 100., "Volume": 10.},
+                            index=pd.DatetimeIndex([opening + pd.Timedelta(minutes=5),
+                                                    minute - pd.Timedelta(minutes=5)])),
+        "BBB": pd.DataFrame({"Open": 100., "High": 101., "Low": 99.,
+                             "Close": 100., "Volume": 10.},
+                            index=pd.DatetimeIndex([opening])),
+    }
+    calls, archived = [], {}
+
+    def persist(frames, sources, cutoff):
+        archived.update(frames)
+        return {"status": "OK"}
+
+    monkeypatch.setattr(predictor, "_persist_history_archive", persist)
+
+    def request(method, path, *, params):
+        calls.append(params)
+        code = params["scrip-codes"]
+        start = pd.Timestamp(params["start_time"], unit="ms", tz="UTC").tz_convert(IST)
+        end = pd.Timestamp(params["end_time"], unit="ms", tz="UTC").tz_convert(IST)
+        stamps = [end]
+        if start <= opening - pd.Timedelta(minutes=5):
+            stamps.append(opening)
+        # Provider stamps at bar start; parser converts to completed close.
+        candles = [{"ts": int((t - pd.Timedelta(minutes=5)).timestamp()),
+                    "o": 100, "h": 101, "l": 99, "c": 100, "v": 10} for t in stamps]
+        class Response:
+            def json(self):
+                return {"success": True, "data": {code: {"candles": candles}}}
+        return Response()
+
+    monkeypatch.setattr(indstocks_client, "_request", request)
+    summary = predictor._refresh_current_session_history(minute)
+    assert len(calls) == 2 and summary["opening_recovery_symbols"] == 1
+    starts = {c["scrip-codes"]: pd.Timestamp(c["start_time"], unit="ms", tz="UTC").tz_convert(IST)
+              for c in calls}
+    assert starts["NSE_100"].strftime("%H:%M") == "09:15"
+    assert starts["NSE_101"].strftime("%H:%M") == "09:30"
+    assert opening in predictor._history["AAA"].index and opening in archived["AAA"].index
+    assert opening not in archived["BBB"].index
+    calls.clear()
+    assert predictor._refresh_current_session_history(minute + pd.Timedelta(minutes=5))["opening_recovery_symbols"] == 0
+    assert len(calls) == 2
+    assert all(pd.Timestamp(c["start_time"], unit="ms", tz="UTC").tz_convert(IST).strftime("%H:%M") == "09:35"
+               for c in calls)

@@ -1,4 +1,5 @@
 """Read-only Streamlit view of the last verified after-hours report."""
+import gzip
 import json
 from datetime import datetime
 
@@ -14,7 +15,20 @@ from prediction_universe import PREDICTIONS_ROOT, _download_bytes, authoritative
 
 @st.cache_data(ttl=120, show_spinner=False)
 def load_report(_store):
-    return json.loads(_download_bytes(_store, LATEST) or b"{}")
+    report = json.loads(_download_bytes(_store, LATEST) or b"{}")
+    study = report.get("timing", {})
+    # Existing reports predate per-cell diagnostics. A checksummed saved state
+    # can still identify dates, without modifying or re-running the replay.
+    if study.get("state_path") and "unresolved_details" not in study:
+        try:
+            payload = _download_bytes(_store, study["state_path"])
+            if payload and digest(payload) == study.get("state_hash"):
+                state = json.loads(gzip.decompress(payload))
+                if state["through"] == report["session"] and state["roster_hash"] == report["roster_hash"]:
+                    study["unresolved_details"] = timing.summary(state["days"])["unresolved_details"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # Historical details are optional; primary report remains intact.
+    return report
 
 
 def comparison(days):
@@ -106,6 +120,10 @@ def timing_view(report):
     if "usable_history_days" in study:
         st.caption(f"{study['usable_history_days']} sessions with usable ranked observations in the history. "
                    f"{study.get('rotation_eligible_sessions', study['sessions'])} sessions had a complete decision sequence for rotation.")
+    support = study.get("calibration_support") or study.get("backfill", {}).get("calibration_support")
+    if support:
+        st.caption(f"Most observed dates for an exact profile: {support['max_settled_dates_per_profile']} / "
+                   f"{support['minimum_dates']} required. Model versions are not pooled.")
     if study.get("backfill"):
         details = study["backfill"]
         with st.expander("Historical replay coverage"):
@@ -117,12 +135,9 @@ def timing_view(report):
             if "settled_forecasts" in details:
                 st.caption(f"{details['settled_forecasts']:,} settled forecasts across the replay, including "
                            f"{details['verified_archive_close_sessions']} sessions with verified archive close labels.")
-            support = details.get("calibration_support", {})
-            if support:
-                st.caption(f"Maximum settled dates per exact profile: {support['max_settled_dates_per_profile']} / "
-                           f"{support['minimum_dates']} required. Model versions are not pooled.")
-                st.dataframe(pd.DataFrame(support["model_version_days"].items(), columns=["Model version", "Dates"]),
-                             hide_index=True, width="stretch")
+            if details.get("benchmark_coverage"):
+                st.markdown("**11:30 benchmark by date**")
+                st.dataframe(pd.DataFrame(details["benchmark_coverage"]), hide_index=True, width="stretch")
             if details.get("audit_path"):
                 st.caption("Drive audit: " + details["audit_path"])
     method = st.radio("Selection rule", ["Raw ranking", "Calibrated"], horizontal=True)
@@ -139,13 +154,31 @@ def timing_view(report):
             item = entries[start, h]
             value = item[field]
             if field in ("net", "drawdown"):
-                value = "Pending" if value is None else f"{value:,.2f}" if item["trades"] else "—"
+                value = (f"Pending ({item['unresolved']} unresolved)" if value is None
+                         else f"{value:,.2f} ({item['trades']} trades)" if item["trades"] else "—")
             row[f"{h}m"] = value
         table.append(row)
     st.dataframe(pd.DataFrame(table), hide_index=True, width="stretch")
     st.caption("First qualifying decision per window and duration. A dash means no fills. "
                "Pending means a price is missing. The final decision is 14:35. "
-               "Holds that would end after 15:10 are excluded.")
+               "Holds that would end after 15:10 are excluded. Figures include the number of settled trades.")
+    if any(r[slip]["unresolved"] for r in study["grid"] if r["method"] == basis):
+        with st.expander("Unresolved simulations · dates and prices"):
+            issues = [r for r in study.get("unresolved_details", []) if r["method"] == basis]
+            if issues:
+                detail = pd.DataFrame(issues).reindex(columns=[
+                    "session", "symbol", "side", "period", "minutes", "decision",
+                    "entry", "exit", "issue", "entry_quote", "exit_quote"])
+                st.dataframe(detail, hide_index=True, width="stretch")
+                if detail.symbol.isna().any():
+                    st.caption("Older replay records contain dates and holds only. Exact symbols and prices "
+                               "require a fresh historical replay; blank fields are not inferred.")
+            else:
+                st.caption("Details are unavailable in this older report. A fresh replay can recover them.")
+    if support:
+        with st.expander("Calibration evidence by model version"):
+            st.dataframe(pd.DataFrame(support["model_version_days"].items(), columns=["Model version", "Dates"]),
+                         hide_index=True, width="stretch")
     st.markdown("#### One position at a time")
     st.caption("Uses only previous sessions’ calibration. One rotation to a different name "
                "is allowed after a profitable exit. Estimated ProZero costs included.")
@@ -203,7 +236,9 @@ def render(report, now, get_store=None):
     if report["status"] == "DATA_BLOCKED":
         st.error("DATA_BLOCKED · " + report["reason"])
         if report.get("coverage"):
-            st.dataframe(pd.DataFrame(report["coverage"]), hide_index=True, width="stretch")
+            blocked = pd.DataFrame(report["coverage"])
+            st.dataframe(blocked[["symbol", *[c for c in blocked if c != "symbol"]]],
+                         hide_index=True, width="stretch")
         return
     coverage = pd.DataFrame(report["coverage"])
     if (report["status"] not in ("WARMING", "WATCH_ONLY", "NO_SELECTION", "BENCHMARK_UNAVAILABLE")
@@ -267,14 +302,30 @@ def render(report, now, get_store=None):
             st.caption("Archived closes settle historical forecasts only, never live decisions or simulated fills.")
         if report["brier"] is not None:
             st.metric("Brier score", f"{report['brier']:.4f}")
+            st.caption("A constant 50% forecast has Brier score 0.2500. "
+                       "This is a forecast diagnostic, not evidence of profitable execution.")
             st.dataframe(pd.DataFrame(report["reliability"]), width="stretch", hide_index=True)
     with quality:
         st.subheader("Forecast coverage")
-        st.caption("Counts per symbol across 75 pre-close slots. Quote times reflect collector observations.")
+        st.caption("75 forecast slots: 09:15–15:25. The 76th capture (15:30) settles outcomes, "
+                   "not a new forecast. Quote times reflect collector observations.")
+        expected = sum(report["reasons"].values())
+        ok = report["reasons"].get("OK", 0)
+        st.metric("Settled forecast coverage", f"{ok:,} / {expected:,}",
+                  help="A valid forecast with a verified closing label.")
         st.dataframe(pd.DataFrame(report["reasons"].items(), columns=["Reason", "Rows"]),
                      hide_index=True, width="stretch")
         query = st.text_input("Find a symbol").strip().upper()
-        st.dataframe(coverage[coverage.symbol.str.contains(query, regex=False)], hide_index=True, width="stretch")
+        visible = coverage.loc[coverage.symbol.str.contains(query, regex=False)]
+        st.dataframe(visible.reindex(columns=["symbol", "eligible", "trained", "missing", "stale",
+                                              "repaired", "close_available"]), hide_index=True, width="stretch")
+        details = pd.DataFrame(report.get("failure_details", []))
+        if not details.empty:
+            with st.expander("Why forecasts were excluded"):
+                st.dataframe(details.loc[details.symbol.str.contains(query, regex=False)],
+                             hide_index=True, width="stretch")
+        else:
+            st.caption("Detailed serving and quote errors will appear after the next report rebuild.")
         with st.expander("Report details"):
             st.json({k: report[k] for k in ("policy", "cutoff", "models", "roster_hash",
                                              "source_hash", "calibration_id")})
