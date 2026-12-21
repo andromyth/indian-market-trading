@@ -440,3 +440,57 @@ def test_verified_archive_close_is_label_not_price(panel):
     wrong["quote_observed_at_ist"] = slot - timedelta(minutes=5)
     payload2 = wrong.to_parquet(index=False)
     assert audit.verified_archive_close(slot, ROSTER, wrong, {**manifest, "snapshot_sha256": audit.digest(payload2)}, payload2).empty
+
+
+def test_failure_details_distinguish_status_and_quote_errors(panel):
+    s, p = pair()
+    p.loc[0, ["prediction_status", "history_input_mode", "error"]] = [
+        "WARMING_HISTORY", "NO_VALID_DECISION_BAR", "Feature row unavailable"]
+    s.loc[1, "quote_error"] = "Symbol missing from INDstocks instrument master"
+    p = p.iloc[:1]
+    rows = audit.audit_slot(SLOT, ROSTER, s, p)
+    assert list(rows.reason[:2]) == ["NOT_PREDICTED", "MISSING_PREDICTION"]
+    tape = audit.reconcile([panel.loc[panel.slot.ne("1130")], rows])
+    report = audit.diagnostics(tape)
+    detail = pd.DataFrame(report["failure_details"])
+    assert detail.query("symbol == @ROSTER[0] and history_input_mode == 'NO_VALID_DECISION_BAR'").rows.sum() == 1
+    assert detail.query("symbol == @ROSTER[1] and reason == 'MISSING_PREDICTION'").quote_error.iloc[0].startswith("Symbol missing")
+    assert report["forecast_rows"] == 37500
+    assert sum(report["reasons"].values()) == 37500
+    assert report["settled_forecasts"] == int(tape.valid.sum())
+    assert report["baseline_brier"] == .25
+    audit.encode(report)
+    old = tape.drop(columns=["prediction_status", "history_input_mode", "prediction_error", "quote_error"])
+    assert not audit.diagnostics(old)["failure_details"]
+    assert audit.diagnostics(old)["reasons"] == report["reasons"]
+
+
+def test_unresolved_timing_carries_symbol_exact_slots_and_quote_state(panel):
+    t = audit.timing
+    tape = panel.copy()
+    condition = tape.slot.eq("1140") & tape.symbol.eq(ROSTER[0])
+    tape.loc[condition, ["price", "quote"]] = [float("nan"), "STALE"]
+    leader = t.ranks(tape).query("slot == '1130' and rank == 1")
+    result = t.evaluate(t.outcomes(tape, leader), [])
+    detail = t.summary([{"session": str(DAY), **result}])["unresolved_details"]
+    fill = next(row for row in detail if row["minutes"] == 5)
+    assert fill["session"] == str(DAY)
+    assert (fill["symbol"], fill["decision"], fill["entry"], fill["exit"]) == (ROSTER[0], "1130", "1135", "1140")
+    assert fill["issue"] == "EXIT_PRICE_UNAVAILABLE" and fill["exit_quote"] == "STALE"
+    assert fill["net10"] is None
+    # Legacy state still shows the date and hold, with no invented symbol.
+    old = t.summary([{"session": str(DAY), "cells": [{k: fill[k] for k in
+                    ("method", "period", "minutes", "result", "net5", "net10")}],
+                      "rotation": {"5": [], "10": []}}])["unresolved_details"]
+    assert old[0]["session"] == str(DAY) and "symbol" not in old[0]
+
+
+def test_calibration_support_does_not_pool_model_versions(panel):
+    t = audit.timing
+    rows = t.training_rows(t.outcomes(panel, t.ranks(panel)))
+    history = {"2026-12-17": rows, "2026-12-18": rows.assign(model_version="new")}
+    report = t.calibration_support(history)
+    assert report["model_version_days"] == {VERSION: 1, "new": 1}
+    assert report["max_settled_dates_per_profile"] == 1
+    assert report["profiles_at_minimum_dates"] == 0
+    assert t.calibration_support({})["max_settled_dates_per_profile"] == 0

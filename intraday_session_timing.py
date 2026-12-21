@@ -106,6 +106,21 @@ def outcomes(panel, leaders, *, settlement=None):
         net = sell - buy - charges(buy, sell) - value * slip / 10000
         trades[f"net{slip}"] = net.where(trades.result.eq("SIMULATED"))
     trades["bps"] = trades.net10 / value * 10000
+    # Describe missing execution observations without replacing them. Native
+    # proxy settlements have no quote-status column.
+    trades["issue"] = np.select(
+        [trades.result.eq("REJECTED"), ~np.isfinite(entry) | (entry <= 0),
+         ~np.isfinite(exit_price) | (exit_price <= 0)],
+        ["ENTRY_OVER_CAPITAL", "ENTRY_PRICE_UNAVAILABLE", "EXIT_PRICE_UNAVAILABLE"], "")
+    source = panel if settlement is None else settlement
+    if "quote" in source:
+        states = source.set_index(["symbol", "slot"]).quote
+        for kind in ("entry", "exit"):
+            trades[f"{kind}_quote"] = states.reindex(
+                pd.MultiIndex.from_arrays([trades.symbol, trades[f"{kind}_slot"]])
+            ).fillna("MISSING").to_numpy()
+    else:
+        trades["entry_quote"] = trades["exit_quote"] = "UNAVAILABLE"
     return trades
 
 
@@ -114,6 +129,22 @@ def training_rows(trades):
     # Keep the first even if its price is missing. Never replace a failed fill.
     first = trades.drop_duplicates(KEYS)
     return first[KEYS + ["bps"]].round(6)
+
+
+def calibration_support(history):
+    """Count distinct dates, retaining exact model versions and profile keys."""
+    from collections import defaultdict
+
+    versions, settled = defaultdict(set), defaultdict(set)
+    for day, frame in history.items():
+        for row in frame.itertuples(index=False):
+            versions[row.model_version].add(day)
+            if pd.notna(row.bps) and np.isfinite(row.bps):
+                settled[tuple(getattr(row, key) for key in KEYS)].add(day)
+    return {"model_version_days": {v: len(d) for v, d in sorted(versions.items())},
+            "max_settled_dates_per_profile": max(map(len, settled.values()), default=0),
+            "profiles_at_minimum_dates": sum(len(d) >= MIN_DAYS for d in settled.values()),
+            "minimum_dates": MIN_DAYS}
 
 
 def profile(history):
@@ -159,6 +190,10 @@ def evaluate(trades, frozen, *, rotation_eligible=True):
     for method, rows in [("raw", trades), ("calibrated", selected)]:
         for row in rows.drop_duplicates(["period", "minutes"]).itertuples():
             cells.append({"method": method, "period": row.period, "minutes": row.minutes,
+                          "symbol": row.symbol, "side": row.side, "decision": row.slot,
+                          "entry": row.entry_slot, "exit": row.exit_slot,
+                          "issue": row.issue, "entry_quote": row.entry_quote,
+                          "exit_quote": row.exit_quote,
                           "result": row.result, "net5": round(row.net5, 4) if np.isfinite(row.net5) else None,
                           "net10": round(row.net10, 4) if np.isfinite(row.net10) else None})
     rotation = {}
@@ -196,7 +231,14 @@ def summary(days):
                 rows = [r for r in cells if (r["method"], r["period"], r["minutes"]) == (method, period, h)]
                 grid.append({"method": method, "period": period, "minutes": h,
                              **{s: totals(rows, "net" + s) for s in ("5", "10")}})
+    # Older saved states intentionally lack symbol and quote details.
+    # Do not reconstruct them from a later ranking or a repaired price.
+    unresolved_details = [
+        {"session": d.get("session", ""), **r}
+        for d in days for r in d["cells"] if r["result"] == "UNRESOLVED"
+    ]
     return {"grid": grid, "sessions": len(days),
+            "unresolved_details": unresolved_details,
             "rotation_eligible_sessions": sum(d.get("rotation_eligible", True) for d in days),
             "rotation": {s: totals([r for d in days for r in d["rotation"][s]], "net")
                          for s in ("5", "10")}}
@@ -218,6 +260,8 @@ def advance(session, panel, history, days, *, periods=None, settlement=None, cov
     for row in trades.itertuples():
         detail.setdefault(row.slot, []).append({
             "symbol": row.symbol, "minutes": row.minutes, "result": row.result,
+            "issue": row.issue, "entry": row.entry_slot, "exit": row.exit_slot,
+            "entry_quote": row.entry_quote, "exit_quote": row.exit_quote,
             "net5": round(row.net5, 2) if np.isfinite(row.net5) else None,
             "net10": round(row.net10, 2) if np.isfinite(row.net10) else None,
         })
@@ -225,5 +269,6 @@ def advance(session, panel, history, days, *, periods=None, settlement=None, cov
               "leaders": board(leaders),
               "outcomes": detail,
               "evaluated_profile": prior, "next_profile": profile(history),
+              "calibration_support": calibration_support(history),
               "latest_rotation": result["rotation"], **summary(days)}
     return report, history, days

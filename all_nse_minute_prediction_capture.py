@@ -2321,6 +2321,21 @@ class AllNSEMinutePredictor:
                 nifty_code = self._nifty_code
                 history_symbols = set(self._history)
                 pending_history_symbols = set(self._history_refresh_pending_symbols)
+                # Once the rolling request window has moved past the open,
+                # periodically retry missing opening candles in existing batches.
+                # A late session start otherwise fails the model gate all day.
+                opening_close = minute.normalize() + pd.Timedelta(hours=9, minutes=20)
+                retry_opening = (
+                    minute.minute == 0
+                    and minute - pd.Timedelta(minutes=HISTORY_REFRESH_WINDOW_MINUTES) > opening_close
+                )
+                missing_open = {
+                    symbol for symbol in codes
+                    if retry_opening and (
+                        symbol not in self._history
+                        or opening_close not in self._history[symbol].index
+                    )
+                }
                 if not seed_complete:
                     # Do not run hundreds of refresh requests concurrently with
                     # initial bootstrap. Refresh only symbols already seeded; the
@@ -2386,6 +2401,8 @@ class AllNSEMinutePredictor:
                             session_open,
                             batch_end - pd.Timedelta(minutes=HISTORY_REFRESH_WINDOW_MINUTES),
                         )
+                        if any(symbol in missing_open for symbol, _ in batch):
+                            batch_start = session_open
                         with batch_end_lock:
                             batch_end_minutes.append(batch_end)
                         body = _request("GET", "/market/historical/5minute", params={
@@ -2538,8 +2555,9 @@ class AllNSEMinutePredictor:
                         if existing is None or existing.empty:
                             new_rows = frame.copy()
                         else:
-                            previous_latest = pd.Timestamp(existing.index.max())
-                            new_rows = frame.loc[frame.index > previous_latest].copy()
+                            # Include newly recovered older candles, not just
+                            # bars after the latest cached timestamp.
+                            new_rows = frame.loc[~frame.index.isin(existing.index)].copy()
                         if not new_rows.empty:
                             archive_frames[symbol] = new_rows
                     if symbol == "__NIFTY50__":
@@ -2576,6 +2594,7 @@ class AllNSEMinutePredictor:
                     "history_archive_symbols": archive_result.get("symbols", archive_result.get("symbols_pending", 0)),
                     "history_archive_error": archive_result.get("error"),
                     "window_start_ist": window_start.isoformat(),
+                    "opening_recovery_symbols": len(missing_open),
                     "window_end_ist": max(batch_end_minutes).isoformat(),
                     "batch_end_minute_span": {
                         "earliest": min(batch_end_minutes).isoformat(),

@@ -24,7 +24,8 @@ ARCHIVE_CLOSE_SOURCE = "NSE_5M_ARCHIVE_REPAIR"
 COLS = ["prediction_status", "trained_for_symbol", "data_limited", "decision_bar_ist",
         "target_timestamp", "prediction_horizon", "model_version", "model_serving_mode",
         "reference_price_source", "reference_price", "probability_up_session_close",
-        "expected_return_session_close", "actual_quote_status", "forecast_key"]
+        "expected_return_session_close", "actual_quote_status", "forecast_key",
+        "error", "history_input_mode"]
 
 
 def encode(obj):
@@ -62,6 +63,7 @@ def audit_slot(slot, roster, snapshot, prediction, on_time=True):
     out["previous_close"] = pd.to_numeric(s.get("previous_close", np.nan), errors="coerce")
     out["quote"] = np.select([s.quote_status.isna(), repair, ~fresh, ~usable],
                              ["MISSING", "LATE_OR_REPAIRED", "STALE", "INVALID"], "OK")
+    out["quote_error"] = s.get("quote_error", pd.Series(pd.NA, index=s.index))
     if prediction is None:
         return out.reset_index()
     # A whole slot can be warming up and omit model-only fields.
@@ -72,6 +74,9 @@ def audit_slot(slot, roster, snapshot, prediction, on_time=True):
     out["mode"] = p.model_serving_mode
     out["trained"] = p.trained_for_symbol.eq(True)
     out["forecast_key"] = p.forecast_key
+    out["prediction_status"] = p.prediction_status
+    out["history_input_mode"] = p.history_input_mode
+    out["prediction_error"] = p.error
     target = slot.replace(hour=15, minute=30)
     valid_time = (stamp(p.decision_bar_ist).eq(slot) & stamp(p.target_timestamp).eq(target)
                   & p.prediction_horizon.eq("session_close"))
@@ -162,7 +167,19 @@ def diagnostics(panel):
     bins = valid.groupby(["period", "band"]).agg(
         forecasts=("p", "size"), predicted=("p", "mean"), observed=("up", "mean"))
     close_sources = panel.loc[panel.slot.eq("1530"), "close_source"].value_counts().to_dict() if "close_source" in panel else {}
+    # Preserve the original serving/collector reasons rather than guessing
+    # which feature prerequisite failed. Older panels lack these columns.
+    failures = forecast.loc[~forecast.valid].copy()
+    detail_cols = ["prediction_status", "history_input_mode", "prediction_error", "quote_error"]
+    details = []
+    if set(detail_cols).issubset(failures):
+        details = records(failures.groupby(["symbol", "reason", *detail_cols], dropna=False)
+                          .size().rename("rows").reset_index())
     return {"coverage": coverage.reset_index().to_dict("records"),
+            "failure_details": details,
+            "forecast_rows": len(forecast),
+            "baseline_brier": 0.25 if len(valid) else None,
+            "settled_forecasts": len(valid),
             "close_sources": close_sources,
             "reasons": forecast.reason.value_counts().to_dict(),
             "modes": sorted(forecast["mode"].dropna().unique()),

@@ -238,17 +238,7 @@ def run(store, now, *, publish=False, workers=8):
                                                                periods=periods, settlement=native.loc[native.session.eq(ds)])
     # Keep reconstructed native-close prices out of the production profile entirely.
     # Diagnose fragmented exact model versions without pooling dissimilar fits.
-    from collections import defaultdict
-    versions, complete_keys = defaultdict(set), defaultdict(set)
-    for ds, frame in history.items():
-        for row in frame.itertuples(index=False):
-            versions[row.model_version].add(ds)
-            if np.isfinite(row.bps):
-                complete_keys[tuple(getattr(row, k) for k in timing.KEYS)].add(ds)
-    support = {"model_version_days": {v: len(d) for v, d in sorted(versions.items())},
-               "max_settled_dates_per_profile": max(map(len, complete_keys.values()), default=0),
-               "profiles_at_minimum_dates": sum(len(days) >= timing.MIN_DAYS for days in complete_keys.values()),
-               "minimum_dates": timing.MIN_DAYS}
+    support = timing.calibration_support(history)
     source = {"coverage": list(coverage.values()), "native": native_info, "calibration_support": support,
               "native_sensitivity": {k: proxy[k] for k in ["grid", "rotation", "sessions", "rotation_eligible_sessions"]}
               if proxy is not None else None,
@@ -272,6 +262,22 @@ def run(store, now, *, publish=False, workers=8):
     state_path = f"{root}/timing_{checksum}.json.gz"
     result.update(state_path=state_path, state_hash=checksum)
     report = {**latest, "timing": result}
+    # Explain the benchmark's shorter sample even when the timing study
+    # evaluated 30 days. These are the identical validation gates as build().
+    benchmark_coverage = []
+    for ds, (panel, _) in panels.items():
+        try:
+            if "valid" not in panel:
+                raise ValueError("NO_SETTLED_FORECASTS")
+            audit.validate_benchmark(panel)
+        except (ValueError, KeyError) as error:
+            status = str(error)
+        else:
+            status = "OK"
+        benchmark_coverage.append({"session": ds, "status": status,
+                                   "settled_1130": int((panel.slot.eq("1130") & panel.valid).sum())
+                                   if "valid" in panel else 0})
+    result["backfill"]["benchmark_coverage"] = benchmark_coverage
     benchmark_history = {}
     current_panel = panels[day.isoformat()][0]
     if latest["status"] in {"BENCHMARK_UNAVAILABLE", "WARMING"} and "close" in current_panel:
