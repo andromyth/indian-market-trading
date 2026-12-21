@@ -11,6 +11,7 @@ import intraday_selection_research as research
 import intraday_selection_horizon as horizon
 import intraday_selection_pooled as pooled
 import intraday_selection_net_diagnostics as netdiag
+import intraday_selection_morning as morning
 from intraday_selection_audit import LATEST, POLICY, WINDOW, digest, encode
 from market_session_guard import IST, latest_auditable_nse_session
 from nse_trading_calendar import next_trading_day
@@ -550,6 +551,61 @@ def net_diagnostics_view(get_store, session, roster):
         st.warning("Net-return diagnostics report unavailable or invalid. NO_TRADE.")
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def load_morning(_store):
+    return json.loads(_download_bytes(_store, morning.LATEST) or b"{}")
+
+
+def morning_view(get_store, roster):
+    st.subheader("Frozen morning research")
+    st.caption("09:15 monitoring · 09:30–10:30 decision window · 10-minute hold · ₹25,000.")
+    if get_store is None:
+        st.info("Waiting for the first frozen morning research workflow.")
+        return
+    try:
+        report = load_morning(get_store())
+        if not report:
+            st.info("Waiting for the first frozen morning research workflow.")
+            return
+        if (report["policy"] != morning.POLICY or report["action"] != "NO_TRADE"
+                or report["source"] != "ARCHIVED_OHLCV_FROZEN_MORNING"
+                or report["session"] != morning.END.isoformat() or report["reference_hash"] != morning.FROZEN_HASH
+                or report["conditional_profiles"] or len(roster) != 500
+                or report["roster_hash"] != digest(encode(roster))):
+            raise ValueError("MORNING_REPORT_MISMATCH")
+        st.info("NO_TRADE · Frozen historical research, not a live trading recommendation.")
+        st.caption(f"{report['evaluation_days']} sessions · {report['symbols_read']} / {report['symbols_requested']} "
+                   f"archive files · through {report['session']}")
+        check = report["reference_check"]
+        st.caption(f"Original 10-minute cell: {check['status']} · "
+                   f"{check['changed_source_count']} source files changed.")
+        if check["status"] != "MATCH" or not report["complete_coverage"]:
+            st.warning("Source revisions or incomplete evidence: not an exact frozen-data match.")
+        a, b = st.columns(2)
+        mode = a.radio("Account rule", ["one", "rotation"], key="morning_mode",
+                       format_func=lambda x: "One entry" if x == "one" else "Profit-gated rotation")
+        slip = b.selectbox("Round-trip slippage (bps)", ["10", "5"], key="morning_slip")
+        rows, blocks = [], []
+        for cohort, methods in report["comparison"].items():
+            for method, policies in methods.items():
+                summary = policies[mode]
+                rows.append({"Cohort": cohort, "Method": method, "Start": summary["start"],
+                             "End": summary["end"], **summary["rotation"][slip]})
+                blocks.extend({"Cohort": cohort, "Method": method, **r} for r in summary["blocks"])
+        st.markdown("#### Baseline versus relative-feature model")
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        st.caption("Separate accounts; do not add methods. Relative features use observed eligible peers, not NIFTY.")
+        st.markdown("#### 30-session consistency · 10 bps")
+        st.dataframe(pd.DataFrame(blocks), hide_index=True, width="stretch")
+        st.caption("At least 10 settled trades, positive net and no unresolved trades in every block.")
+        with st.expander("Daily data and relative-feature coverage"):
+            st.dataframe(pd.DataFrame(report["coverage"]), hide_index=True, width="stretch")
+            for limitation in report["limitations"]:
+                st.write("• " + limitation)
+    except (KeyError, ValueError, TypeError, AttributeError, OSError):
+        st.warning("Frozen morning report unavailable or invalid. NO_TRADE.")
+
+
 def render(report, now, get_store=None):
     st.title("Intraday selection")
     st.caption("NSE cash  /  Session research  /  IST")
@@ -557,7 +613,7 @@ def render(report, now, get_store=None):
     session = latest_auditable_nse_session(now)
     target = next_trading_day(session)
     roster = authoritative_roster()
-    view = st.radio("View", ["Original forecast research", "Daily stock / time selector", "Pooled calibration research", "Net-return diagnostics", "Archive research"],
+    view = st.radio("View", ["Original forecast research", "Daily stock / time selector", "Pooled calibration research", "Net-return diagnostics", "Frozen morning research", "Archive research"],
                     key="selection_view")
     if view == "Daily stock / time selector":
         selector_view(get_store, session, roster)
@@ -567,6 +623,9 @@ def render(report, now, get_store=None):
         return
     if view == "Net-return diagnostics":
         net_diagnostics_view(get_store, session, roster)
+        return
+    if view == "Frozen morning research":
+        morning_view(get_store, roster)
         return
     if view == "Archive research":
         research_view(get_store, session, roster)
