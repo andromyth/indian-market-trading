@@ -8,6 +8,7 @@ import streamlit as st
 
 import intraday_session_timing as timing
 import intraday_selection_research as research
+import intraday_selection_horizon as horizon
 from intraday_selection_audit import LATEST, POLICY, WINDOW, digest, encode
 from market_session_guard import IST, latest_auditable_nse_session
 from nse_trading_calendar import next_trading_day
@@ -282,6 +283,137 @@ def research_view(get_store, session, roster):
         st.warning("Archive research report unavailable or invalid.")
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def load_horizon(_store):
+    return json.loads(_download_bytes(_store, horizon.LATEST) or b"{}")
+
+
+def agreed_profiles(board, profiles):
+    """Match observed direction only, not pretend the historical model is served."""
+    slot = board["slot"]
+    names = {(r["symbol"], r["side"]) for r in board["rows"]}
+    version = horizon.POLICY + ("-open" if slot == "0915" else "-bar")
+    return sorted([p for p in profiles if p["period"] == timing.PERIOD[slot]
+                   and p["model_version"] == version
+                   and (p["symbol"], p["side"]) in names
+                   and (slot, p["minutes"]) in timing.EXITS],
+                  key=lambda p: (-p["score"], p["symbol"], p["minutes"]))
+
+
+def profile_table(profiles):
+    return pd.DataFrame([{"Symbol": p["symbol"], "Side": p["side"], "From": clock("0920" if p["period"] == "0915" and p["model_version"].endswith("-bar") else p["period"]),
+                          "Hold (min)": p["minutes"], "Days": p["days"],
+                          "Net estimate (bps)": p["score"], "Lower bound (bps)": p["lower"]}
+                         for p in profiles])
+
+
+@st.fragment(run_every=60)
+def selector_live(get_store, study, roster):
+    now = datetime.now(IST)
+    if now.date().isoformat() != study["target"] or now.strftime("%H%M") < "0915":
+        st.caption("Current-slot comparison begins at 09:15 IST on the target session.")
+        return
+    if now.strftime("%H%M") >= "1440":
+        st.caption("Entry window closed; simulated exits no later than 15:10.")
+        return
+    st.markdown("#### Current-slot direction agreement")
+    try:
+        manifest = json.loads(_download_bytes(get_store(), f"{PREDICTIONS_ROOT}/latest_manifest.json") or b"{}")
+        board = current_board(manifest, datetime.now(IST), roster)
+    except Exception:
+        board = None
+    if board is None:
+        st.info("Waiting for a fresh, verified five-minute observation.")
+        return
+    picks = agreed_profiles(board, study["conditional_profiles"])
+    st.caption(f"{clock(board['slot'])} IST · verified current direction only. "
+               "The new horizon model is not served live; this is not a trade signal.")
+    if picks:
+        st.dataframe(profile_table(picks), hide_index=True, width="stretch")
+    else:
+        st.write("No qualified historical profile agrees with the current ranking.")
+    if board["rows"]:
+        leaders = pd.DataFrame(board["rows"])
+        st.dataframe(leaders[["rank", "symbol", "side", "price", "strength"]],
+                     hide_index=True, width="stretch")
+
+
+def selector_view(get_store, session, roster):
+    st.subheader("Daily stock / time selector")
+    st.caption("09:15–14:35 IST · ₹25,000 · 5–60 min holds · at most one position, "
+               "one different-symbol rotation after a profitable exit · last exit 15:10.")
+    if get_store is None:
+        st.info("Waiting for the first horizon research report.")
+        return
+    try:
+        study = load_horizon(get_store())
+        if not study:
+            st.info("Waiting for the first horizon research workflow.")
+            return
+        if (study["policy"] != horizon.POLICY or study["action"] != "NO_TRADE"
+                or study["source"] != "ARCHIVED_OHLCV_HORIZONS"
+                or study["roster_hash"] != digest(encode(roster)) or len(roster) != 500):
+            raise ValueError("HORIZON_REPORT_MISMATCH")
+        fresh = (study["session"] == session.isoformat()
+                 and study["target"] == next_trading_day(session).isoformat())
+        qualified = (fresh and study["status"] == "RESEARCH_WATCH_ONLY"
+                     and study["block_gate_passed"] and study["complete_roster"]
+                     and study["full_opening_history"]
+                     and study["vix"].get("target_prior_close") is not None)
+        st.caption(f"Through {study['session']} · target {study['target']} · archived prices, not live fills.")
+        a, b, c = st.columns(3)
+        a.metric("Evaluation sessions", f"{study['evaluation_days']} / {horizon.EVAL_DAYS}")
+        b.metric("Archive symbols", f"{study['symbols_read']} / {study['symbols_requested']}")
+        c.metric("Prior profiles", study["profile_count"])
+        vix = study["vix"]
+        st.caption(f"Prior-session India VIX: {vix['available_days']} / {vix['requested_days']} dates. "
+                   "No same-day close or stale carry.")
+        if vix.get("target_prior_close") is None:
+            st.warning("Target-session prior VIX is missing; conditional list disabled.")
+        if not fresh:
+            st.warning("Stale report. Today's conditional list is disabled.")
+        elif not qualified:
+            st.warning("NO_QUALIFIED_POLICY · No stock/time combination authorized by the research gate.")
+        else:
+            st.markdown("#### Conditional research watchlist")
+            st.dataframe(profile_table(study["conditional_profiles"]), hide_index=True, width="stretch")
+            st.caption("Historical estimates only. A fresh direction match is required; no horizon model is served live.")
+        if fresh:
+            selector_live(get_store, {**study, "conditional_profiles":
+                                      study["conditional_profiles"] if qualified else []}, roster)
+        st.markdown("#### Walk-forward single-account results")
+        st.dataframe(pd.DataFrame([{"Slippage (bps)": s, **r} for s, r in study["rotation"].items()]),
+                     hide_index=True, width="stretch")
+        st.caption("Each consecutive 30-session block requires at least 10 settled trades, "
+                   "positive net at 10 bps, and no unresolved trades. This is a research gate, not proof of profit.")
+        st.dataframe(pd.DataFrame(study["blocks"]), hide_index=True, width="stretch")
+        st.markdown("#### Historical stock × time × holding period")
+        st.caption("Independent cell leaders at 10 bps. Do not add their P&L together.")
+        method = st.radio("Historical selection", ["Calibrated", "Raw"], horizontal=True, key="horizon_method")
+        rows = pd.DataFrame([r for r in study["cell_symbols"] if r["method"] == method.lower()])
+        query = st.text_input("Find historical symbol", key="horizon_symbol").strip().upper()
+        if not rows.empty:
+            rows = rows.loc[rows.symbol.str.contains(query, regex=False)]
+            rows = rows.sort_values(["trades", "net", "symbol"], ascending=[False, False, True])
+            rows["period"] = rows.period.map(clock)
+            st.dataframe(rows.drop(columns="method"), hide_index=True, width="stretch")
+        else:
+            st.caption("No settled candidates for this rule.")
+        with st.expander("Independent window and horizon results"):
+            grid = pd.DataFrame([{"Window": clock(r["period"]), "Hold (min)": r["minutes"], **r["10"]}
+                                 for r in study["grid"] if r["method"] == method.lower()])
+            st.dataframe(grid, hide_index=True, width="stretch")
+        with st.expander("Historical profiles and data quality"):
+            if study["research_profiles"]:
+                st.dataframe(profile_table(study["research_profiles"]), hide_index=True, width="stretch")
+            st.dataframe(pd.DataFrame(study["coverage"]), hide_index=True, width="stretch")
+            for limitation in study["limitations"]:
+                st.write("• " + limitation)
+    except (KeyError, ValueError, TypeError, AttributeError, OSError):
+        st.warning("Horizon research report unavailable or invalid. NO_TRADE.")
+
+
+
 def render(report, now, get_store=None):
     st.title("Intraday selection")
     st.caption("NSE cash  /  Session research  /  IST")
@@ -289,15 +421,21 @@ def render(report, now, get_store=None):
     session = latest_auditable_nse_session(now)
     target = next_trading_day(session)
     roster = authoritative_roster()
+    view = st.radio("View", ["Original forecast research", "Daily stock / time selector", "Archive research"],
+                    key="selection_view")
+    if view == "Daily stock / time selector":
+        selector_view(get_store, session, roster)
+        return
+    if view == "Archive research":
+        research_view(get_store, session, roster)
+        return
     if not report:
         st.warning("Waiting for the first evening report.")
-        research_view(get_store, session, roster)
         return
     if (report.get("session") != session.isoformat() or report.get("target") != target.isoformat()
             or report.get("policy") != POLICY or report.get("action") != "NO_TRADE"
             or len(roster) != 500 or report.get("roster_hash") != digest(encode(roster))):
         st.warning(f"Report unavailable or out of date. Waiting for {session:%d %b %Y}.")
-        research_view(get_store, session, roster)
         return
     st.subheader(f"{target:%A, %d %b %Y}")
     st.caption(f"Based on the {session:%d %b} close · Current 500-symbol roster")
@@ -307,7 +445,6 @@ def render(report, now, get_store=None):
             blocked = pd.DataFrame(report["coverage"])
             st.dataframe(blocked[["symbol", *[c for c in blocked if c != "symbol"]]],
                          hide_index=True, width="stretch")
-        research_view(get_store, session, roster)
         return
     coverage = pd.DataFrame(report["coverage"])
     if (report["status"] not in ("WARMING", "WATCH_ONLY", "NO_SELECTION", "BENCHMARK_UNAVAILABLE")
@@ -324,10 +461,8 @@ def render(report, now, get_store=None):
                    "The timing study uses separate intraday exit quotes.")
     if get_store is not None and now.date() == target:
         live_view(get_store, report)
-    replay, timing_tab, calibration, quality, archive_tab = st.tabs(
-        ["11:30 benchmark", "Session timing", "Calibration", "Coverage", "Archive research"], default="Session timing")
-    with archive_tab:
-        research_view(get_store, session, roster)
+    replay, timing_tab, calibration, quality = st.tabs(
+        ["11:30 benchmark", "Session timing", "Calibration", "Coverage"], default="Session timing")
     with replay:
         if report["status"] == "BENCHMARK_UNAVAILABLE":
             st.warning("Benchmark unavailable · " + report["benchmark_error"])

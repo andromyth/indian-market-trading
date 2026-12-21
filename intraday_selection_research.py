@@ -42,7 +42,7 @@ def session_dates(end):
     return days[::-1]
 
 
-def prepare(frame, symbol, dates):
+def prepare(frame, symbol, dates, *, opening_proxy=False):
     """Exact completed-bar grid. Incomplete future bars cannot disqualify a decision."""
     if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.tz is None or not set(OHLCV) <= set(frame):
         raise ValueError("UNVERIFIED_NATIVE_SCHEMA")
@@ -73,7 +73,7 @@ def prepare(frame, symbol, dates):
         target = close / cl - 1
     eligible &= np.isfinite(features).all(axis=0)
     price = np.where(valid & (vol > 0), cl, np.nan)
-    return pd.DataFrame({
+    result = pd.DataFrame({
         "day": np.repeat(np.arange(len(dates), dtype=np.int16), len(SLOTS)),
         "slot": np.tile(SLOTS, len(dates)), "symbol": symbol,
         "price": price.ravel(), "volume": cumvol.ravel(),
@@ -83,6 +83,22 @@ def prepare(frame, symbol, dates):
         **{name: np.where(eligible, values, np.nan).ravel().astype("float32")
            for name, values in zip(FEATURES, features)},
     })
+
+    if not opening_proxy:
+        return result
+    # Native first bar Open is a retrospective proxy for the 09:15 print.
+    # No current candle high/low/close/volume or future completeness enters eligibility.
+    opening = op[:, 0]
+    before = previous[:, 0]
+    open_ok = np.isfinite(opening) & (opening >= 100) & (before > 0) & (adtv[:, 0] >= 25e7)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        opening_gap = np.where(open_ok, opening / before - 1, np.nan)
+    proxy = pd.DataFrame({"day": np.arange(len(dates), dtype=np.int16), "slot": "0915", "symbol": symbol,
+                          "price": np.where(np.isfinite(opening) & (opening > 0), opening, np.nan),
+                          "eligible": open_ok, "previous_close": before,
+                          "gap": opening_gap.astype("float32")})
+    # Only the gap is an opening feature; later candle features remain unknown.
+    return pd.concat([result, proxy], ignore_index=True).sort_values(["day", "slot"]).reset_index(drop=True)
 
 
 def predict(data, day):
@@ -181,7 +197,7 @@ def replay(data, dates, roster, sources):
             **{k: summary[k] for k in ("grid", "sessions", "rotation", "unresolved_details")}}
 
 
-def load_archive(store, roster, dates, workers):
+def load_archive(store, roster, dates, workers, *, prepare_fn=prepare):
     manifest = json.loads(audit._download_bytes(store, f"{ARCHIVE}/backfill_manifest.json") or b"{}")
     if manifest.get("history_schema") != SCHEMA:
         raise ValueError("UNVERIFIED_ARCHIVE_SCHEMA")
@@ -204,7 +220,7 @@ def load_archive(store, roster, dates, workers):
             _download(store, files[0]["id"], path)
             sha = audit.digest(path.read_bytes())
             try:
-                frame = prepare(pd.read_parquet(path), symbol, dates)
+                frame = prepare_fn(pd.read_parquet(path), symbol, dates)
             except (ValueError, OSError):
                 return symbol, None, None
         return symbol, frame, sha

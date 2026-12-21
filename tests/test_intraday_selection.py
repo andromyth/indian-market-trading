@@ -375,7 +375,7 @@ render(st.session_state.report, st.session_state.now)
     app.run()
     assert "Session timing" in [t.label for t in app.tabs]
     assert app.dataframe[0].value.shape == (6, 8)
-    app.radio[0].set_value("Calibrated").run()
+    app.radio[1].set_value("Calibrated").run()
     app.selectbox[0].select("Trades").run()
     app.selectbox[2].select("1435").run()
     assert not app.exception and not app.error
