@@ -128,3 +128,25 @@ def test_publish_no_live_mutation(monkeypatch):
     assert h.run(object(), end) == report
     assert writes[audit.LATEST] == b"original" and writes[archive.LATEST] == b"old archive"
     assert writes[h.LATEST] == audit.encode(report)
+
+
+@pytest.mark.parametrize("up,down,gain,loss,legacy,neutral", [
+    (4, 2, .02, -.01, False, True),   # 40% up, 20% down, 40% flat
+    (4, 4, .01, -.02, True, False),   # equal votes despite negative mean
+    (2, 6, .01, -.02, True, True),
+    (0, 0, .00, .00, False, False),
+])
+def test_neutral_direction_preserves_probability_and_cost(up, down, gain, loss, legacy, neutral):
+    labels = [gain] * up + [loss] * down + [0.] * (10 - up - down)
+    data = pd.DataFrame({"day": np.repeat(np.arange(31), 10), "slot": "0930",
+                         "symbol": list("ABCDEFGHIJ") * 31, "eligible": True, "price": 200.,
+                         "return_10": labels * 30 + [np.nan] * 10,
+                         **dict.fromkeys([*archive.FEATURES, *h.VIX_FEATURES], 0.)})
+    observed = []
+    for flag, passes in [(False, legacy), (True, neutral)]:
+        _, picks = h.predict(data, 30, horizons=(10,), neutral_ties=flag, score_audit=observed.append)
+        assert len(picks) == (10 if passes else 0)
+        assert observed[-1].model_version.str.endswith("-neutral-ties").eq(flag).all()
+        np.testing.assert_allclose(observed[-1].probability, up / 10)
+    cols = ["expected_bps", "probability", "cost_bps", "strength"]
+    pd.testing.assert_frame_equal(observed[0][cols], observed[1][cols])

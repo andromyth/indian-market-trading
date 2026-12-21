@@ -93,7 +93,7 @@ def vix_context(data, dates, frame=None, *, previous_session=previous_trading_da
 
 def predict(data, day, *, include_net_only=False, horizons=timing.HORIZONS,
             decision_slots=None, extra_bar_features=(), bar_version=POLICY+"-bar",
-            score_audit=None):
+            score_audit=None, neutral_ties=False):
     """Fit each entry-to-exit horizon on prior days, with a distinct opening fit."""
     train = data.loc[data.day.between(day - archive.TRAIN_DAYS, day - 1) & data.eligible]
     today = data.loc[data.day.eq(day)].copy()
@@ -120,10 +120,16 @@ def predict(data, day, *, include_net_only=False, horizons=timing.HORIZONS,
             X, current = prior[features].copy(), today.loc[mask, features].copy()
             X.loc[X.vix_missing.eq(1), "vix_prior_close"] = median
             current.loc[current.vix_missing.eq(1), "vix_prior_close"] = median
-            model.fit(X, np.column_stack([y, (y > 0).astype(float)]))
+            targets = [y, (y > 0).astype(float)]
+            if neutral_ties:
+                # A flat return supports neither side. Keep P(up) separate for Brier/AUC.
+                targets.append(np.sign(y))
+            model.fit(X, np.column_stack(targets))
             rows = today.loc[mask, ["slot", "symbol", "price"]].copy()
             scores = model.predict(current)
             expected, prob = scores[:, 0], scores[:, 1].clip(0, 1)
+            direction = scores[:, 2] if neutral_ties else prob - .5
+            agrees = expected * direction > 0
             value = np.floor(CAPITAL * .995 / rows.price) * rows.price
             cost = charges(value, value) / value * 10000 + 10
             rows["strength"] = np.abs(expected) * 10000 - cost
@@ -131,14 +137,16 @@ def predict(data, day, *, include_net_only=False, horizons=timing.HORIZONS,
             rows["period"] = rows.slot.map(timing.PERIOD)
             rows["minutes"] = h
             rows["model_version"] = POLICY + "-open" if opening else bar_version
+            if neutral_ties:
+                rows["model_version"] += "-neutral-ties"
             if score_audit is not None:
                 # Observer receives a copy of pre-gate scores, not the labels.
                 score_audit(rows.assign(expected_bps=expected * 10000,
                                         probability=prob, cost_bps=cost,
-                                        direction_agrees=expected * (prob - .5) > 0))
+                                        direction_agrees=agrees))
             if include_net_only:
                 net_only.append(rows.loc[rows.strength.gt(0)])
-            rows = rows.loc[(expected * (prob - .5) > 0) & rows.strength.gt(0)]
+            rows = rows.loc[agrees & rows.strength.gt(0)]
             leaders.append(rows)
     # Retain every qualifying candidate for symbol evidence, not just the top five.
     def ranked(parts):
