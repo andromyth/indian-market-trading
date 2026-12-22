@@ -1,4 +1,4 @@
-# Reliable after-market scheduling (Cloud Scheduler → workflow_dispatch)
+# Reliable scheduling (Cloud Scheduler → workflow_dispatch)
 
 ## Why
 
@@ -30,13 +30,19 @@ used for the intraday worker in this project, so the same GCP project
 2. Add it as a repository Actions secret named **`ACTIONS_DISPATCH_PAT`**
    (Settings → Secrets and variables → Actions → New repository secret).
 3. Run the workflow **Deploy Cloud Scheduler → GitHub Actions dispatch jobs** on
-   `main`. It creates/updates three Cloud Scheduler jobs:
+   `main`. It creates/updates four Cloud Scheduler jobs:
 
    | job | schedule (Asia/Kolkata) | dispatches |
    |---|---|---|
    | `gh-actions-daily-pipeline-stage1` | `0 16 * * *` | `daily_snapshot_backfill_pipeline.yml` |
    | `gh-actions-daily-pipeline-stage2` | `0 18 * * *` | `compile_nse_predictions_pipeline.yml` |
    | `gh-actions-daily-pipeline-stage3` | `0 22 * * *` | `model_retraining_pipeline.yml` |
+   | `gh-actions-prediction-watchdog` | `*/10 9-15 * * 1-5` | `prediction_schedule_watchdog.yml` |
+
+   The watchdog workflow gates execution to `09:15–15:30 IST` on NSE trading
+   days and triggers recovery only when the prediction pointer is stale
+   (`> 15 min`) or **2 or more** slots are missing (so the single in-progress
+   5-minute slot on a healthy session does not trigger redundant compiles).
 
 Each existing workflow keeps its own `workflow_dispatch` inputs and its dedupe
 gate, so a late GitHub cron run or a manual re-run cannot cause a duplicate
@@ -74,7 +80,7 @@ workflow.
 Pause the jobs rather than deleting them:
 
 ```bash
-for job in gh-actions-daily-pipeline-stage1 gh-actions-daily-pipeline-stage2 gh-actions-daily-pipeline-stage3; do
+for job in gh-actions-daily-pipeline-stage1 gh-actions-daily-pipeline-stage2 gh-actions-daily-pipeline-stage3 gh-actions-prediction-watchdog; do
   gcloud scheduler jobs pause "$job" --project=indian-market-trading --location=asia-south1
 done
 ```

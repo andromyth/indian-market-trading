@@ -1,7 +1,7 @@
 name: Deploy Cloud Scheduler → GitHub Actions dispatch jobs
 
 # Durable replacement for the unreliable `on.schedule` crons on the three
-# after-market pipeline stages.
+# after-market pipeline stages and the in-session prediction watchdog.
 #
 # Cloud Scheduler (Asia/Kolkata) POSTs directly to GitHub's workflow_dispatch
 # API with a PAT from the repository secret ACTIONS_DISPATCH_PAT. Every stage
@@ -41,7 +41,7 @@ jobs:
         with:
           project_id: indian-market-trading
 
-      - name: Create or update the three Cloud Scheduler jobs
+      - name: Create or update the Cloud Scheduler dispatch jobs
         shell: bash
         run: |
           set -euo pipefail
@@ -88,6 +88,8 @@ jobs:
             "compile_nse_predictions_pipeline.yml" "18:00 IST ALL-NSE Drive prediction compile"
           upsert_job "gh-actions-daily-pipeline-stage3" "0 22 * * *" \
             "model_retraining_pipeline.yml" "22:00 IST prediction learning / model retraining"
+          upsert_job "gh-actions-prediction-watchdog" "*/10 9-15 * * 1-5" \
+            "prediction_schedule_watchdog.yml" "Every 10 min (09:15-15:30 IST gated) prediction watchdog backstop"
 
       - name: Verify scheduled jobs
         if: always()
@@ -97,6 +99,9 @@ jobs:
           gcloud scheduler jobs describe gh-actions-daily-pipeline-stage1 \
             --project="$PROJECT_ID" --location="$REGION" \
             --format='yaml(name,schedule,timeZone,state,httpTarget.uri,httpTarget.httpMethod)' || true
+          gcloud scheduler jobs describe gh-actions-prediction-watchdog \
+            --project="$PROJECT_ID" --location="$REGION" \
+            --format='yaml(name,schedule,timeZone,state,httpTarget.uri,httpTarget.httpMethod)' || true
           gcloud scheduler jobs list --project="$PROJECT_ID" --location="$REGION" \
             --format='table(name,schedule,timeZone,state)' \
-            | grep -E 'NAME|gh-actions-daily-pipeline' || true
+            | grep -E 'NAME|gh-actions-daily-pipeline|gh-actions-prediction-watchdog' || true
