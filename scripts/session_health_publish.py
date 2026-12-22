@@ -18,6 +18,15 @@ BRANCH = "session-health"
 KEEP_HISTORY_LINES = 2000
 
 
+def _format_http_error(method: str, path: str, exc: urllib.error.HTTPError) -> str:
+    try:
+        detail = exc.read().decode("utf-8", errors="replace").strip()[:300]
+    except Exception:
+        detail = ""
+    suffix = f" ({detail})" if detail else ""
+    return f"GitHub API {method} {path} failed with HTTP {exc.code}{suffix}"
+
+
 def _request(method: str, path: str, payload: dict | None = None) -> dict:
     token = os.environ["GH_TOKEN"]
     data = json.dumps(payload).encode() if payload is not None else None
@@ -32,9 +41,55 @@ def _request(method: str, path: str, payload: dict | None = None) -> dict:
             "Content-Type": "application/json",
         },
     )
-    with urllib.request.urlopen(request, timeout=45) as response:
-        body = response.read()
-        return json.loads(body) if body else {}
+    try:
+        with urllib.request.urlopen(request, timeout=45) as response:
+            body = response.read()
+            return json.loads(body) if body else {}
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            print(_format_http_error(method, path, exc), file=sys.stderr, flush=True)
+        raise
+
+
+def _ensure_branch(branch: str = BRANCH) -> None:
+    repo = os.environ["REPOSITORY"]
+    branch_path = f"/repos/{repo}/branches/{branch}"
+    try:
+        _request("GET", branch_path)
+        return
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+    try:
+        meta = _request("GET", f"/repos/{repo}")
+        default_branch = str(meta.get("default_branch") or "main")
+        head = _request("GET", f"/repos/{repo}/git/ref/heads/{default_branch}")
+        sha = str(((head.get("object") or {}).get("sha")) or "")
+        if not sha:
+            raise RuntimeError(
+                f"Could not resolve HEAD SHA for default branch '{default_branch}' in {repo}."
+            )
+        try:
+            _request(
+                "POST",
+                f"/repos/{repo}/git/refs",
+                {"ref": f"refs/heads/{branch}", "sha": sha},
+            )
+            print(f"CREATED_BRANCH {branch} from {default_branch}@{sha[:12]}", flush=True)
+        except urllib.error.HTTPError as post_exc:
+            if post_exc.code == 422:
+                # A concurrent supervisor job may have just created the branch.
+                _request("GET", branch_path)
+                return
+            raise
+    except urllib.error.HTTPError as exc:
+        print(
+            _format_http_error("POST", f"/repos/{repo}/git/refs", exc)
+            + f"; ensure workflow token has contents:write or create branch '{branch}' manually.",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise
 
 
 def _get_file(path: str) -> tuple[bytes | None, str | None]:
@@ -64,6 +119,8 @@ def main() -> int:
         health = json.load(handle)
     stamp = str(health.get("checked_at_ist") or "")
     pretty = (json.dumps(health, indent=2, sort_keys=True) + "\n").encode()
+
+    _ensure_branch(BRANCH)
 
     _, sha = _get_file("session_health/latest.json")
     _put_file("session_health/latest.json", pretty, sha, f"Session health {stamp}")

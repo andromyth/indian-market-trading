@@ -2719,17 +2719,16 @@ class AllNSEMinutePredictor:
             self._reference_price_date = minute.date()
         self._restore_previous_predicted_close(minute)
 
-    def _restore_previous_predicted_close(self, minute: pd.Timestamp) -> None:
-        """Seed missing references from the latest stored prediction today.
-
-        The in-memory map survives across cycles in a long-running worker. This
-        restores it after a process restart by reading the newest local
-        prediction files older than the current slot. Values already in memory
-        are newer and are never overwritten.
-        """
+    def _load_previous_predicted_close(
+        self,
+        minute: pd.Timestamp,
+        base: dict[str, float] | None = None,
+    ) -> dict[str, float]:
+        """Build a cycle-local map of prior predicted closes without mutating state."""
+        refs = dict(base or {})
         day_dir = self.root / f"{minute:%Y}" / f"{minute:%m}" / f"{minute:%d}"
         if not day_dir.is_dir():
-            return
+            return refs
         current_name = f"predictions_{minute:%Y%m%d_%H%M}.parquet"
         earlier = sorted(
             (
@@ -2744,7 +2743,20 @@ class AllNSEMinutePredictor:
             except Exception:
                 continue
             for symbol, close in _prediction_close_by_symbol(frame).items():
-                self._previous_predicted_close.setdefault(symbol, close)
+                refs.setdefault(symbol, close)
+        return refs
+
+    def _restore_previous_predicted_close(self, minute: pd.Timestamp) -> None:
+        """Seed missing references from the latest stored prediction today.
+
+        The in-memory map survives across cycles in a long-running worker. This
+        restores it after a process restart by reading the newest local
+        prediction files older than the current slot. Values already in memory
+        are newer and are never overwritten.
+        """
+        loaded = self._load_previous_predicted_close(minute, base=self._previous_predicted_close)
+        for symbol, close in loaded.items():
+            self._previous_predicted_close.setdefault(symbol, close)
 
     def run_for_capture(
         self,
@@ -2752,8 +2764,10 @@ class AllNSEMinutePredictor:
         worker_root: str | Path | None = None,
         *,
         drive_only: bool = False,
+        isolate_session_state: bool = False,
     ) -> dict[str, Any]:
         """Predict only for captured selected-roster symbols and write eligible rows to Drive."""
+        isolate_state = bool(isolate_session_state)
         capture_manifest = capture_manifest or {}
         if not capture_manifest.get("cycle_minute_ist"):
             return {
@@ -2847,7 +2861,20 @@ class AllNSEMinutePredictor:
         # Restore the previous predicted close before choosing inference rows:
         # per-symbol actuals may be missing, and those slots must still chain
         # their calculation to the last predicted value for the session.
-        self._reset_reference_prices_for_cycle(minute)
+        # Isolated backlog-drain runs use a cycle-local map so they never
+        # mutate live session state (_previous_predicted_close / _reference_price_date).
+        if isolate_state:
+            with self._lock:
+                seed_refs = (
+                    dict(self._previous_predicted_close)
+                    if self._reference_price_date in (None, minute.date())
+                    else {}
+                )
+            reference_prices = self._load_previous_predicted_close(minute, base=seed_refs)
+        else:
+            with self._lock:
+                self._reset_reference_prices_for_cycle(minute)
+                reference_prices = dict(self._previous_predicted_close)
         snapshot_rows = quote_frame.to_dict(orient="records")
         snapshot_symbols = sorted({
             str(row.get("symbol") or "").strip().upper()
@@ -2868,22 +2895,23 @@ class AllNSEMinutePredictor:
         # chained forecasts when earlier slots produced predicted closes. Only
         # stop when there is neither a usable actual nor a prior prediction.
         chained_reference_candidates = {
-            symbol for symbol in self._previous_predicted_close
+            symbol for symbol in reference_prices
             if symbol in self._history
         }
         if not quote_by_symbol and not chained_reference_candidates:
             quote_validation_errors = _snapshot_quote_error_counts(snapshot_rows, minute)
             quote_diagnostics = _snapshot_quote_diagnostics(snapshot_rows, minute)
-            with self._lock:
-                self._last_minute = minute_key
-                self._last_health = {
-                    "status": "NO_ELIGIBLE_SYMBOLS",
-                    "last_capture_minute_ist": minute_key,
-                    "last_prediction_count": 0,
-                    "last_persistence_status": "SOURCE_SNAPSHOT_STORED",
-                    "universe_symbols": expected_universe_count,
-                    "history_symbols": len(self._history),
-                }
+            if not isolate_state:
+                with self._lock:
+                    self._last_minute = minute_key
+                    self._last_health = {
+                        "status": "NO_ELIGIBLE_SYMBOLS",
+                        "last_capture_minute_ist": minute_key,
+                        "last_prediction_count": 0,
+                        "last_persistence_status": "SOURCE_SNAPSHOT_STORED",
+                        "universe_symbols": expected_universe_count,
+                        "history_symbols": len(self._history),
+                    }
             self._log(
                 "all_nse_minute_prediction_skipped_no_eligible_symbols",
                 cycle_minute_ist=minute_key,
@@ -2924,7 +2952,7 @@ class AllNSEMinutePredictor:
 
         if not drive_only:
             self.start()
-        if self._last_minute == minute_key:
+        if not isolate_state and self._last_minute == minute_key:
             return {"status": "DUPLICATE_MINUTE_SKIPPED", "cycle_minute_ist": minute_key}
 
         # GitHub's compiler consumes only durable Drive inputs; it must never call INDstocks.
@@ -2953,7 +2981,7 @@ class AllNSEMinutePredictor:
             # fresh forecast when an earlier slot produced a predicted close.
             # That previous predicted value becomes this slot's reference base.
             fallback_symbols = sorted(
-                symbol for symbol in self._previous_predicted_close
+                symbol for symbol in reference_prices
                 if symbol in histories
             )
             symbols = sorted(set(quote_symbols) | set(fallback_symbols))
@@ -3028,7 +3056,7 @@ class AllNSEMinutePredictor:
 
         for symbol in symbols:
             quote = quote_by_symbol.get(symbol)
-            previous_predicted_close = self._previous_predicted_close.get(symbol)
+            previous_predicted_close = reference_prices.get(symbol)
             hist = histories.get(symbol, pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"]))
             hist = hist.copy()
             # Point-in-time safety: the actual quote and derived volume delta may
@@ -3287,7 +3315,7 @@ class AllNSEMinutePredictor:
                     # Look up this symbol's own chained base. The outer loop
                     # variable is no longer in scope here (this loop runs after
                     # all symbols have been queued).
-                    chained_reference_price = self._previous_predicted_close.get(symbol)
+                    chained_reference_price = reference_prices.get(symbol)
                     if inference_error:
                         row.update({
                             "prediction_status": "MODEL_INFERENCE_ERROR",
@@ -3483,7 +3511,10 @@ class AllNSEMinutePredictor:
                     # Remember this cycle's predicted close so the next slot can
                     # use it as reference when its own actual hasn't arrived yet.
                     if effective_predicted_price is not None:
-                        self._previous_predicted_close[symbol] = effective_predicted_price
+                        reference_prices[symbol] = effective_predicted_price
+                        if not isolate_state:
+                            with self._lock:
+                                self._previous_predicted_close[symbol] = effective_predicted_price
             except Exception as exc:
                 model_failures += len(feature_rows)
                 for row in current_rows:
@@ -3643,24 +3674,25 @@ class AllNSEMinutePredictor:
             self._log("selection_research_unavailable", error_type=type(exc).__name__)
         persisted = self._persist(records, manifest, minute)
         persistence_confirmed = str(persisted.get("status") or "").upper() in {"STORED", "OK", "PARTIAL"}
-        with self._lock:
-            # A successfully stored per-stock result must not be reprocessed.
-            # Persistence errors remain retryable so transient Drive failures recover.
-            if persistence_confirmed:
-                self._last_minute = minute_key
-            self._last_health = {
-                **persisted,
-                "status": persisted.get("status"),
-                "history_ready": self._seed_ready,
-                "history_seed_complete": history_seed_complete,
-                "universe_symbols": len(self._symbols) or len(symbols),
-                "history_symbols": seed_coverage_symbols,
-                "last_capture_minute_ist": minute.isoformat(),
-                "last_prediction_count": prediction_count,
-                "last_persistence_status": persisted.get("status"),
-                "data_limited_count": data_limited_count,
-                "missing_quote_count": missing_quotes,
-            }
+        if not isolate_state:
+            with self._lock:
+                # A successfully stored per-stock result must not be reprocessed.
+                # Persistence errors remain retryable so transient Drive failures recover.
+                if persistence_confirmed:
+                    self._last_minute = minute_key
+                self._last_health = {
+                    **persisted,
+                    "status": persisted.get("status"),
+                    "history_ready": self._seed_ready,
+                    "history_seed_complete": history_seed_complete,
+                    "universe_symbols": len(self._symbols) or len(symbols),
+                    "history_symbols": seed_coverage_symbols,
+                    "last_capture_minute_ist": minute.isoformat(),
+                    "last_prediction_count": prediction_count,
+                    "last_persistence_status": persisted.get("status"),
+                    "data_limited_count": data_limited_count,
+                    "missing_quote_count": missing_quotes,
+                }
         self._log(
             "all_nse_minute_prediction_actual_capture",
             cycle_minute_ist=minute.isoformat(),

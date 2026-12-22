@@ -1,16 +1,32 @@
-name: Read Cloud Run retrain job logs
+name: Read Cloud Run logs
 
 on:
   workflow_dispatch:
     inputs:
       job:
-        description: "Cloud Run job name"
+        description: "Cloud Run job or service name"
         required: false
         default: "to-close-retrain"
+      resource_type:
+        description: "job (default) or service"
+        required: false
+        default: "job"
+        type: choice
+        options:
+          - "job"
+          - "service"
       limit:
         description: "Max log entries"
         required: false
         default: "500"
+      since:
+        description: "Optional RFC3339 start timestamp (e.g. 2026-12-21T03:45:00Z)"
+        required: false
+        default: ""
+      until:
+        description: "Optional RFC3339 end timestamp (e.g. 2026-12-21T10:05:00Z)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -21,8 +37,11 @@ jobs:
     timeout-minutes: 15
     env:
       PROJECT_ID: indian-market-trading
-      JOB: ${{ inputs.job || 'to-close-retrain' }}
+      TARGET_NAME: ${{ inputs.job || 'to-close-retrain' }}
+      RESOURCE_TYPE: ${{ inputs.resource_type || 'job' }}
       LIMIT: ${{ inputs.limit || '500' }}
+      SINCE: ${{ inputs.since || '' }}
+      UNTIL: ${{ inputs.until || '' }}
     steps:
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v2
@@ -33,16 +52,42 @@ jobs:
         uses: google-github-actions/setup-gcloud@v2
         with:
           project_id: indian-market-trading
-      - name: Dump job logs
+      - name: Dump Cloud Run logs
         shell: bash
         run: |
           set -uo pipefail
-          echo "EXECUTIONS:"
-          gcloud run jobs executions list --job="$JOB" --project="$PROJECT_ID" --region=asia-south1 --limit=3 \
-            --format='table(name,status.startTime,status.completionTime,status.conditions[0].status,status.conditions[0].message)' || true
+          if [[ "$RESOURCE_TYPE" == "service" ]]; then
+            echo "REVISIONS:"
+            gcloud run revisions list --service="$TARGET_NAME" --project="$PROJECT_ID" --region=asia-south1 --limit=5 \
+              --format='table(metadata.name,metadata.creationTimestamp,status.conditions[0].status)' || true
+            FILTER="resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"$TARGET_NAME\""
+          elif [[ "$RESOURCE_TYPE" == "job" ]]; then
+            echo "EXECUTIONS:"
+            gcloud run jobs executions list --job="$TARGET_NAME" --project="$PROJECT_ID" --region=asia-south1 --limit=3 \
+              --format='table(name,status.startTime,status.completionTime,status.conditions[0].status,status.conditions[0].message)' || true
+            FILTER="resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$TARGET_NAME\""
+          else
+            echo "::error::Unsupported resource_type: $RESOURCE_TYPE (expected 'job' or 'service')"
+            exit 1
+          fi
+          if [[ -n "$SINCE" ]]; then
+            if ! [[ "$SINCE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$ ]]; then
+              echo "::error::Invalid since RFC3339 timestamp: $SINCE"
+              exit 1
+            fi
+            FILTER="$FILTER AND timestamp>=\"$SINCE\""
+          fi
+          if [[ -n "$UNTIL" ]]; then
+            if ! [[ "$UNTIL" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$ ]]; then
+              echo "::error::Invalid until RFC3339 timestamp: $UNTIL"
+              exit 1
+            fi
+            FILTER="$FILTER AND timestamp<=\"$UNTIL\""
+          fi
+          echo "FILTER=$FILTER"
           echo "=== LOGS (oldest first) ==="
           gcloud logging read \
-            "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$JOB\"" \
+            "$FILTER" \
             --project="$PROJECT_ID" --limit="$LIMIT" --order=desc \
-            --format='value(timestamp,textPayload)' 2>/dev/null \
+            --format='value(timestamp,textPayload,jsonPayload)' 2>/dev/null \
             | tac

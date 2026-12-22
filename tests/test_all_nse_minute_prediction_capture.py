@@ -459,6 +459,95 @@ def test_missing_actual_uses_previous_predicted_close_as_reference(tmp_path, mon
     assert predictor._previous_predicted_close["AAA"] == pytest.approx(111.1)
 
 
+def test_isolated_drive_only_drain_does_not_overwrite_live_session_state(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from all_nse_minute_prediction_capture import AllNSEMinutePredictor
+
+    monkeypatch.setattr(
+        "prediction_universe.authoritative_roster",
+        lambda: ["AAA"] + [f"EXTRA{i:03d}" for i in range(499)],
+    )
+
+    drain_minute = pd.Timestamp("2026-10-28 10:15:00", tz=IST)
+    live_minute = pd.Timestamp("2026-10-28 11:30:00", tz=IST)
+    predictor = AllNSEMinutePredictor(tmp_path)
+    predictor._seed_ready = True
+    predictor._seed_complete = True
+    predictor._seed_status = "READY"
+    predictor._symbols = ["AAA"]
+    predictor._trained_symbols = {"AAA"}
+    predictor._model_status = {
+        "training_symbol_count": 1,
+        "trained_until": "2026-10-27T09:15:00+00:00",
+        "manifest_sha256_match": True,
+    }
+    predictor._load_completed_fno_context = lambda _minute: ({}, "UNAVAILABLE", None)
+    predictor._history = {
+        "AAA": pd.DataFrame(
+            {"Open": [99.0], "High": [101.0], "Low": [98.0], "Close": [100.0], "Volume": [1000.0]},
+            index=pd.DatetimeIndex([drain_minute], tz=IST, name="Datetime"),
+        )
+    }
+    predictor._market_history = pd.DataFrame(
+        columns=["Open", "High", "Low", "Close", "Volume"],
+        index=pd.DatetimeIndex([], tz=IST, name="Datetime"),
+    )
+    predictor._model_api = SimpleNamespace(
+        FEATURES=["f1"],
+        _latest_features=lambda price_df, market_df=None, fno=None, decision_timestamp=None: {"f1": 100.0},
+    )
+    predictor._classifier = SimpleNamespace(predict_proba=lambda frame: np.array([[0.3, 0.7]]))
+    predictor._regressor = SimpleNamespace(predict=lambda frame: np.array([0.02]))
+    predictor._last_minute = live_minute.isoformat()
+    predictor._last_health = {"last_capture_minute_ist": live_minute.isoformat(), "status": "STORED"}
+    predictor._reference_price_date = live_minute.date()
+    predictor._previous_predicted_close = {"AAA": 250.0}
+
+    snapshot_dir = tmp_path / "all_universe_minute_snapshots"
+    snapshot_dir.mkdir(parents=True)
+    pd.DataFrame([
+        {
+            "symbol": "AAA",
+            "instrument_code": "NSE_1",
+            "cycle_minute_ist": drain_minute.isoformat(),
+            "quote_status": "PASS",
+            "actual_observed_price": 100.0,
+            "quote_observed_at_ist": (drain_minute + pd.Timedelta(seconds=2)).isoformat(),
+            "day_volume": 10000,
+        }
+    ]).to_parquet(snapshot_dir / f"snapshot_{drain_minute:%Y%m%d_%H%M}.parquet", index=False)
+
+    class FakeDriveStore:
+        def upload_or_update(self, local_path, remote_relative_path, mime_type="application/octet-stream"):
+            return {"status": "OK", "action": "created", "remote_path": remote_relative_path, "file_id": "id"}
+
+    monkeypatch.setattr("persistent_store.GoogleDriveStore", FakeDriveStore)
+
+    result = predictor.run_for_capture(
+        {
+            "cycle_minute_ist": drain_minute.isoformat(),
+            "status": "STORED",
+            "snapshot_persisted": True,
+            "expected_symbol_count": 500,
+            "row_count": 1,
+            "snapshot_drive_path": (
+                "production_data/all_universe_minute_snapshots/"
+                f"{drain_minute:%Y/%m/%d}/snapshot_{drain_minute:%Y%m%d_%H%M}.parquet"
+            ),
+        },
+        worker_root=tmp_path,
+        drive_only=True,
+        isolate_session_state=True,
+    )
+
+    assert result["status"] == "STORED"
+    assert predictor._last_minute == live_minute.isoformat()
+    assert predictor._last_health["last_capture_minute_ist"] == live_minute.isoformat()
+    assert predictor._reference_price_date == live_minute.date()
+    assert predictor._previous_predicted_close == {"AAA": 250.0}
+
+
 def test_prediction_close_helper_restores_the_last_predicted_value():
     frame = pd.DataFrame([
         {
