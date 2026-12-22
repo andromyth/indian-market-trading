@@ -1758,6 +1758,40 @@ def test_model_drive_path_resolves_complete_bundle_nested_in_models_tree():
     assert model._discover_model_bundle_folder(Store(), "models-id") == "folder-exact-bundle"
 
 
+def test_legacy_manifest_refresh_cools_down_after_hash_mismatch(tmp_path, monkeypatch):
+    import json
+    import all_nse_intraday_model as model
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "bar_interval_minutes": 5,
+                "classifier_sha256": "expected-clf",
+                "regressor_sha256": "expected-reg",
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls = []
+
+    def fake_ensure_artifacts(force_refresh=False):
+        calls.append(force_refresh)
+
+    monkeypatch.setattr(model, "LOCAL_MANIFEST", manifest_path)
+    monkeypatch.setattr(model, "LOCAL_CLASSIFIER", tmp_path / "missing_clf.joblib")
+    monkeypatch.setattr(model, "LOCAL_REGRESSOR", tmp_path / "missing_reg.joblib")
+    monkeypatch.setattr(model, "_ensure_artifacts", fake_ensure_artifacts)
+    monkeypatch.setattr(model, "_MANIFEST_REFRESH_COOLDOWN_SECONDS", 900.0)
+    monkeypatch.setattr(model, "_MANIFEST_LAST_FAILED_REFRESH_AT", None)
+    monkeypatch.setattr(model, "_MANIFEST_LAST_REFRESH_ERROR", None)
+
+    model._manifest()
+    model._manifest()
+
+    assert calls == [False, True]
+
+
 def test_drive_only_market_context_never_refreshes_from_yahoo(monkeypatch):
     minute = pd.Timestamp("2026-10-21 10:05:00", tz=IST)
     predictor = object.__new__(capture.AllNSEMinutePredictor)

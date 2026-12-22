@@ -1140,6 +1140,33 @@ def test_resource_usage_reports_peak_rss_and_cpu():
     assert usage["cpu_seconds"] >= 0
 
 
+def test_watchlist_prediction_skips_legacy_fallback_by_default(monkeypatch):
+    import autonomous_intraday_worker as worker
+    import all_nse_intraday_model as legacy
+    import champion_model_api as champion
+
+    monkeypatch.delenv("AUTONOMOUS_LEGACY_FALLBACK", raising=False)
+    monkeypatch.setattr(legacy, "model_status", lambda: pytest.fail("legacy fallback must not run by default"))
+    monkeypatch.setattr(champion, "_CFG", {"store": object()})
+    monkeypatch.setattr(champion, "model_status", lambda: {"manifest_sha256_match": True, "features": ["f1"]})
+    monkeypatch.setattr(champion, "prepare_market_features", lambda _mkt: None)
+
+    def fail_features(*args, **kwargs):
+        raise ValueError("Feature row unavailable: missing opening bar")
+
+    monkeypatch.setattr(champion, "_latest_features", fail_features)
+    idx = pd.date_range("2026-12-21 09:20", periods=4, freq="5min", tz=IST)
+    bars = pd.DataFrame(
+        {"Open": 100.0, "High": 101.0, "Low": 99.0, "Close": 100.5, "Volume": 1000.0},
+        index=idx,
+    )
+    rows = worker._predict_session_close_5m("FOCUS", bars, bars, idx[-1])
+
+    assert len(rows) == 1
+    assert rows[0]["signal"] == "HOLD"
+    assert "Feature row unavailable" in rows[0]["reason"]
+
+
 def test_resample_1m_to_5m_close_produces_close_stamped_bars_and_preserves_nan_volume():
     from autonomous_intraday_worker import resample_1m_to_5m_close
 
