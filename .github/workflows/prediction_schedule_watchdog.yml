@@ -2,10 +2,11 @@ name: Prediction schedule watchdog
 
 # In-session backstop for the Cloud Run intraday pipeline. Every ten minutes it
 # reads the newest persisted prediction pointer from Google Drive and, when the
-# pointer is older than 15 minutes or slots are missing, dispatches the
+# pointer is older than 15 minutes or 2+ slots are missing, dispatches the
 # Drive-only compiler in recover mode. GitHub cron is throttled in this
-# repository, so this is a best-effort backstop; the Cloud Run tick's in-session
-# backlog drain is the primary guarantee.
+# repository, so deploy_actions_dispatcher.yml also creates an external Cloud
+# Scheduler trigger (`gh-actions-prediction-watchdog`); the Cloud Run tick's
+# in-session backlog drain remains the primary guarantee.
 on:
   workflow_dispatch:
   schedule:
@@ -119,10 +120,20 @@ jobs:
           except Exception as exc:  # noqa: BLE001 - watchdog must never crash the schedule
               print(json.dumps({"status": "HEALTH_ERROR", "error": f"{type(exc).__name__}: {exc}"}))
 
+          trading_day = health.get("trading_day")
+          if trading_day is False:
+              print(json.dumps({
+                  "status": "NON_TRADING_DAY",
+                  "now_ist": now.isoformat(),
+              }))
+              sys.exit(0)
+
           age = health.get("prediction_age_minutes")
           missing = health.get("prediction_missing_slots")
           fresh = bool(health.get("prediction_fresh"))
-          needs_recover = (not fresh) or (isinstance(missing, int) and missing > 0)
+          # Ignore a single missing slot when the pointer is still fresh so the
+          # currently running 5-minute slot does not trigger a recovery compile.
+          needs_recover = (not fresh) or (isinstance(missing, int) and missing >= 2)
           print(json.dumps({
               "status": "HEALTH",
               "prediction_age_minutes": age,
