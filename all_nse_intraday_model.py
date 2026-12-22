@@ -12,6 +12,8 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -374,16 +376,63 @@ def _ensure_artifacts(force_refresh: bool = False) -> None:
             _download_artifact_atomically(remote, local)
 
 
+_MANIFEST_REFRESH_COOLDOWN_SECONDS = max(
+    0.0, float(os.getenv("ALL_NSE_LEGACY_REFRESH_COOLDOWN_SECONDS") or 900.0)
+)
+_MANIFEST_LAST_FAILED_REFRESH_AT: float | None = None
+_MANIFEST_LAST_REFRESH_ERROR: Exception | None = None
+
+
 def _manifest() -> dict[str, Any]:
-    _ensure_artifacts()
+    global _MANIFEST_LAST_FAILED_REFRESH_AT, _MANIFEST_LAST_REFRESH_ERROR
+    now_mono = time.monotonic()
+    in_cooldown = (
+        _MANIFEST_LAST_FAILED_REFRESH_AT is not None
+        and _MANIFEST_REFRESH_COOLDOWN_SECONDS > 0.0
+        and (now_mono - _MANIFEST_LAST_FAILED_REFRESH_AT) < _MANIFEST_REFRESH_COOLDOWN_SECONDS
+    )
+    if not LOCAL_MANIFEST.is_file() or LOCAL_MANIFEST.stat().st_size == 0:
+        if in_cooldown and _MANIFEST_LAST_REFRESH_ERROR is not None:
+            raise _MANIFEST_LAST_REFRESH_ERROR
+        try:
+            _ensure_artifacts()
+        except Exception as exc:
+            _MANIFEST_LAST_FAILED_REFRESH_AT = time.monotonic()
+            _MANIFEST_LAST_REFRESH_ERROR = exc
+            raise
+    else:
+        if not in_cooldown:
+            try:
+                _ensure_artifacts()
+            except Exception as exc:
+                _MANIFEST_LAST_FAILED_REFRESH_AT = time.monotonic()
+                _MANIFEST_LAST_REFRESH_ERROR = exc
+                if not LOCAL_MANIFEST.is_file():
+                    raise
     manifest = json.loads(LOCAL_MANIFEST.read_text(encoding="utf-8"))
     # A container image can contain older local model files while Drive already
     # has a newer manifest. Previously these cached files were never refreshed,
     # so valid forecasts could be blocked indefinitely by a hash mismatch.
-    # Refresh the manifest and both estimators once; never bypass the hash gate.
+    # Refresh the manifest and both estimators at most once per cooldown window;
+    # never bypass the hash gate.
     if not _artifact_hashes_match(manifest):
-        _ensure_artifacts(force_refresh=True)
-        manifest = json.loads(LOCAL_MANIFEST.read_text(encoding="utf-8"))
+        if not in_cooldown:
+            try:
+                _ensure_artifacts(force_refresh=True)
+                manifest = json.loads(LOCAL_MANIFEST.read_text(encoding="utf-8"))
+            except Exception as exc:
+                _MANIFEST_LAST_FAILED_REFRESH_AT = time.monotonic()
+                _MANIFEST_LAST_REFRESH_ERROR = exc
+                raise
+            if not _artifact_hashes_match(manifest):
+                _MANIFEST_LAST_FAILED_REFRESH_AT = time.monotonic()
+                _MANIFEST_LAST_REFRESH_ERROR = None
+            else:
+                _MANIFEST_LAST_FAILED_REFRESH_AT = None
+                _MANIFEST_LAST_REFRESH_ERROR = None
+    else:
+        _MANIFEST_LAST_FAILED_REFRESH_AT = None
+        _MANIFEST_LAST_REFRESH_ERROR = None
     return manifest
 
 _MODEL_CACHE = {}

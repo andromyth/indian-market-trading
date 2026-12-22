@@ -476,7 +476,21 @@ def _predict_session_close_5m(
     except Exception as exc:
         champion_error = f"{type(exc).__name__}: {exc}"
 
-    # Fallback to the session-close 5m multifactor bundle (handles warm-up / single-day bars).
+    # The legacy 5m bundle is retired in production; calling it when a watchlist
+    # symbol fails champion feature building previously triggered repeated Drive
+    # model-folder crawls (~176s/tick on 2026-12-21) and starved ALL-NSE capture.
+    if os.getenv("AUTONOMOUS_LEGACY_FALLBACK", "0").strip().lower() not in {"1", "true", "yes", "on"}:
+        return [{
+            "symbol": root,
+            "horizon_min": int(horizon_min),
+            "calibration_horizon_min": int(CALIBRATION_HORIZON_MINUTES),
+            "prediction_horizon": HORIZON_NAME,
+            "decision_timestamp": slot.isoformat(),
+            "signal": "HOLD",
+            "reason": champion_error or "Champion model unavailable (legacy fallback disabled)",
+        }]
+
+    # Opt-in fallback to the session-close 5m multifactor bundle.
     try:
         import all_nse_intraday_model as legacy
 
