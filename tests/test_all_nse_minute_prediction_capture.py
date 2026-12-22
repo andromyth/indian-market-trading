@@ -304,7 +304,8 @@ def test_run_for_capture_predicts_only_stock_with_stored_quote_without_universe_
     assert "quality_gate_pass" not in saved_manifest
 
 
-def test_missing_actual_uses_previous_predicted_close_as_reference(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", [None, "HOLD", "PAPER", "UNAVAILABLE"])
+def test_missing_actual_uses_previous_predicted_close_as_reference(tmp_path, monkeypatch, mode):
     from types import SimpleNamespace
 
     from all_nse_minute_prediction_capture import AllNSEMinutePredictor
@@ -364,7 +365,16 @@ def test_missing_actual_uses_previous_predicted_close_as_reference(tmp_path, mon
     )
     # AAA already has a predicted close from an earlier slot; its current
     # quote below is invalid, so this slot must chain to that value.
-    predictor._previous_predicted_close = {"AAA": 110.0}
+    # A previous forecast exists for BBB too, but the fresh actual must take priority.
+    predictor._previous_predicted_close = {"AAA": 110.0, "BBB": 205.0}
+    if mode:
+        predictor._model_status.update(status="CHAMPION", model_family="hgb_logistic_ensemble",
+                                       trained_through="2026-10-27", serving_reason="cached")
+        if mode != "UNAVAILABLE":
+            predictor._model_api.serving_policy = lambda: {
+                "horizons": {"close": {"mode": mode, "reason": "current reason"}}}
+        monkeypatch.setattr(capture.calibration_overlay_module, "resolve_mode",
+                            lambda _: pytest.fail("legacy overlay called for champion"))
     predictor._reference_price_date = minute.date()
 
     snapshot_dir = tmp_path / "all_universe_minute_snapshots"
@@ -435,6 +445,16 @@ def test_missing_actual_uses_previous_predicted_close_as_reference(tmp_path, mon
     assert bbb["reference_price"] == pytest.approx(202.25)
     assert bbb["reference_price_source"] == "ACTUAL_MARKET_VALUE"
     assert bbb["predicted_price_session_close"] == pytest.approx(204.2725)
+    if mode:
+        import json
+        manifest = json.loads((predictor.root / "2026/10/28/manifest_20261028_1130.json").read_text())
+        assert manifest["chained_reference_symbol_count"] == 1
+        assert manifest["model_trained_through"] == "2026-10-27"
+        assert bbb["model_family"] == "hgb_logistic_ensemble"
+        expected = "Serving policy unavailable" if mode == "UNAVAILABLE" else "current reason"
+        assert manifest["model_serving_reason"] == bbb["model_serving_reason"] == expected
+        assert bbb["signal"] == ("BUY" if mode == "PAPER" else "HOLD")
+        assert not bbb["calibration_applied"]
     # The next slot chains from this slot's predicted close.
     assert predictor._previous_predicted_close["AAA"] == pytest.approx(111.1)
 

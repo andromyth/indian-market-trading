@@ -585,3 +585,51 @@ def test_verify_only_never_repairs_or_contacts_worker(monkeypatch):
                                      "2026-12-16", "--verify-only"])
     assert gap.main() == 0
     assert checked == [(date(2026, 12, 16), ["AAA"], False)]
+
+
+def test_strict_retrain_waits_for_slow_backfill_then_verifies(monkeypatch, capsys):
+    import json
+    from types import SimpleNamespace
+    import pandas as pd
+    import consolidate_live_5m_into_archive as archive
+    import persistent_store
+    import prediction_universe
+
+    day = date(2026, 12, 21)
+    roster = ["AAA", "BBB"]
+    monkeypatch.setattr(persistent_store, "GoogleDriveStore", lambda: object())
+    monkeypatch.setattr(prediction_universe, "authoritative_roster", lambda: roster)
+    for name in ("_load_live_history_files", "_load_prediction_manifests", "_load_snapshot_files"):
+        monkeypatch.setattr(gap, name, lambda *_: [])
+    monkeypatch.setattr(gap, "discover_gap_state", lambda **kw: {
+        "needs_backfill": False, "gap_symbol_count": 0, "reason": "none", "missing_snapshot_slots": []})
+    monkeypatch.setattr(gap, "snapshot_symbol_gaps", lambda *_: {})
+    bars = pd.DataFrame({"Close": 100.}, index=pd.date_range("2026-12-21 09:20", periods=75,
+                                                             freq="5min", tz=gap.IST))
+    monkeypatch.setattr(archive, "_day_snapshots", lambda *_: {"AAA": bars, "BBB": bars.iloc[1:]})
+    monkeypatch.setattr(gap, "service_url", lambda: "https://example.test")
+    monkeypatch.setattr(gap, "identity_token", lambda _: "token")
+    clock = [0]
+    monkeypatch.setattr(gap, "time", SimpleNamespace(monotonic=lambda: clock[0],
+                        sleep=lambda s: clock.__setitem__(0, clock[0] + s)))
+    monkeypatch.setattr(gap, "backfill_state", lambda *_: {
+        "status": "RUNNING" if clock[0] < 1515 else "COMPLETED_WITH_GAPS",
+        "state": {"target_end_date": day.isoformat()}})
+    calls = []
+    monkeypatch.setattr(gap, "start_backfill", lambda url, token, session, symbols, exact_symbols:
+                        calls.append((symbols, exact_symbols)) or {"status": "BACKFILL_STARTED"})
+    checked = []
+    monkeypatch.setattr(gap, "verify_session", lambda store, session, symbols, repair:
+                        checked.append((session, symbols)) or 1)
+    for minutes in (12, 45):
+        clock[0] = 0
+        monkeypatch.setattr(sys, "argv", ["backfill", "--date", str(day), "--strict-session",
+                                         "--max-wait-minutes", str(minutes)])
+        assert gap.main() == 1  # timeout or failed coverage must never permit training
+        result = json.loads(capsys.readouterr().out.split("SAME_DAY_BACKFILL_JSON=")[-1])
+        assert result["symbols"] == result["gap_symbol_count"] == 1
+        assert result["reason"] == "strict_symbol_gaps"
+        assert result["status"] == ("TIMEOUT" if minutes == 12 else "COMPLETED_WITH_GAPS")
+        assert len(checked) == (0 if minutes == 12 else 1)
+    assert calls == [(["BBB"], True)] * 2
+    assert checked == [(day, roster)]

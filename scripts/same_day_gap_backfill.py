@@ -596,6 +596,7 @@ def main() -> int:
         + json.dumps(state, sort_keys=True),
         flush=True,
     )
+    affected = []
     if args.strict_session:
         import pandas as pd
         from consolidate_live_5m_into_archive import _day_snapshots, expected_session_slots
@@ -615,7 +616,8 @@ def main() -> int:
             "snapshots": snapshot_gaps, "bars": bar_gaps,
         }), flush=True)
         if affected:
-            state["needs_backfill"] = True
+            state.update(needs_backfill=True, gap_symbol_count=len(affected),
+                         reason="strict_symbol_gaps" if not state["needs_backfill"] else state["reason"])
         if not state["needs_backfill"] and not args.dry_run:
             return verify_session(store, session_date, roster, repair=args.repair_snapshots)
     if not state["needs_backfill"]:
@@ -626,7 +628,7 @@ def main() -> int:
         )
         return 0
 
-    symbols = (
+    symbols = affected or (
         [part.strip().upper() for part in args.symbols.split(",") if part.strip()]
         if args.symbols
         else roster
@@ -644,7 +646,7 @@ def main() -> int:
 
     url = service_url()
     token = identity_token(url)
-    symbols_mode = (
+    symbols_mode = "exact_symbols" if affected else (
         "explicit" if backfill_symbol_argument(symbols) else "runner_gap_detection"
     )
     force = str(os.getenv("SAME_DAY_BACKFILL_FORCE") or "").strip().lower() in {

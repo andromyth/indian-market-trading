@@ -741,6 +741,9 @@ class AllNSEMinutePredictor:
 
     def _apply_calibration_overlay(self, row: dict[str, Any]) -> dict[str, Any]:
         """Fail-open, version-specific calibration; SHADOW never changes live outputs."""
+        # The champion already applies its own probability calibration.
+        if self._model_status.get("status") == "CHAMPION":
+            return row
         mode = calibration_overlay_module.resolve_mode(
             os.getenv("ALL_NSE_CALIBRATION_MODE", "off")
         )
@@ -2964,7 +2967,7 @@ class AllNSEMinutePredictor:
             nifty_price, nifty_observed_at, nifty_error = None, None, "LIVE_INDEX_QUOTE_NOT_REQUESTED_IN_DRIVE_ONLY_MODE"
         else:
             nifty_price, nifty_observed_at, nifty_error = self._fetch_current_nifty_quote()
-        serving_mode = None
+        serving_mode = serving_reason = None
         try:
             # A swapped champion is picked up at the start of a bar, never mid-batch.
             try:
@@ -2980,7 +2983,15 @@ class AllNSEMinutePredictor:
             model_error = f"{type(exc).__name__}: {str(exc)[:240]}"
         else:
             model_error = None
-            serving_mode = _model_serving_mode(self._model_api)
+            if self._model_status.get("status") == "CHAMPION":
+                # The cached model can outlive today's serving permission.
+                try:
+                    policy = self._model_api.serving_policy()["horizons"]["close"]
+                    serving_mode, serving_reason = policy["mode"], policy["reason"]
+                except Exception:
+                    serving_mode, serving_reason = "HOLD", "Serving policy unavailable"
+            else:
+                serving_mode = _model_serving_mode(self._model_api)
 
         fno_context_by_symbol: dict[str, dict[str, Any]] = {}
         fno_context_status = "NOT_ATTEMPTED"
@@ -3049,6 +3060,7 @@ class AllNSEMinutePredictor:
                 ),
                 snapshot_date=minute.date(),
             )
+            quote_info["model_family"] = self._model_status.get("model_family", quote_info["model_family"])
             quote_good = _snapshot_quote_error(quote, minute) is None
             if quote_good and raw_day_volume is not None:
                 quote_actuals[symbol] = {"day_volume": raw_day_volume, "date": minute.date()}
@@ -3188,6 +3200,8 @@ class AllNSEMinutePredictor:
             })
         signal_min_edge = _model_signal_min_edge(self._model_api)
         buy_threshold, sell_threshold = _model_signal_thresholds(self._model_api)
+        if serving_mode == "HOLD":
+            buy_threshold, sell_threshold = 1.01, -0.01
         if feature_rows and not model_error:
             try:
                 x = inference_frame
@@ -3342,6 +3356,7 @@ class AllNSEMinutePredictor:
                         "signal": signal,
                         "trained_for_symbol": trained_for_symbol,
                         "model_serving_mode": serving_mode,
+                        "model_serving_reason": serving_reason,
                         "signal_min_edge": signal_min_edge,
                         "served_features_json": served_features_json,
                         "prediction_horizon": HORIZON_NAME,
@@ -3360,7 +3375,6 @@ class AllNSEMinutePredictor:
                             else "MEDIUM" if abs(probability - 0.5) >= 0.12
                             else "LOW"
                         ),
-                        "model_family": "logistic_regression+ridge",
                         "model_target": TARGET_NAME,
                         "model_coverage_symbols": model_coverage_symbols,
                         "feature_count": feature_count_total,
@@ -3515,6 +3529,8 @@ class AllNSEMinutePredictor:
         untrained_symbol_count = sum(
             1 for row in records if row.get("trained_for_symbol") is False
         )
+        chained_count = sum(row.get("reference_price_source") == "PREVIOUS_PREDICTED_CLOSE"
+                            for row in records)
         trained_symbol_manifest_available = bool(self._trained_symbols)
         refresh_batch_count = int(history_refresh.get("batch_count") or 0)
         refresh_failed_batches = int(history_refresh.get("failed_batches") or 0)
@@ -3544,7 +3560,7 @@ class AllNSEMinutePredictor:
             "eligible_symbol_count": len(quote_symbols),
             "skipped_missing_quote_count": missing_quotes,
             "skipped_missing_quote_symbols": skipped_quote_symbols[:100],
-            "chained_reference_symbol_count": len(fallback_symbols),
+            "chained_reference_symbol_count": chained_count,
             "chained_reference_policy": "PREVIOUS_PREDICTED_CLOSE_WHEN_CURRENT_QUOTE_MISSING",
             "row_count": len(records),
             "actual_quote_count": len(quote_symbols),
@@ -3563,6 +3579,9 @@ class AllNSEMinutePredictor:
             "model_target": TARGET_NAME,
             "prediction_horizon": HORIZON_NAME,
             "model_status": seed_status,
+            "model_serving_mode": serving_mode,
+            "model_serving_reason": serving_reason,
+            "model_trained_through": self._model_status.get("trained_through"),
             "history_ready": history_ready,
             "history_seed_complete": history_seed_complete,
             "history_seed_universe_source": seed_universe_source,
@@ -3646,7 +3665,7 @@ class AllNSEMinutePredictor:
             "all_nse_minute_prediction_actual_capture",
             cycle_minute_ist=minute.isoformat(),
             inference_symbol_count=len(symbols),
-            chained_reference_symbol_count=len(fallback_symbols),
+            chained_reference_symbol_count=chained_count,
             prediction_count=prediction_count,
             missing_quote_count=missing_quotes,
             data_limited_count=data_limited_count,
@@ -3669,7 +3688,7 @@ class AllNSEMinutePredictor:
             "cycle_minute_ist": minute.isoformat(),
             "expected_symbol_count": expected_universe_count,
             "eligible_symbol_count": len(quote_symbols),
-            "chained_reference_symbol_count": len(fallback_symbols),
+            "chained_reference_symbol_count": chained_count,
             "prediction_count": prediction_count,
             "missing_quote_count": missing_quotes,
             "data_limited_count": data_limited_count,

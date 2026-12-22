@@ -25,7 +25,7 @@ COLS = ["prediction_status", "trained_for_symbol", "data_limited", "decision_bar
         "target_timestamp", "prediction_horizon", "model_version", "model_serving_mode",
         "reference_price_source", "reference_price", "probability_up_session_close",
         "expected_return_session_close", "actual_quote_status", "forecast_key",
-        "error", "history_input_mode"]
+        "error", "history_input_mode", "model_serving_reason"]
 
 
 def encode(obj):
@@ -72,6 +72,7 @@ def audit_slot(slot, roster, snapshot, prediction, on_time=True):
     out["expected"] = pd.to_numeric(p.expected_return_session_close, errors="coerce")
     out["model_version"] = p.model_version
     out["mode"] = p.model_serving_mode
+    out["serving_reason"] = p.model_serving_reason
     out["trained"] = p.trained_for_symbol.eq(True)
     out["forecast_key"] = p.forecast_key
     out["prediction_status"] = p.prediction_status
@@ -183,6 +184,7 @@ def diagnostics(panel):
             "close_sources": close_sources,
             "reasons": forecast.reason.value_counts().to_dict(),
             "modes": sorted(forecast["mode"].dropna().unique()),
+            "serving_reasons": sorted(forecast.serving_reason.dropna().unique()) if "serving_reason" in forecast else [],
             "models": sorted(forecast.loc[forecast.reason.isin(["OK", "MISSING_CLOSE"]), "model_version"].unique()),
             "brier": float(((valid.p - valid.up) ** 2).mean()) if len(valid) else None,
             "reliability": bins.reset_index().round(5).to_dict("records")}
@@ -367,7 +369,7 @@ def timing_report(store, day, previous, roster_hash, panel):
     return {**report, "state_path": path, "state_hash": checksum}
 
 
-def publish(store, now):
+def publish(store, now, *, recovered_session=None):
     day = latest_auditable_nse_session(now)
     session = day.isoformat()
     target = next_trading_day(day)
@@ -379,6 +381,10 @@ def publish(store, now):
             "permissions": "UNVERIFIED", "shortlist": []}
     root = f"{ROOT}/{day:%Y/%m/%d}"
     latest = json.loads(_download_bytes(store, LATEST) or b"{}")
+    if recovered_session is not None and (
+            recovered_session != session or latest.get("session") != session
+            or latest.get("status") != "DATA_BLOCKED"):
+        return "NO_BLOCKED_SESSION_TO_RETRY"
     if latest.get("session", "") > session:
         return "NEWER_REPORT_EXISTS"
     if latest.get("session") == session and latest["status"] != "DATA_BLOCKED":
@@ -440,7 +446,10 @@ def publish(store, now):
 if __name__ == "__main__":
     from persistent_store import GoogleDriveStore
 
-    status = publish(GoogleDriveStore(), datetime.now(IST))
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--recovered-session", help="Retry only a matching DATA_BLOCKED report (YYYY-MM-DD)")
+    status = publish(GoogleDriveStore(), datetime.now(IST), recovered_session=parser.parse_args().recovered_session)
     print(f"After-hours selection {status} · NO_TRADE")
     if status in ("DATA_BLOCKED", "BENCHMARK_UNAVAILABLE"):
         print("::warning::Incomplete selection data. See the Selection view.")
