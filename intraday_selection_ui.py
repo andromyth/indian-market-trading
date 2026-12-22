@@ -698,6 +698,8 @@ def render(report, now, get_store=None):
         return
     st.subheader(f"{target:%A, %d %b %Y}")
     st.caption(f"Based on the {session:%d %b} close · Current 500-symbol roster")
+    for reason in report.get("serving_reasons", []):
+        st.caption(f"Model policy · {reason}")
     if report["status"] == "DATA_BLOCKED":
         st.error("DATA_BLOCKED · " + report["reason"])
         if report.get("coverage"):

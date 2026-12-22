@@ -129,7 +129,10 @@ def test_idempotent_and_repair(monkeypatch, stored):
     assert audit.publish(store, NOW) == "DATA_BLOCKED"
     assert not json.loads(data[audit.LATEST])["shortlist"]
     monkeypatch.setattr(audit, "inventory", normal)
-    assert audit.publish(store, NOW) == "WARMING"
+    assert audit.publish(store, NOW, recovered_session="2026-12-17") == "NO_BLOCKED_SESSION_TO_RETRY"
+    assert json.loads(data[audit.LATEST])["status"] == "DATA_BLOCKED"
+    assert audit.publish(store, NOW, recovered_session=DAY.isoformat()) == "WARMING"
+    assert audit.publish(store, NOW, recovered_session=DAY.isoformat()) == "NO_BLOCKED_SESSION_TO_RETRY"
     before = data.copy()
     assert audit.publish(store, NOW + timedelta(hours=1)) == "WARMING"
     assert before == data
@@ -494,3 +497,14 @@ def test_calibration_support_does_not_pool_model_versions(panel):
     assert report["max_settled_dates_per_profile"] == 1
     assert report["profiles_at_minimum_dates"] == 0
     assert t.calibration_support({})["max_settled_dates_per_profile"] == 0
+
+
+def test_current_serving_reason_survives_audit(panel):
+    snapshot, prediction = pair()
+    prediction["model_serving_reason"] = "STALE: model is 3 sessions behind the data"
+    frame = audit.audit_slot(SLOT, ROSTER, snapshot, prediction, on_time=False)
+    assert frame.reason.iloc[0] == "LATE_OR_REPAIRED"
+    assert frame.serving_reason.iloc[0] == prediction.model_serving_reason.iloc[0]
+    report = audit.diagnostics(panel.assign(serving_reason=frame.serving_reason.iloc[0]))
+    assert report["serving_reasons"] == [frame.serving_reason.iloc[0]]
+    assert audit.diagnostics(panel.drop(columns="serving_reason"))["serving_reasons"] == []

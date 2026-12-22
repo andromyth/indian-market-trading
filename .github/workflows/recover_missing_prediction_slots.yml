@@ -194,6 +194,12 @@ jobs:
           echo "Recovered slots in this run: $recovered"
           echo "Skipped unrecoverable slots in this run: $skipped"
 
+      - name: Retry a blocked selection audit after recovery
+        if: steps.session.outputs.trading_day == 'true'
+        env:
+          RECOVER_DATE: ${{ steps.session.outputs.date }}
+        run: python -u intraday_selection_audit.py --recovered-session "$RECOVER_DATE"
+
       - name: Save updated Drive history cache
         if: always()
         uses: actions/cache/save@v4

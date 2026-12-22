@@ -132,8 +132,8 @@ jobs:
         run: pip install -r requirements.txt
 
       # Collect the same-day provider gaps before consolidation and training.
-      # A deferred run (HTTP 423) exits cleanly; the coverage gate below will
-      # still block training if the archive is genuinely incomplete.
+      # Strict scheduled runs must finish the backfill and verify the requested session.
+      # The 82-symbol repair on 2026-12-21 took roughly 25 minutes.
       - name: Collect same-day missing 5m bars
         id: backfill
         if: ${{ !inputs.skip_gap_backfill }}
@@ -143,7 +143,7 @@ jobs:
           GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
           GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
           SESSION_DATE: ${{ inputs.session_date }}
-          MAX_WAIT_MINUTES: "12"
+          MAX_WAIT_MINUTES: ${{ github.event_name == 'schedule' && '45' || '12' }}
         run: |
           set -euo pipefail
           args=(--max-wait-minutes "$MAX_WAIT_MINUTES")
