@@ -358,3 +358,21 @@ def test_resolve_full_path_refuses_duplicate_final_folders(monkeypatch):
     monkeypatch.setattr(audit, "_list_children", lambda store, parent: children.get(parent, []))
     with pytest.raises(RuntimeError, match="AMBIGUOUS_DRIVE_FOLDER"):
         audit._find_folder(SimpleNamespace(root_id="root"), ["16"])
+
+
+def test_find_folders_returns_sorted_matches_across_duplicate_trees(monkeypatch):
+    from types import SimpleNamespace
+    import audit_all_universe_minute_snapshots as audit
+
+    def folder(name, folder_id):
+        return {"name": name, "id": folder_id, "mimeType": audit.FOLDER_MIME}
+
+    children = {
+        "root": [folder("11", "m2"), folder("11", "m1")],
+        "m1": [folder("23", "d23_b"), folder("23", "d23_a")],
+        "m2": [folder("23", "d23_c")],
+    }
+    monkeypatch.setattr(audit, "_list_children", lambda store, parent: children.get(parent, []))
+    store = SimpleNamespace(root_id="root")
+    assert audit._find_folders(store, ["11", "23"]) == ["d23_a", "d23_b", "d23_c"]
+    assert audit._find_folders(store, ["11", "24"]) == []
