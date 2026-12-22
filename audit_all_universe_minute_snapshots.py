@@ -63,12 +63,8 @@ def expected_prediction_minutes(
     return [key for key in expected_minutes(session_date, as_of=as_of) if key < close_key]
 
 
-def _find_folder(store: Any, parts: list[str]) -> str | None:
-    """Resolve the full path even if an intermediate folder name is duplicated.
-
-    A duplicate final folder is ambiguous: fail closed instead of choosing
-    one arbitrarily or silently combining potentially conflicting records.
-    """
+def _find_folders(store: Any, parts: list[str]) -> list[str]:
+    """Return every leaf folder ID matching ``parts`` in deterministic order."""
     parents = {store.root_id}
     for part in parts:
         parents = {
@@ -78,12 +74,24 @@ def _find_folder(store: Any, parts: list[str]) -> str | None:
             if item.get("name") == part and item.get("mimeType") == FOLDER_MIME
         }
         if not parents:
-            return None
-    if len(parents) != 1:
+            return []
+    return sorted(parents)
+
+
+def _find_folder(store: Any, parts: list[str]) -> str | None:
+    """Resolve the full path even if an intermediate folder name is duplicated.
+
+    A duplicate final folder is ambiguous: fail closed instead of choosing
+    one arbitrarily or silently combining potentially conflicting records.
+    """
+    matches = _find_folders(store, parts)
+    if not matches:
+        return None
+    if len(matches) != 1:
         raise RuntimeError(
-            f"AMBIGUOUS_DRIVE_FOLDER path={'/'.join(parts)} candidates={len(parents)}"
+            f"AMBIGUOUS_DRIVE_FOLDER path={'/'.join(parts)} candidates={len(matches)}"
         )
-    return next(iter(parents))
+    return matches[0]
 
 
 def _list_children(store: Any, folder_id: str) -> list[dict[str, Any]]:
@@ -93,7 +101,7 @@ def _list_children(store: Any, folder_id: str) -> list[dict[str, Any]]:
         args: dict[str, Any] = {
             "q": f"'{folder_id}' in parents and trashed = false",
             "spaces": "drive",
-            "fields": "nextPageToken,files(id,name,mimeType,size,modifiedTime)",
+            "fields": "nextPageToken,files(id,name,mimeType,size,modifiedTime,createdTime,md5Checksum)",
             "pageSize": 1000,
             "includeItemsFromAllDrives": True,
             "supportsAllDrives": True,

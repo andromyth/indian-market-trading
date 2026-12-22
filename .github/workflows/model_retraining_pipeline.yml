@@ -64,12 +64,16 @@ jobs:
           import json
           import os
           import urllib.request
-          from datetime import datetime
+          from datetime import datetime, timedelta
           from zoneinfo import ZoneInfo
 
           IST = ZoneInfo("Asia/Kolkata")
           now = datetime.now(IST)
           cutoff = now.replace(hour=15, minute=30, second=0, microsecond=0)
+          # If the 23:30 IST (18:00 UTC) fallback cron is delayed past midnight IST,
+          # compare against the prior day's afternoon cutoff rather than today's future one.
+          if now.time() < cutoff.time():
+              cutoff -= timedelta(days=1)
           repo = os.environ["GITHUB_REPOSITORY"]
           workflow = os.environ["WORKFLOW_FILE"]
           current = int(os.environ["GITHUB_RUN_ID"])
@@ -135,11 +139,19 @@ jobs:
           from zoneinfo import ZoneInfo
           from market_session_guard import is_nse_trading_day
 
-          now = datetime.now(ZoneInfo("Asia/Kolkata"))
+          IST = ZoneInfo("Asia/Kolkata")
+          now = datetime.now(IST)
           today = now.date()
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
           start_text = os.environ.get("REQUESTED_START_DATE", "").strip()
           end_text   = os.environ.get("REQUESTED_END_DATE",   "").strip()
-          end   = date.fromisoformat(end_text)   if end_text   else today
+          if end_text:
+              end = date.fromisoformat(end_text)
+          elif event_name == "schedule" and now.time() < time(15, 30):
+              # Delayed fallback cron crossed midnight IST: target the session that just closed.
+              end = today - timedelta(days=1)
+          else:
+              end = today
           start = date.fromisoformat(start_text) if start_text else end - timedelta(days=29)
           if end < start:
               raise SystemExit("learning end date is before start date")

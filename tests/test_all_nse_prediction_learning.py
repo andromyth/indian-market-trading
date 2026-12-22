@@ -583,3 +583,137 @@ def test_matcher_falls_back_to_model_values_when_raw_columns_exist_but_are_null(
     assert result.loc[0, "probability_up"] == pytest.approx(0.62)
     assert result.loc[0, "expected_return"] == pytest.approx(0.01)
     assert result.loc[0, "actual_return"] == pytest.approx(0.02)
+
+
+def test_merge_day_folder_files_ignores_empty_and_merges_disjoint_folders():
+    report = {}
+    entries = [
+        ("f_empty", []),
+        ("f_a", [
+            {"id": "m1", "name": "manifest_20261123_0915.json", "size": "10", "md5Checksum": "aaa"},
+            {"id": "s1", "name": "snapshot_20261123_0915.parquet", "size": "100", "md5Checksum": "bbb"},
+        ]),
+        ("f_b", [
+            {"id": "m2", "name": "manifest_20261123_1530.json", "size": "12", "md5Checksum": "ccc"},
+            {"id": "s2", "name": "snapshot_20261123_1530.parquet", "size": "200", "md5Checksum": "ddd"},
+        ]),
+    ]
+    merged = learning._merge_day_folder_files(
+        entries,
+        path_label="production_data/all_universe_minute_snapshots/2026/11/23",
+        parquet_prefix="snapshot_",
+        report=report,
+    )
+    assert {item["name"] for item in merged} == {
+        "manifest_20261123_0915.json",
+        "snapshot_20261123_0915.parquet",
+        "manifest_20261123_1530.json",
+        "snapshot_20261123_1530.parquet",
+    }
+    assert report["duplicate_empty_folders_ignored"] == 1
+    assert report["duplicate_folder_paths"] == {
+        "production_data/all_universe_minute_snapshots/2026/11/23": 3
+    }
+    assert not report.get("duplicate_file_conflicts")
+
+
+def test_merge_day_folder_files_deduplicates_identical_copies():
+    report = {}
+    dup_manifest = {
+        "name": "manifest_20261123_0915.json",
+        "size": "10",
+        "md5Checksum": "same-md5",
+        "modifiedTime": "2026-11-23T04:00:00Z",
+    }
+    entries = [
+        ("f_1", [{**dup_manifest, "id": "m1"}]),
+        ("f_2", [{**dup_manifest, "id": "m2"}]),
+    ]
+    merged = learning._merge_day_folder_files(
+        entries,
+        path_label="production_data/all_universe_minute_snapshots/2026/11/23",
+        parquet_prefix="snapshot_",
+        report=report,
+    )
+    assert len(merged) == 1
+    assert report["duplicate_identical_files_deduped"] == 1
+    assert not report.get("duplicate_file_conflicts")
+
+
+def test_merge_day_folder_files_resolves_conflicting_slot_from_single_folder():
+    report = {}
+    entries = [
+        ("f_old", [
+            {
+                "id": "m_old",
+                "name": "manifest_20261123_1530.json",
+                "size": "100",
+                "md5Checksum": "old-m",
+                "modifiedTime": "2026-11-23T10:05:00Z",
+            },
+            {
+                "id": "s_old",
+                "name": "snapshot_20261123_1530.parquet",
+                "size": "500",
+                "md5Checksum": "old-s",
+                "modifiedTime": "2026-11-23T10:05:00Z",
+            },
+        ]),
+        ("f_new_partial", [
+            {
+                "id": "m_new_only",
+                "name": "manifest_20261123_1530.json",
+                "size": "120",
+                "md5Checksum": "new-m-only",
+                "modifiedTime": "2026-11-23T12:00:00Z",
+            },
+        ]),
+        ("f_repaired", [
+            {
+                "id": "m_rep",
+                "name": "manifest_20261123_1530.json",
+                "size": "110",
+                "md5Checksum": "rep-m",
+                "modifiedTime": "2026-11-23T11:00:00Z",
+            },
+            {
+                "id": "s_rep",
+                "name": "snapshot_20261123_1530.parquet",
+                "size": "900",
+                "md5Checksum": "rep-s",
+                "modifiedTime": "2026-11-23T11:00:00Z",
+            },
+        ]),
+    ]
+    merged = learning._merge_day_folder_files(
+        entries,
+        path_label="production_data/all_universe_minute_snapshots/2026/11/23",
+        parquet_prefix="snapshot_",
+        report=report,
+    )
+    # Must prefer the complete manifest+parquet pair from f_repaired over the
+    # newer-but-unpaired manifest in f_new_partial and older pair in f_old.
+    assert {item["id"] for item in merged} == {"m_rep", "s_rep"}
+    assert len(report["duplicate_file_conflicts"]) == 1
+    assert report["duplicate_file_conflicts"][0]["winner_folder_id"] == "f_repaired"
+
+
+def test_day_folder_files_handles_duplicate_drive_folders_end_to_end(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(learning, "_find_folders", lambda store, parts: ["d1", "d2"])
+    children = {
+        "d1": [{"id": "s1", "name": "snapshot_20261123_0915.parquet", "size": "10", "md5Checksum": "a"}],
+        "d2": [{"id": "s2", "name": "snapshot_20261123_0920.parquet", "size": "10", "md5Checksum": "b"}],
+    }
+    monkeypatch.setattr(learning, "_list_children", lambda store, fid: children[fid])
+    report = {}
+    files = learning._day_folder_files(
+        SimpleNamespace(root_id="root"),
+        learning.QUOTE_ROOT,
+        date(2026, 11, 23),
+        parquet_prefix="snapshot_",
+        report=report,
+    )
+    assert {item["id"] for item in files} == {"s1", "s2"}

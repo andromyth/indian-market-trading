@@ -23,7 +23,7 @@ import pandas as pd
 
 from audit_all_universe_minute_snapshots import (
     _download_json,
-    _find_folder,
+    _find_folders,
     _list_children,
 )
 from prediction_learning_engine import _run_calibration_autopilot
@@ -608,9 +608,224 @@ def match_matured_outcomes(
     merged["slot_quality_gate_pass"] = merged["slot_quality_gate_pass"].map(_true)
     return merged[output_columns].reset_index(drop=True)
 
-def _day_folder_files(store: Any, root: str, day: date) -> list[dict[str, Any]]:
-    folder_id = _find_folder(store, root.split("/") + [f"{day:%Y}", f"{day:%m}", f"{day:%d}"])
-    return _list_children(store, folder_id) if folder_id else []
+_SLOT_FILE_RE = re.compile(r"^(manifest|snapshot|predictions)_(\d{8}_\d{4})\.(json|parquet)$")
+
+
+def _files_match(items: list[dict[str, Any]]) -> bool:
+    if len(items) <= 1:
+        return True
+    first = items[0]
+    first_md5 = str(first.get("md5Checksum") or "").strip().lower()
+    first_size = str(first.get("size") or "").strip()
+    if first_md5:
+        return all(
+            str(item.get("md5Checksum") or "").strip().lower() == first_md5
+            and str(item.get("size") or "").strip() == first_size
+            for item in items[1:]
+        )
+    first_mod = str(first.get("modifiedTime") or "").strip()
+    return bool(first_size or first_mod) and all(
+        not str(item.get("md5Checksum") or "").strip()
+        and str(item.get("size") or "").strip() == first_size
+        and str(item.get("modifiedTime") or "").strip() == first_mod
+        for item in items[1:]
+    )
+
+
+def _merge_day_folder_files(
+    folder_entries: list[tuple[str, list[dict[str, Any]]]],
+    *,
+    path_label: str,
+    parquet_prefix: str = "",
+    report: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Merge children across duplicate Drive day folders without mixing slot pairs.
+
+    Empty sibling folders are ignored, disjoint files are unioned, identical
+    duplicates are deduplicated, and content conflicts for a slot resolve both
+    manifest and parquet together from a single canonical folder while logging
+    full diagnostics to ``report``.
+    """
+    if not folder_entries:
+        return []
+    if len(folder_entries) == 1:
+        return [
+            item for item in folder_entries[0][1]
+            if item.get("mimeType") != MIME_FOLDER
+        ]
+
+    if report is not None:
+        report.setdefault("duplicate_folder_paths", {})[path_label] = len(folder_entries)
+
+    non_empty: list[tuple[str, list[dict[str, Any]]]] = []
+    empty_count = 0
+    for folder_id, children in sorted(folder_entries, key=lambda pair: str(pair[0])):
+        files = [item for item in children if item.get("mimeType") != MIME_FOLDER]
+        if files:
+            non_empty.append((str(folder_id), files))
+        else:
+            empty_count += 1
+
+    if report is not None and empty_count:
+        report["duplicate_empty_folders_ignored"] = (
+            int(report.get("duplicate_empty_folders_ignored", 0)) + empty_count
+        )
+
+    if not non_empty:
+        return []
+    if len(non_empty) == 1:
+        return list(non_empty[0][1])
+
+    by_name: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    folder_files_by_name: dict[str, dict[str, dict[str, Any]]] = {}
+    for folder_id, files in non_empty:
+        per_folder = folder_files_by_name.setdefault(folder_id, {})
+        for item in files:
+            name = str(item.get("name") or "")
+            if not name:
+                continue
+            by_name.setdefault(name, []).append((folder_id, item))
+            per_folder[name] = item
+
+    # If a slot has any conflicting file across duplicate folders, choose one
+    # winning folder for both manifest_<key>.json and <prefix><key>.parquet so
+    # we never pair a manifest from one folder with a parquet from another.
+    conflicting_slots: set[str] = set()
+    conflicting_other_names: set[str] = set()
+    for name, entries in sorted(by_name.items()):
+        if len(entries) <= 1:
+            continue
+        if _files_match([item for _, item in entries]):
+            if report is not None:
+                report["duplicate_identical_files_deduped"] = (
+                    int(report.get("duplicate_identical_files_deduped", 0)) + len(entries) - 1
+                )
+            continue
+        match = _SLOT_FILE_RE.match(name)
+        if match and parquet_prefix and match.group(1) in {"manifest", parquet_prefix.rstrip("_")}:
+            conflicting_slots.add(match.group(2))
+        else:
+            conflicting_other_names.add(name)
+
+    selected: list[dict[str, Any]] = []
+    handled_names: set[str] = set()
+
+    for key in sorted(conflicting_slots):
+        manifest_name = f"manifest_{key}.json"
+        parquet_name = f"{parquet_prefix}{key}.parquet"
+        pair_names = (manifest_name, parquet_name)
+        handled_names.update(pair_names)
+        candidate_folders = sorted({
+            folder_id
+            for fname in pair_names
+            for folder_id, _ in by_name.get(fname, [])
+        })
+
+        def _folder_rank(fid: str) -> tuple[int, str, int, str]:
+            fmap = folder_files_by_name[fid]
+            has_pair = int(manifest_name in fmap and parquet_name in fmap)
+            latest_mod = max(
+                (str(fmap[fname].get("modifiedTime") or "") for fname in pair_names if fname in fmap),
+                default="",
+            )
+            total_size = sum(
+                int(fmap[fname].get("size") or 0) for fname in pair_names if fname in fmap
+            )
+            return (has_pair, latest_mod, total_size, fid)
+
+        winner_id = max(candidate_folders, key=_folder_rank)
+        winner_map = folder_files_by_name[winner_id]
+        for fname in pair_names:
+            if fname in winner_map:
+                selected.append(winner_map[fname])
+
+        conflict_record = {
+            "path": path_label,
+            "slot_key": key,
+            "winner_folder_id": winner_id,
+            "candidates": [
+                {
+                    "folder_id": fid,
+                    "files": {
+                        fname: {
+                            "id": folder_files_by_name[fid][fname].get("id"),
+                            "size": folder_files_by_name[fid][fname].get("size"),
+                            "modifiedTime": folder_files_by_name[fid][fname].get("modifiedTime"),
+                            "md5Checksum": folder_files_by_name[fid][fname].get("md5Checksum"),
+                        }
+                        for fname in pair_names
+                        if fname in folder_files_by_name[fid]
+                    },
+                }
+                for fid in candidate_folders
+            ],
+        }
+        print(
+            f"DUPLICATE_DRIVE_FILE_CONFLICT path={path_label} slot={key} "
+            f"winner_folder={winner_id} candidates={len(candidate_folders)}"
+        )
+        if report is not None:
+            report.setdefault("duplicate_file_conflicts", []).append(conflict_record)
+
+    for name in sorted(by_name):
+        if name in handled_names:
+            continue
+        entries = by_name[name]
+        if name in conflicting_other_names:
+            winner_id, winner_item = max(
+                entries,
+                key=lambda pair: (
+                    str(pair[1].get("modifiedTime") or ""),
+                    int(pair[1].get("size") or 0),
+                    pair[0],
+                ),
+            )
+            selected.append(winner_item)
+            print(
+                f"DUPLICATE_DRIVE_FILE_CONFLICT path={path_label} file={name} "
+                f"winner_folder={winner_id} candidates={len(entries)}"
+            )
+            if report is not None:
+                report.setdefault("duplicate_file_conflicts", []).append({
+                    "path": path_label,
+                    "file": name,
+                    "winner_folder_id": winner_id,
+                    "candidates": [
+                        {
+                            "folder_id": fid,
+                            "id": item.get("id"),
+                            "size": item.get("size"),
+                            "modifiedTime": item.get("modifiedTime"),
+                            "md5Checksum": item.get("md5Checksum"),
+                        }
+                        for fid, item in entries
+                    ],
+                })
+        else:
+            selected.append(entries[0][1])
+
+    return selected
+
+
+def _day_folder_files(
+    store: Any,
+    root: str,
+    day: date,
+    *,
+    parquet_prefix: str = "",
+    report: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    parts = root.split("/") + [f"{day:%Y}", f"{day:%m}", f"{day:%d}"]
+    folder_ids = _find_folders(store, parts)
+    if not folder_ids:
+        return []
+    entries = [(fid, _list_children(store, fid)) for fid in folder_ids]
+    return _merge_day_folder_files(
+        entries,
+        path_label="/".join(parts),
+        parquet_prefix=parquet_prefix,
+        report=report,
+    )
 
 
 def _download_bytes(store: Any, file_id: str) -> bytes:
@@ -674,12 +889,20 @@ def load_clean_session_data(
         "manifest_errors": [],
         "parquet_errors": [],
         "excluded_reasons": {},
+        "duplicate_folder_paths": {},
+        "duplicate_empty_folders_ignored": 0,
+        "duplicate_identical_files_deduped": 0,
+        "duplicate_file_conflicts": [],
     }
 
     current = start_date
     while current <= end_date:
-        pred_files = _day_folder_files(store, PREDICTION_ROOT, current)
-        quote_files = _day_folder_files(store, QUOTE_ROOT, current)
+        pred_files = _day_folder_files(
+            store, PREDICTION_ROOT, current, parquet_prefix="predictions_", report=report
+        )
+        quote_files = _day_folder_files(
+            store, QUOTE_ROOT, current, parquet_prefix="snapshot_", report=report
+        )
         pred_manifests = _file_map(pred_files, "manifest_", ".json")
         pred_parquets = _file_map(pred_files, "predictions_", ".parquet")
         quote_manifests = _file_map(quote_files, "manifest_", ".json")
