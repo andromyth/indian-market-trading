@@ -568,11 +568,16 @@ def _run_all_nse_prediction_in_worker(
         )
         return fallback
     slot_key = _slot_key(slot)
-    if slot_key and slot_key in _inflight_prediction_keys():
+    inflight = _inflight_prediction_keys()
+    if inflight:
         fallback["reason"] = (
             "A prediction for this slot is already running in this worker; "
             "not starting a duplicate inference."
+            if slot_key and slot_key in inflight
+            else "Another prediction thread is still running in this worker; "
+            "deferring to avoid overlapping inference."
         )
+        fallback["inflight_slots"] = sorted(inflight)
         return fallback
 
     def _predict() -> dict[str, Any]:
@@ -791,6 +796,16 @@ def _drain_missing_prediction_slots(
     """
     if not (ALL_NSE_IN_WORKER_PREDICTION and ALL_NSE_BACKLOG_DRAIN):
         return {"status": "DISABLED", "drained": 0, "attempted": 0, "results": []}
+    inflight = _inflight_prediction_keys()
+    if inflight:
+        _log("backlog_drain_deferred_inflight", inflight_slots=sorted(inflight))
+        return {
+            "status": "DEFERRED_INFLIGHT",
+            "drained": 0,
+            "attempted": 0,
+            "inflight_slots": sorted(inflight),
+            "results": [],
+        }
     stamp = pd.Timestamp.now(tz=IST) if now is None else pd.Timestamp(now)
     stamp = stamp.tz_localize(IST) if stamp.tzinfo is None else stamp.tz_convert(IST)
     target = stamp.normalize()
@@ -887,7 +902,10 @@ def _drain_missing_prediction_slots(
         def _drain_predict(manifest=manifest, minute_key=minute_key):
             try:
                 return ALL_NSE_MINUTE_PREDICTOR.run_for_capture(
-                    manifest, worker_root=WORKER_ROOT, drive_only=True
+                    manifest,
+                    worker_root=WORKER_ROOT,
+                    drive_only=True,
+                    isolate_session_state=True,
                 )
             finally:
                 # A timed-out thread keeps running; clear only when it ends.
@@ -1837,7 +1855,17 @@ class WorkerHandler(BaseHTTPRequestHandler):
             remaining_for_drain = max(
                 0.0, ALL_NSE_TICK_BUDGET_SECONDS - (time.monotonic() - tick_started)
             )
-            if remaining_for_drain < 15.0:
+            inflight_after_prediction = _inflight_prediction_keys()
+            if inflight_after_prediction:
+                drain = {
+                    "status": "DEFERRED_INFLIGHT",
+                    "drained": 0,
+                    "attempted": 0,
+                    "inflight_slots": sorted(inflight_after_prediction),
+                    "remaining_tick_budget_seconds": round(remaining_for_drain, 1),
+                    "results": [],
+                }
+            elif remaining_for_drain < 15.0:
                 drain = {
                     "status": "DEFERRED_TICK_BUDGET",
                     "drained": 0,
