@@ -234,33 +234,61 @@ def _request_json(
         return exc.code, body
 
 
-def start_backfill(url: str, token: str, session_date: date, symbols: list[str], *, exact_symbols: bool = False) -> dict[str, Any]:
+TRANSIENT_START_HTTP_CODES = frozenset({429, 502, 503, 504})
+
+
+def start_backfill(
+    url: str,
+    token: str,
+    session_date: date,
+    symbols: list[str],
+    *,
+    exact_symbols: bool = False,
+    retries: int = 3,
+    retry_delay_seconds: float = 5.0,
+) -> dict[str, Any]:
     payload = backfill_payload(session_date, symbols)
     if exact_symbols:
         payload["symbols"] = ",".join(symbols)
     size = len(json.dumps(payload).encode("utf-8"))
     if size > MAX_BACKFILL_REQUEST_BYTES:
         raise ValueError(f"BACKFILL_PAYLOAD_TOO_LARGE bytes={size} limit={MAX_BACKFILL_REQUEST_BYTES}")
-    code, body = _request_json(
-        f"{url}/backfill",
-        token,
-        method="POST",
-        payload=payload,
-    )
-    status = str(body.get("status") or "").upper()
-    if code == 202 and status == "BACKFILL_STARTED":
-        return {"http_status": code, "status": status}
-    if code == 409 and status in {"BACKFILL_ALREADY_RUNNING", "BACKFILL_START_IN_PROGRESS"}:
-        return {"http_status": code, "status": status}
-    if code == 423 and status == "BACKFILL_OUTSIDE_ALLOWED_WINDOW":
-        # A delayed scheduled run can land inside the live-priority window.
-        # Treat it as a benign deferral so consolidation/retraining can still
-        # proceed; the next in-window run will collect the missing bars.
-        return {
-            "http_status": code,
-            "status": status,
-            "next_allowed_time_ist": body.get("next_allowed_time_ist"),
-        }
+    attempts = max(1, int(retries))
+    code = 0
+    body: dict[str, Any] = {}
+    status = ""
+    for attempt in range(1, attempts + 1):
+        code, body = _request_json(
+            f"{url}/backfill",
+            token,
+            method="POST",
+            payload=payload,
+        )
+        status = str(body.get("status") or "").upper()
+        if code == 202 and status == "BACKFILL_STARTED":
+            return {"http_status": code, "status": status}
+        if code == 409 and status in {"BACKFILL_ALREADY_RUNNING", "BACKFILL_START_IN_PROGRESS"}:
+            return {"http_status": code, "status": status}
+        if code == 423 and status == "BACKFILL_OUTSIDE_ALLOWED_WINDOW":
+            # A delayed scheduled run can land inside the live-priority window.
+            # Treat it as a benign deferral so consolidation/retraining can still
+            # proceed; the next in-window run will collect the missing bars.
+            return {
+                "http_status": code,
+                "status": status,
+                "next_allowed_time_ist": body.get("next_allowed_time_ist"),
+            }
+        if code in TRANSIENT_START_HTTP_CODES and attempt < attempts:
+            delay = max(0.0, float(retry_delay_seconds)) * attempt
+            print(
+                f"SAME_DAY_BACKFILL_START_RETRY attempt={attempt}/{attempts} "
+                f"http={code} status={status} sleep_seconds={delay:.1f}",
+                flush=True,
+            )
+            if delay > 0:
+                time.sleep(delay)
+            continue
+        break
     detail = body.get("reason") or body.get("error") or ""
     suffix = f" detail={detail}" if detail else ""
     raise RuntimeError(

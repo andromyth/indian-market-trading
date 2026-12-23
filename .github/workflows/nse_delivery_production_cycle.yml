@@ -139,7 +139,11 @@ jobs:
           python -u nse_bulk_eod_ingest.py --auto --repair-days 14 --sync-drive || EOD_EXIT=$?
           echo "EOD ingestion exit: ${EOD_EXIT:-0}"
 
-          python -u nse_delivery_daily_sync.py --lookback-days 14 --sleep-seconds 1 --retries 3
+          python -u nse_delivery_daily_sync.py \
+            --lookback-days 14 \
+            --end-date "${{ steps.target.outputs.target_date }}" \
+            --sleep-seconds 1 \
+            --retries 3
 
       - name: Verify target NSE session is fully persisted
         if: steps.target.outputs.target_date != ''

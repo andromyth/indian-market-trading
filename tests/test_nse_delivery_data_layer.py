@@ -48,3 +48,30 @@ def test_research_series_policy():
 def test_load_delivery_history_missing_root(tmp_path):
     out = load_delivery_history(tmp_path)
     assert out.empty
+
+
+def test_delivery_sync_candidate_dates_respects_end_date_and_session_cutoff(monkeypatch):
+    from datetime import date, datetime
+    from zoneinfo import ZoneInfo
+
+    import nse_delivery_daily_sync
+
+    ist = ZoneInfo("Asia/Kolkata")
+    assert nse_delivery_daily_sync._latest_expected_session_ist(
+        datetime(2026, 12, 23, 12, 48, tzinfo=ist)
+    ) == date(2026, 12, 22)
+    assert nse_delivery_daily_sync._latest_expected_session_ist(
+        datetime(2026, 12, 23, 20, 15, tzinfo=ist)
+    ) == date(2026, 12, 23)
+
+    dates = nse_delivery_daily_sync._candidate_dates(5, end_date=date(2026, 12, 22))
+    assert max(dates) == date(2026, 12, 22)
+    assert date(2026, 12, 23) not in dates
+
+    monkeypatch.setattr(
+        nse_delivery_daily_sync,
+        "_latest_expected_session_ist",
+        lambda now=None: date(2026, 12, 22),
+    )
+    default_dates = nse_delivery_daily_sync._candidate_dates(5)
+    assert max(default_dates) == date(2026, 12, 22)

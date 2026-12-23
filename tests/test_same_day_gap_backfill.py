@@ -633,3 +633,63 @@ def test_strict_retrain_waits_for_slow_backfill_then_verifies(monkeypatch, capsy
         assert len(checked) == (0 if minutes == 12 else 1)
     assert calls == [(["BBB"], True)] * 2
     assert checked == [(day, roster)]
+
+
+def test_start_backfill_retries_transient_http_429_and_503(monkeypatch):
+    import pytest
+
+    responses = iter([
+        (429, {}),
+        (503, {"error": "unavailable"}),
+        (202, {"status": "BACKFILL_STARTED"}),
+    ])
+    calls = []
+
+    def fake_request_json(url, token, *, method="GET", payload=None):
+        calls.append((url, method, payload))
+        return next(responses)
+
+    monkeypatch.setattr(gap, "_request_json", fake_request_json)
+    result = gap.start_backfill(
+        "https://example.test",
+        "token",
+        date(2026, 12, 16),
+        ["AAA", "BBB"],
+        retries=3,
+        retry_delay_seconds=0.0,
+    )
+    assert result == {"http_status": 202, "status": "BACKFILL_STARTED"}
+    assert len(calls) == 3
+
+    monkeypatch.setattr(gap, "_request_json", lambda *a, **kw: (429, {}))
+    with pytest.raises(RuntimeError, match="BACKFILL_START_FAILED http=429"):
+        gap.start_backfill(
+            "https://example.test",
+            "token",
+            date(2026, 12, 16),
+            ["AAA"],
+            retries=2,
+            retry_delay_seconds=0.0,
+        )
+
+
+def test_start_backfill_does_not_retry_non_transient_http_error(monkeypatch):
+    import pytest
+
+    calls = []
+
+    def fake_request_json(*args, **kwargs):
+        calls.append(1)
+        return (400, {"error": "bad request"})
+
+    monkeypatch.setattr(gap, "_request_json", fake_request_json)
+    with pytest.raises(RuntimeError, match="BACKFILL_START_FAILED http=400"):
+        gap.start_backfill(
+            "https://example.test",
+            "token",
+            date(2026, 12, 16),
+            ["AAA"],
+            retries=3,
+            retry_delay_seconds=0.0,
+        )
+    assert len(calls) == 1

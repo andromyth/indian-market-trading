@@ -38,15 +38,33 @@ def _remote_exists(store: GoogleDriveStore, remote_relative_path: str) -> bool:
     return store._find_child(parent, parts[-1]) is not None
 
 
-def _candidate_dates(lookback_days: int) -> list[date]:
-    today = datetime.now(IST).date()
-    start = today - timedelta(days=max(1, int(lookback_days)))
+def _latest_expected_session_ist(now: datetime | None = None) -> date:
+    """Return the latest completed NSE session whose official MTO archive should exist."""
+    from nse_trading_calendar import previous_trading_day
+    from production_data_freshness_gate import expected_session_date
+
+    current = now.astimezone(IST) if now is not None else datetime.now(IST)
+    target = expected_session_date(current)
+    if target is None:
+        return previous_trading_day(current.date())
+    return target
+
+
+def _candidate_dates(lookback_days: int, end_date: date | None = None) -> list[date]:
+    end = end_date if end_date is not None else _latest_expected_session_ist()
+    start = end - timedelta(days=max(1, int(lookback_days)))
     # Weekdays are candidates; NSE holidays simply return MISSING from the
     # official MTO endpoint and are never fabricated as data.
-    return list(business_days(start, today))
+    return list(business_days(start, end))
 
 
-def sync_delivery(lookback_days: int, sleep_seconds: float, retries: int) -> None:
+def sync_delivery(
+    lookback_days: int,
+    sleep_seconds: float,
+    retries: int,
+    *,
+    end_date: date | None = None,
+) -> None:
     cfg = drive_status(require_write=True)
     if (
         not cfg.get("configured")
@@ -59,7 +77,7 @@ def sync_delivery(lookback_days: int, sleep_seconds: float, retries: int) -> Non
     LOCAL_ROOT.mkdir(parents=True, exist_ok=True)
     session = requests.Session()
 
-    dates = _candidate_dates(lookback_days)
+    dates = _candidate_dates(lookback_days, end_date=end_date)
     print("=" * 90)
     print("NSE OFFICIAL SECURITY-WISE DELIVERY DAILY SYNC")
     print("=" * 90)
@@ -125,12 +143,19 @@ def main() -> None:
     ap.add_argument("--lookback-days", type=int, default=14)
     ap.add_argument("--sleep-seconds", type=float, default=1.0)
     ap.add_argument("--retries", type=int, default=3)
+    ap.add_argument(
+        "--end-date",
+        default="",
+        help="Optional latest trade date YYYY-MM-DD (default: latest completed NSE session)",
+    )
     args = ap.parse_args()
 
+    end_date = date.fromisoformat(args.end_date.strip()) if args.end_date.strip() else None
     sync_delivery(
         lookback_days=max(1, args.lookback_days),
         sleep_seconds=max(0.0, args.sleep_seconds),
         retries=max(1, args.retries),
+        end_date=end_date,
     )
 
 

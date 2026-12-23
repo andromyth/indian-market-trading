@@ -380,6 +380,18 @@ def _today_ist() -> date:
     return datetime.now(IST).date()
 
 
+def _latest_expected_session_ist(now: datetime | None = None) -> date:
+    """Return the latest completed NSE session whose official EOD archive should exist."""
+    from production_data_freshness_gate import expected_session_date
+    from nse_trading_calendar import previous_trading_day
+
+    current = now.astimezone(IST) if now is not None else datetime.now(IST)
+    target = expected_session_date(current)
+    if target is None:
+        return previous_trading_day(current.date())
+    return target
+
+
 def _build_auto_candidates(
     remote_dates: set[date],
     today: date,
@@ -458,6 +470,7 @@ def main() -> None:
         ap.error("manual mode requires --start and --end, or use --auto")
 
     today = _today_ist()
+    auto_end_date = _latest_expected_session_ist()
     bootstrap_start = date.fromisoformat(args.bootstrap_start)
     store = None
     remote_dates: set[date] = set()
@@ -502,7 +515,7 @@ def main() -> None:
     if args.auto or scheduled_today_call:
         candidates, mode_reason = _build_auto_candidates(
             remote_dates=remote_dates,
-            today=today,
+            today=auto_end_date,
             repair_days=args.repair_days,
             bootstrap_start=bootstrap_start,
             allow_bootstrap=args.allow_bootstrap,
@@ -535,6 +548,7 @@ def main() -> None:
         "started_at": _now_ist(),
         "mode": mode,
         "today_ist": today.isoformat(),
+        "auto_end_date": auto_end_date.isoformat(),
         "scheduled_today_call": scheduled_today_call,
         "repair_days": int(args.repair_days),
         "bootstrap_start": bootstrap_start.isoformat(),
