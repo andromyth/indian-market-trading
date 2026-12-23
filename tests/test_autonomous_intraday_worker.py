@@ -1474,3 +1474,50 @@ def test_close_skips_forward_model_prefetch(monkeypatch):
     monkeypatch.setattr(service, "ALL_NSE_MINUTE_PREDICTOR", NoPrediction())
     assert service._prepare_all_nse_history_before_capture(
         pd.Timestamp("2026-10-13 15:30", tz=IST))["status"] == "NOT_SCHEDULED"
+
+
+def test_watchlist_champion_prediction_forwards_fno_context(monkeypatch):
+    import autonomous_intraday_worker as worker
+    import champion_model_api as champion
+
+    captured = {}
+    monkeypatch.setattr(champion, "_CFG", {"store": object()})
+    monkeypatch.setattr(
+        champion,
+        "model_status",
+        lambda: {
+            "manifest_sha256_match": True,
+            "features": ["f1", "ctx_g_spx_r1"],
+            "serving_mode": "LIVE",
+            "model_version": "champ-v2",
+        },
+    )
+    monkeypatch.setattr(champion, "prepare_market_features", lambda _mkt: None)
+
+    def fake_latest_features(*args, **kwargs):
+        captured["fno"] = kwargs.get("fno")
+        return {"f1": 1.0, "ctx_g_spx_r1": 0.02}
+
+    monkeypatch.setattr(champion, "_latest_features", fake_latest_features)
+    monkeypatch.setattr(
+        champion,
+        "predict_raw_batch",
+        lambda _X: (np.array([0.62]), np.array([0.005])),
+    )
+    monkeypatch.setattr(champion, "calibrate_probability", lambda p: float(p))
+    monkeypatch.setattr(champion, "signal_thresholds", lambda: (0.55, 0.45))
+    monkeypatch.setattr(champion, "signal_min_edge", lambda: 0.001)
+
+    idx = pd.date_range("2026-12-21 09:20", periods=4, freq="5min", tz=IST)
+    bars = pd.DataFrame(
+        {"Open": 100.0, "High": 101.0, "Low": 99.0, "Close": 100.5, "Volume": 1000.0},
+        index=idx,
+    )
+    ctx = {"ctx_g_spx_r1": 0.02, "fno_pcr": 1.15}
+    rows = worker._predict_session_close_5m("BSE", bars, bars, idx[-1], fno_context=ctx)
+
+    assert captured["fno"] == ctx
+    assert len(rows) == 1
+    assert rows[0]["feature_coverage"] == 1.0
+    assert rows[0]["signal"] == "BUY"
+    assert rows[0]["signal_reason"] == "CHAMPION_LIVE"

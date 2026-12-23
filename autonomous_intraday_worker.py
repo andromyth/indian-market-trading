@@ -362,6 +362,7 @@ def _predict_session_close_5m(
     stock_bars_completed: pd.DataFrame,
     market_bars_completed: pd.DataFrame,
     decision_slot: pd.Timestamp,
+    fno_context: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Predict same-session 15:30 IST close on a completed 5-minute anchor bar."""
     from all_nse_intraday_model import (
@@ -444,7 +445,7 @@ def _predict_session_close_5m(
                 feats = champion._latest_features(
                     bars_5m,
                     market_df=market_5m,
-                    fno=None,
+                    fno=fno_context,
                     decision_timestamp=slot,
                     feature_names=features,
                     prepared_market_features=prepared_mkt,
@@ -768,6 +769,100 @@ class AutonomousIntradayWorker:
         self.news_context_status = "UNKNOWN"
         self._calibration = None
         self._calibration_init_error_logged = False
+        self._champion_ctx_day: date | None = None
+        self._champion_ctx_fetched_at = 0.0
+        self._champion_ctx_retry_after = 0.0
+        self._champion_ctx_by_symbol: dict[str, dict[str, Any]] = {}
+        self._champion_ctx_global: dict[str, Any] = {}
+
+    def _champion_context_for_symbol(
+        self, symbol: str, decision_slot: pd.Timestamp
+    ) -> dict[str, Any] | None:
+        """Load cached daily context (F&O + global + news + events) for champion calls.
+
+        Best effort: mirrors AllNSEMinutePredictor so single-symbol watchlist calls do not
+        drop ctx_* and fno_* features to NaN (~45% coverage).
+        """
+        import time as _time_mod
+
+        day = decision_slot.date()
+        now_mono = _time_mod.monotonic()
+        stale = (now_mono - self._champion_ctx_fetched_at) >= 900.0
+        needs_refresh = self._champion_ctx_day != day or stale
+        if needs_refresh and now_mono >= self._champion_ctx_retry_after:
+            try:
+                from persistent_store import GoogleDriveStore, gdrive_config
+
+                if gdrive_config().get("configured"):
+                    import all_nse_minute_prediction_capture as cap
+                    import daily_context as daily_ctx
+
+                    store = GoogleDriveStore()
+                    ctx_dir = self.root / "context"
+                    ctx_dir.mkdir(parents=True, exist_ok=True)
+                    merged: dict[str, dict[str, Any]] = {}
+                    global_ctx: dict[str, Any] = {}
+                    loaded_any = False
+
+                    fno_tmp = ctx_dir / "fno_daily_features_2026.parquet.download"
+                    fno_path = ctx_dir / "fno_daily_features_2026.parquet"
+                    try:
+                        if _download_drive_file_if_present(store, cap.FNO_DAILY_REMOTE, fno_tmp) and fno_tmp.stat().st_size > 0:
+                            os.replace(fno_tmp, fno_path)
+                        if fno_path.is_file() and fno_path.stat().st_size > 0:
+                            fno_raw = pd.read_parquet(fno_path)
+                            fno_map = cap._latest_completed_fno_context(fno_raw, day)
+                            for sym_key, vals in fno_map.items():
+                                merged[str(sym_key).upper()] = dict(vals)
+                            loaded_any = True
+                    except Exception as exc:  # noqa: BLE001
+                        fno_tmp.unlink(missing_ok=True)
+                        _log("watchlist_fno_context_unavailable", error=f"{type(exc).__name__}: {exc}")
+
+                    daily_tmp = ctx_dir / "daily_context.parquet.download"
+                    daily_path = ctx_dir / "daily_context.parquet"
+                    try:
+                        if _download_drive_file_if_present(store, daily_ctx.CONTEXT_REMOTE, daily_tmp) and daily_tmp.stat().st_size > 0:
+                            os.replace(daily_tmp, daily_path)
+                        if daily_path.is_file() and daily_path.stat().st_size > 0:
+                            daily_raw = pd.read_parquet(daily_path)
+                            glob, per_symbol = daily_ctx.latest_completed_context(daily_raw, day)
+                            global_ctx = {
+                                k: v for k, v in glob.items()
+                                if v is not None and np.isfinite(float(v))
+                            }
+                            for sym_key, sym_vals in per_symbol.items():
+                                entry = merged.setdefault(str(sym_key).upper(), {})
+                                entry.update({
+                                    k: v for k, v in sym_vals.items()
+                                    if v is not None and np.isfinite(float(v))
+                                })
+                            loaded_any = True
+                    except Exception as exc:  # noqa: BLE001
+                        daily_tmp.unlink(missing_ok=True)
+                        _log("watchlist_daily_context_unavailable", error=f"{type(exc).__name__}: {exc}")
+
+                    if loaded_any:
+                        self._champion_ctx_by_symbol = merged
+                        self._champion_ctx_global = global_ctx
+                        self._champion_ctx_day = day
+                        self._champion_ctx_fetched_at = now_mono
+                        self._champion_ctx_retry_after = 0.0
+                    else:
+                        self._champion_ctx_retry_after = now_mono + 300.0
+                else:
+                    self._champion_ctx_retry_after = now_mono + 300.0
+            except Exception as exc:  # noqa: BLE001
+                self._champion_ctx_retry_after = now_mono + 300.0
+                _log("watchlist_context_refresh_failed", error=f"{type(exc).__name__}: {exc}")
+
+        if not self._champion_ctx_global and not self._champion_ctx_by_symbol:
+            return None
+        combined = dict(self._champion_ctx_global)
+        sym_vals = self._champion_ctx_by_symbol.get(str(symbol).upper())
+        if sym_vals:
+            combined.update(sym_vals)
+        return combined or None
 
     def _apply_calibration(self, rows: list[dict]) -> list[dict]:
         """Apply the optional fail-open calibration overlay to a batch of forecasts."""
@@ -1511,12 +1606,22 @@ class AutonomousIntradayWorker:
                     })
                     continue
 
-                predictions = _predict_session_close_5m(
-                    root,
-                    history,
-                    market_frames[benchmark][3],
-                    prediction_slot,
-                )
+                fno_ctx = self._champion_context_for_symbol(root, prediction_slot)
+                if fno_ctx:
+                    predictions = _predict_session_close_5m(
+                        root,
+                        history,
+                        market_frames[benchmark][3],
+                        prediction_slot,
+                        fno_context=fno_ctx,
+                    )
+                else:
+                    predictions = _predict_session_close_5m(
+                        root,
+                        history,
+                        market_frames[benchmark][3],
+                        prediction_slot,
+                    )
                 predictions = self._apply_calibration(predictions)
                 if not predictions:
                     empty_error = {

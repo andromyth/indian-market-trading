@@ -376,3 +376,42 @@ def test_find_folders_returns_sorted_matches_across_duplicate_trees(monkeypatch)
     store = SimpleNamespace(root_id="root")
     assert audit._find_folders(store, ["11", "23"]) == ["d23_a", "d23_b", "d23_c"]
     assert audit._find_folders(store, ["11", "24"]) == []
+
+
+def test_drive_list_and_json_retry_on_broken_pipe(monkeypatch):
+    import audit_all_universe_minute_snapshots as audit
+
+    monkeypatch.setattr("persistent_store.time.sleep", lambda _secs: None)
+    attempts = {"list": 0, "media": 0}
+
+    class FakeExec:
+        def __init__(self, kind):
+            self.kind = kind
+
+        def execute(self):
+            attempts[self.kind] += 1
+            if attempts[self.kind] == 1:
+                raise BrokenPipeError(32, "Broken pipe")
+            if self.kind == "list":
+                return {"files": [{"id": "f1", "name": "snapshot.parquet"}]}
+            return b'{"ok": true}'
+
+    class FakeFiles:
+        def list(self, **_kwargs):
+            return FakeExec("list")
+
+        def get_media(self, **_kwargs):
+            return FakeExec("media")
+
+    class FakeService:
+        def files(self):
+            return FakeFiles()
+
+    class FakeStore:
+        service = FakeService()
+
+    children = audit._list_children(FakeStore(), "folder-id")
+    payload = audit._download_json(FakeStore(), "file-id")
+    assert children == [{"id": "f1", "name": "snapshot.parquet"}]
+    assert payload == {"ok": True}
+    assert attempts == {"list": 2, "media": 2}

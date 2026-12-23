@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from market_session_guard import is_nse_trading_day
+from persistent_store import _drive_execute_with_retry
 
 IST = ZoneInfo("Asia/Kolkata")
 REMOTE_ROOT = "production_data/all_universe_minute_snapshots"
@@ -108,7 +109,10 @@ def _list_children(store: Any, folder_id: str) -> list[dict[str, Any]]:
         }
         if page_token:
             args["pageToken"] = page_token
-        response = store.service.files().list(**args).execute()
+        response = _drive_execute_with_retry(
+            "audit_list_children",
+            lambda args=args: store.service.files().list(**args).execute(),
+        )
         out.extend(response.get("files", []))
         page_token = response.get("nextPageToken")
         if not page_token:
@@ -116,7 +120,10 @@ def _list_children(store: Any, folder_id: str) -> list[dict[str, Any]]:
 
 
 def _download_json(store: Any, file_id: str) -> dict[str, Any]:
-    raw = store.service.files().get_media(fileId=file_id).execute()
+    raw = _drive_execute_with_retry(
+        "audit_download_json",
+        lambda file_id=file_id: store.service.files().get_media(fileId=file_id).execute(),
+    )
     if isinstance(raw, bytes):
         text = raw.decode("utf-8")
     else:
@@ -615,7 +622,10 @@ def run_audit(session_date: date, *, sync_drive: bool = True) -> tuple[dict[str,
     as_of = datetime.now(IST)
 
     def load_snapshot(file_id: str) -> pd.DataFrame:
-        raw = store.service.files().get_media(fileId=file_id).execute()
+        raw = _drive_execute_with_retry(
+            "audit_download_snapshot",
+            lambda file_id=file_id: store.service.files().get_media(fileId=file_id).execute(),
+        )
         if hasattr(raw, "read"):
             raw = raw.read()
         if not isinstance(raw, (bytes, bytearray)):
