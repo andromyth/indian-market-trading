@@ -1399,9 +1399,19 @@ with st.sidebar:
         """,
         unsafe_allow_html=True,
     )
+    _pending_nav = st.session_state.pop("_pending_nav_target", None)
+    if isinstance(_pending_nav, tuple) and len(_pending_nav) in (2, 3):
+        _target_mode = _pending_nav[0]
+        _target_root = _pending_nav[1]
+        _target_ws = _pending_nav[2] if len(_pending_nav) == 3 else None
+        st.session_state["terminal_primary_nav"] = _target_mode
+        if _target_root:
+            st.session_state["trading_selected_root"] = str(_target_root).strip().upper()
+        if _target_ws:
+            st.session_state["trading_workspace"] = _target_ws
     _primary_nav = st.segmented_control(
         "Terminal Mode",
-        ["Live Desk", "Paper Trading", "Selection"],
+        ["Stock Finder", "Live Desk", "Paper Trading", "Selection"],
         default="Live Desk",
         key="terminal_primary_nav",
         label_visibility="collapsed",
@@ -1418,6 +1428,36 @@ if _primary_nav == "Selection":
     from intraday_selection_ui import page
 
     page(_drive_store_resource)
+    st.stop()
+
+if _primary_nav == "Stock Finder":
+    from prediction_universe import authoritative_roster as _sf_authoritative_roster
+    from stock_finder import render_stock_finder
+
+    def _sf_refresh() -> None:
+        st.session_state["trading_refresh_revision"] = (
+            int(st.session_state.get("trading_refresh_revision", 0)) + 1
+        )
+        _cached_latest_all_nse_5m_snapshot.clear()
+        st.rerun()
+
+    def _sf_open_in_live_desk(symbol_root: str, target_workspace: str = "Intraday · 5 minute") -> None:
+        st.session_state["_pending_nav_target"] = ("Live Desk", symbol_root, target_workspace)
+        st.rerun()
+
+    try:
+        _sf_roster = list(_sf_authoritative_roster())
+    except Exception:
+        _sf_roster = []
+
+    render_stock_finder(
+        get_intraday_snapshot=_cached_latest_all_nse_5m_snapshot,
+        get_drive_store=_drive_store_resource,
+        pinned_roster=_sf_roster,
+        refresh_revision=int(st.session_state.get("trading_refresh_revision", 0)),
+        on_refresh=_sf_refresh,
+        on_open_in_live_desk=_sf_open_in_live_desk,
+    )
     st.stop()
 
 if _show_research_tools:
