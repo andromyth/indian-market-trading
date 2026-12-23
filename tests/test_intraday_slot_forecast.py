@@ -140,3 +140,49 @@ def test_forecast_unpredicted_slots_does_not_supersede_fresher_stored_prediction
     assert result["status"] == "STALE_ANCHOR"
     assert result["forecast_count"] == 0
     assert "forecast_prediction" not in slots[1]
+
+
+def test_fallback_forecaster_preserves_t_minus_5_target_price_when_t_arrives():
+    hist = _make_synthetic_5m_history(days=18)
+    today = hist.index.max().date()
+    close_ts = pd.Timestamp(f"{today:%Y-%m-%d} 15:30", tz=IST)
+    all_slots = pd.date_range(f"{today:%Y-%m-%d} 09:15", f"{today:%Y-%m-%d} 15:30", freq="5min", tz=IST)
+    t_prev = pd.Timestamp(f"{today:%Y-%m-%d} 14:00", tz=IST)
+    t_curr = pd.Timestamp(f"{today:%Y-%m-%d} 14:05", tz=IST)
+
+    def _slots(with_t_curr: bool) -> list[dict]:
+        out = []
+        for ts in all_slots:
+            hm = ts.strftime("%H:%M")
+            actual = float(hist.loc[ts, "Close"]) if ts in hist.index else (
+                308.65 if hm == "14:00" else (308.55 if (with_t_curr and hm == "14:05") else None)
+            )
+            item = {
+                "slot_ist": ts.isoformat(),
+                "slot_label": ts.strftime("%H:%M IST"),
+                "horizon_minutes": int((close_ts - ts).total_seconds() // 60),
+                "actual_price": actual,
+            }
+            if pd.Timestamp(f"{today:%Y-%m-%d} 09:35", tz=IST) <= ts <= pd.Timestamp(f"{today:%Y-%m-%d} 13:55", tz=IST):
+                item["prediction"] = {
+                    "prediction_status": "PREDICTED",
+                    "signal": "HOLD",
+                    "probability_up": 0.4681,
+                    "expected_return": -0.00003,
+                    "predicted_price": 308.44,
+                }
+            out.append(item)
+        return out
+
+    slots_before = _slots(with_t_curr=False)
+    res_before = forecast_unpredicted_slots(hist, slots_before, now_ist=t_prev)
+    assert res_before["status"] == "OK"
+    df_before = build_slot_table_rows(slots_before)
+    target_before = df_before.loc[df_before["Slot (IST)"] == "14:05 IST", "Target close"].iloc[0]
+
+    slots_after = _slots(with_t_curr=True)
+    res_after = forecast_unpredicted_slots(hist, slots_after, now_ist=t_curr)
+    assert res_after["status"] == "OK"
+    df_after = build_slot_table_rows(slots_after)
+    target_after = df_after.loc[df_after["Slot (IST)"] == "14:05 IST", "Target close"].iloc[0]
+    assert target_after == target_before

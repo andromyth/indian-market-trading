@@ -33,6 +33,89 @@ def _smooth(v: np.ndarray, upto: int) -> np.ndarray:
     return out
 
 
+def first_step_forecasts(
+    bundle: dict,
+    origins: list[tuple[object, pd.Series | dict, float]],
+    smooth: bool = True,
+) -> dict[object, dict[str, float]]:
+    """Batched k=1 (+5m) forecast for multiple ``(key, base_row, price_now)`` origins.
+
+    Matches ``curve_from_features(bundle, base_row, price_now, smooth=smooth).iloc[0]``
+    using one batched ``predict_components`` call across all origins.
+    """
+    if not bundle.get("horizon_model"):
+        raise ValueError("bundle was not trained with --horizon-model")
+    if not origins:
+        return {}
+    names = list(bundle["features"])
+    scale_col = bundle.get("scale_col", "exp_move_h")
+    use_smooth = smooth and ("horizon_heads" not in bundle)
+
+    frames: list[pd.DataFrame] = []
+    meta: list[tuple[object, float, int, int]] = []
+    offset = 0
+    for key, base_row, price_now in origins:
+        if price_now is None or not np.isfinite(price_now) or float(price_now) <= 0:
+            continue
+        base = pd.Series(base_row)
+        left = int(round(float(base["minutes_to_close"]) / 5.0))
+        if left < 1:
+            continue
+        n_win = min(left - 1, 3) if (use_smooth and left > 2) else 1
+        ks = np.arange(1, n_win + 1)
+        frame = pd.DataFrame([base] * n_win).reset_index(drop=True)
+        frame = pd.concat([frame, F2.horizon_columns(frame, ks)], axis=1)
+        frames.append(frame)
+        meta.append((key, float(price_now), offset, n_win))
+        offset += n_win
+
+    if not frames:
+        return {}
+
+    X = pd.concat(frames, ignore_index=True).reindex(columns=names).astype("float32")
+    p_cls, _, z_hat = P.predict_components(bundle, X)
+    scale = X[scale_col].to_numpy(float)
+    lg_all = P._logit(p_cls)
+
+    lg_first = np.empty(len(meta), dtype=float)
+    z_first = np.empty(len(meta), dtype=float)
+    scale_first = np.empty(len(meta), dtype=float)
+    prices = np.empty(len(meta), dtype=float)
+    half = len(KERNEL) // 2
+
+    for idx, (_key, px, start, count) in enumerate(meta):
+        prices[idx] = px
+        scale_first[idx] = scale[start]
+        if count == 1:
+            lg_first[idx] = lg_all[start]
+            z_first[idx] = z_hat[start]
+        else:
+            w = KERNEL[half : half + count]
+            lg_seg = lg_all[start : start + count]
+            z_seg = z_hat[start : start + count]
+            ok_lg = np.isfinite(lg_seg)
+            ok_z = np.isfinite(z_seg)
+            lg_first[idx] = float(np.sum(w[ok_lg] * lg_seg[ok_lg]) / np.sum(w[ok_lg])) if ok_lg.any() else np.nan
+            z_first[idx] = float(np.sum(w[ok_z] * z_seg[ok_z]) / np.sum(w[ok_z])) if ok_z.any() else np.nan
+
+    p = 1.0 / (1.0 + np.exp(-lg_first))
+    p = P.apply_stacker(bundle.get("stacker"), p, z_first)
+    p = P.calibrate(np.clip(p, 0, 1), bundle["calibration"])
+    er = z_first * scale_first
+    targets = prices * (1.0 + er)
+
+    out: dict[object, dict[str, float]] = {}
+    for idx, (key, px, _start, _count) in enumerate(meta):
+        out[key] = {
+            "p_up": float(p[idx]),
+            "exp_return": float(er[idx]),
+            "target_price": float(targets[idx]),
+            "z_hat": float(z_first[idx]),
+            "reference_price": float(px),
+        }
+    return out
+
+
 def curve_from_features(bundle: dict, base_row: pd.Series | dict, price_now: float, smooth: bool = True) -> pd.DataFrame:
     """Forecast for every remaining slot. ``base_row`` holds the bundle's base features at the decision time (including
     ``minutes_to_close`` and ``exp_move_to_close``). Returns k, minutes_ahead, p_up, exp_return, target_price, z_hat."""

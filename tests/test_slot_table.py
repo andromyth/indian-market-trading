@@ -271,3 +271,71 @@ def test_slot_table_returns_typed_empty_frame(slots):
 
     assert table.empty
     assert list(table.columns) == list(SLOT_TABLE_COLUMNS)
+
+
+def test_slot_table_preserves_t_minus_5_target_price_when_t_arrives():
+    slots = [
+        {
+            "slot_label": "15:20 IST",
+            "horizon_minutes": 10,
+            "actual_price": 1080.30,
+            "prediction": {
+                "prediction_status": "PREDICTED",
+                "signal": "HOLD",
+                "probability_up": 0.51,
+                "expected_return": 0.0004,
+                "reference_price": 1080.30,
+                "predicted_price": 1080.73,
+            },
+            "prior_slot_forecast": {
+                "predicted_price": 1079.90,
+                "issued_at": "2026-12-21T15:15:00+05:30",
+            },
+        },
+        {
+            "slot_label": "15:25 IST",
+            "horizon_minutes": 5,
+            "actual_price": 1081.20,
+            "forecast_from_label": "REPLAYED",
+            "forecast_prediction": {
+                "prediction_status": "MODEL_FORECAST",
+                "status_label": "REPLAYED",
+                "signal": "HOLD",
+                "probability_up": 0.52,
+                "expected_return": 0.001,
+                "reference_price": 1081.20,
+                "predicted_price": 1082.28,
+                "return_basis": "slot_price",
+            },
+            "prior_slot_forecast": {
+                "predicted_price": 1080.55,
+                "issued_at": "2026-12-21T15:20:00+05:30",
+            },
+        },
+        {
+            "slot_label": "15:30 IST",
+            "horizon_minutes": 0,
+            "is_upcoming": True,
+            "carried_from_label": "15:25 IST",
+            "carried_prediction": {
+                "prediction_status": "MODEL_FORECAST",
+                "signal": "HOLD",
+                "probability_up": 0.52,
+                "expected_return": 0.001,
+                "reference_price": 1081.20,
+                "predicted_price": 1082.28,
+            },
+        },
+    ]
+
+    table = build_slot_table_rows(slots)
+
+    # Both PREDICTED (15:20) and REPLAYED (15:25) keep their T-5m forecast as Target close.
+    assert table.loc[0, "Target close"] == "₹1,079.90"
+    assert table.loc[0, "Status"] == "PREDICTED"
+    assert table.loc[1, "Target close"] == "₹1,080.55"
+    assert table.loc[1, "Status"] == "REPLAYED"
+    # Carried fallback for 15:30 still carries 15:25's session-close target (₹1,082.28),
+    # not 15:25's T-5m slot target (₹1,080.55).
+    assert table.loc[2, "Target close"] == "₹1,082.28"
+    assert table.loc[2, "Status"] == "LATEST · 15:25 IST"

@@ -120,6 +120,43 @@ def _parse_slot_ts(item: dict[str, Any]) -> pd.Timestamp | None:
     return ts.tz_localize(IST) if ts.tzinfo is None else ts.tz_convert(IST)
 
 
+def _ts_in_tz(ts: pd.Timestamp, tz: Any) -> pd.Timestamp:
+    t = pd.Timestamp(ts)
+    if tz is None:
+        return t.tz_localize(None) if t.tzinfo is not None else t
+    return t.tz_localize(tz) if t.tzinfo is None else t.tz_convert(tz)
+
+
+def _slot_base_price(
+    slot_item: dict[str, Any] | None,
+    open_px_val: float | None,
+    today_bars: pd.DataFrame,
+    ts: pd.Timestamp,
+    *,
+    is_open_slot: bool = False,
+) -> float | None:
+    """Resolve the canonical observed price for a slot, preferring Drive actual_price over bar Close."""
+    if is_open_slot:
+        return (
+            float(open_px_val)
+            if open_px_val is not None and np.isfinite(open_px_val) and float(open_px_val) > 0
+            else None
+        )
+    if slot_item is not None:
+        actual = pd.to_numeric(slot_item.get("actual_price"), errors="coerce")
+        if pd.notna(actual) and float(actual) > 0:
+            return float(actual)
+    if not today_bars.empty:
+        bar_key = _ts_in_tz(ts, today_bars.index.tz)
+        if bar_key in today_bars.index:
+            bar_px = pd.to_numeric(today_bars["Close"].loc[bar_key], errors="coerce")
+            if isinstance(bar_px, pd.Series):
+                bar_px = bar_px.iloc[-1]
+            if pd.notna(bar_px) and float(bar_px) > 0:
+                return float(bar_px)
+    return _slot_observed_price(slot_item)
+
+
 def _latest_stored_slot_ts(slots: list[dict[str, Any]]) -> pd.Timestamp | None:
     latest: pd.Timestamp | None = None
     for item in slots:
@@ -255,13 +292,23 @@ def forecast_slots_with_horizon_bundle(
     origin: pd.Timestamp | None = None
     price_now = np.nan
 
+    slot_by_ts: dict[pd.Timestamp, dict[str, Any]] = {}
+    for item in slots:
+        ts = _parse_slot_ts(item)
+        if ts is not None:
+            slot_by_ts[ts] = item
+
     open_feats: dict[str, float] | None = None
     if not today_bars.empty:
         scorer = T.BundleScorer(deploy_bundle, bars, mkt, fno_sym, ctx_sym)
         bar_ts = [t for t in today_bars.index if t <= now_ts and t in scorer.table.index]
         if bar_ts:
             origin = pd.Timestamp(bar_ts[-1])
-            price_now = float(today_bars.loc[origin, "Close"])
+            origin_ist = _ts_in_tz(origin, IST)
+            origin_px = _slot_base_price(
+                slot_by_ts.get(origin_ist), open_px_val, today_bars, origin, is_open_slot=False
+            )
+            price_now = origin_px if origin_px is not None else float(today_bars.loc[origin, "Close"])
             curve = scorer.curve(origin, price_now)
     elif deploy_bundle.get("include_open") and open_px_val is not None and now_ts >= open_ts:
         base_names = list(deploy_bundle.get("base_features") or deploy_bundle["features"])
@@ -284,14 +331,70 @@ def forecast_slots_with_horizon_bundle(
     latest_stored_ts = _latest_stored_slot_ts(slots)
     stale_anchor = latest_stored_ts is not None and origin < latest_stored_ts
 
+    # Pre-compute each elapsed slot's T-5m (+5m) forecast so arriving predictions
+    # at T preserve the T-5m target price in the table instead of overwriting it.
+    prior_origins: list[tuple[pd.Timestamp, Any, float]] = []
+    base_names = list(deploy_bundle.get("base_features") or deploy_bundle["features"])
+    open_feats_cached = open_feats
+    for item in slots:
+        slot_ts = _parse_slot_ts(item)
+        if slot_ts is None or slot_ts <= open_ts or slot_ts > origin:
+            continue
+        prev_ts = slot_ts - pd.Timedelta(minutes=5)
+        if prev_ts < open_ts:
+            continue
+        is_prev_open = prev_ts == open_ts
+        if is_prev_open and not deploy_bundle.get("include_open"):
+            continue
+        prev_px = _slot_base_price(
+            slot_by_ts.get(prev_ts), open_px_val, today_bars, prev_ts, is_open_slot=is_prev_open
+        )
+        if prev_px is None or not np.isfinite(prev_px) or prev_px <= 0:
+            continue
+        base_row = None
+        if scorer is not None:
+            tbl_key = _ts_in_tz(prev_ts, scorer.table.index.tz)
+            if tbl_key in scorer.table.index:
+                base_row = scorer.table.loc[tbl_key, scorer.base_names]
+        if base_row is None and is_prev_open:
+            if open_feats_cached is None:
+                idx_open = pd.DatetimeIndex([open_ts])
+                fno_dict = F2._fno_asof(idx_open, fno_sym).iloc[0].to_dict() if fno_sym is not None else None
+                ctx_dict = F2.ctx_asof(idx_open, ctx_sym, ctx_cols, exact=True).iloc[0].to_dict() if (ctx_sym is not None and ctx_cols) else None
+                open_feats_cached = F2.open_features_from_history(bars, session_day, prev_px, fno_dict, ctx_dict, ctx_cols, base_names)
+            base_row = open_feats_cached
+        if base_row is not None:
+            prior_origins.append((slot_ts, base_row, prev_px))
+
+    prior_by_slot = slot_curve.first_step_forecasts(deploy_bundle, prior_origins) if prior_origins else {}
+
     forecast_count = 0
     for item in slots:
-        if item.get("prediction"):
-            continue
         slot_ts = _parse_slot_ts(item)
         if slot_ts is None:
             continue
-        actual_val = pd.to_numeric(item.get("actual_price"), errors="coerce")
+        if slot_ts in prior_by_slot:
+            pf = prior_by_slot[slot_ts]
+            if np.isfinite(pf["target_price"]) and pf["target_price"] > 0:
+                prev_ts = slot_ts - pd.Timedelta(minutes=5)
+                item["prior_slot_forecast"] = {
+                    "prediction_status": "MODEL_FORECAST",
+                    "status_label": f"FORECAST +5m · {prev_ts:%H:%M}",
+                    "probability_up": pf["p_up"],
+                    "expected_return": pf["exp_return"],
+                    "predicted_price": pf["target_price"],
+                    "reference_price": pf["reference_price"],
+                    "horizon_minutes": 5,
+                    "minutes_ahead": 5,
+                    "horizon": "h5",
+                    "issued_at": prev_ts.isoformat(),
+                    "forecast_origin_ist": prev_ts.isoformat(),
+                    "target_ts": slot_ts.isoformat(),
+                    "return_basis": "forecast_origin",
+                    "model_family": "pooled_horizon_v2",
+                }
+        if item.get("prediction"):
+            continue
 
         if slot_ts > origin and slot_ts in curve.index:
             if stale_anchor:
@@ -335,9 +438,8 @@ def forecast_slots_with_horizon_bundle(
                 res = None
             if not res or not np.isfinite(res.get("p", np.nan)):
                 continue
-            base_px = (
-                open_px_val if is_open_slot
-                else (float(actual_val) if pd.notna(actual_val) and float(actual_val) > 0 else float(today_bars["Close"].get(slot_ts, np.nan)))
+            base_px = _slot_base_price(
+                item, open_px_val, today_bars, slot_ts, is_open_slot=is_open_slot
             )
             if base_px is None or not np.isfinite(base_px) or base_px <= 0:
                 continue

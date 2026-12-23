@@ -400,3 +400,144 @@ def test_stale_horizon_anchor_does_not_supersede_fresher_stored_prediction():
     assert meta["anchor_label"] == "09:15 IST"
     future_slots = [s for s in slots if s["slot_label"] in {"11:30 IST", "15:30 IST"}]
     assert all("forecast_prediction" not in s for s in future_slots)
+
+
+def test_first_step_forecasts_matches_curve_from_features_exactly():
+    import session_table_v2 as T
+    import slot_curve
+
+    bars, mkt, _, bundle = _cached_horizon_bundle_for_serving()
+    sym = bars[bars.symbol == "SYN01"].set_index("Timestamp")[["Open", "High", "Low", "Close", "Volume"]].sort_index()
+    scorer = T.BundleScorer(bundle, sym, mkt)
+    d0 = sorted(set(sym.index.floor("D")))[-1]
+    d0 = d0.tz_convert("Asia/Kolkata") if d0.tzinfo else d0
+    # Test across edge horizon lengths: left=1 (15:25), left=2 (15:20), left=3 (15:15), left=4 (15:10), larger (11:00)
+    probe_times = [
+        d0 + pd.Timedelta(hours=11, minutes=0),
+        d0 + pd.Timedelta(hours=15, minutes=10),
+        d0 + pd.Timedelta(hours=15, minutes=15),
+        d0 + pd.Timedelta(hours=15, minutes=20),
+        d0 + pd.Timedelta(hours=15, minutes=25),
+    ]
+    origins = []
+    for ts in probe_times:
+        px = float(sym.loc[ts, "Close"])
+        origins.append((ts, scorer.table.loc[ts, scorer.base_names], px))
+    batched = slot_curve.first_step_forecasts(bundle, origins)
+    for ts, base_row, px in origins:
+        single = slot_curve.curve_from_features(bundle, base_row, px).iloc[0]
+        assert batched[ts]["target_price"] == pytest.approx(float(single["target_price"]), abs=1e-10)
+        assert batched[ts]["p_up"] == pytest.approx(float(single["p_up"]), abs=1e-12)
+        assert batched[ts]["exp_return"] == pytest.approx(float(single["exp_return"]), abs=1e-12)
+
+
+def test_t_minus_5_target_price_remains_unchanged_when_t_arrives_replayed_or_predicted():
+    bars, mkt, _, bundle = _cached_horizon_bundle_for_serving()
+    sym = bars[bars.symbol == "SYN01"].set_index("Timestamp")[["Open", "High", "Low", "Close", "Volume"]].sort_index()
+    d0 = sorted(set(sym.index.floor("D")))[-1]
+    d0 = d0.tz_convert("Asia/Kolkata") if d0.tzinfo else d0
+    close_ts = d0 + pd.Timedelta(hours=15, minutes=30)
+    all_slots = pd.date_range(d0 + pd.Timedelta(hours=9, minutes=15), close_ts, freq="5min")
+    t_prev = d0 + pd.Timedelta(hours=15, minutes=20)
+    t_curr = d0 + pd.Timedelta(hours=15, minutes=25)
+
+    def _make_slots(now_cutoff: pd.Timestamp, *, predicted_at_t: bool = False) -> list[dict]:
+        out = []
+        for ts in all_slots:
+            actual = (
+                float(sym[sym.index.floor("D") == d0].iloc[0]["Open"])
+                if ts == all_slots[0]
+                else (float(sym.loc[ts, "Close"]) if (ts <= now_cutoff and ts in sym.index) else None)
+            )
+            item = {
+                "slot_ist": ts.isoformat(),
+                "slot_label": ts.strftime("%H:%M IST"),
+                "horizon_minutes": int((close_ts - ts).total_seconds() // 60),
+                "actual_price": actual,
+                "is_upcoming": bool(ts > now_cutoff),
+                "is_lagging": False,
+            }
+            if predicted_at_t and ts == t_curr:
+                item["prediction"] = {
+                    "prediction_status": "PREDICTED",
+                    "signal": "HOLD",
+                    "probability_up": 0.62,
+                    "expected_return": 0.015,
+                    "reference_price": actual,
+                    "predicted_price": actual * 1.015,
+                }
+            out.append(item)
+        return out
+
+    # Step 1: At T-5m (15:20), 15:25 is FORECAST +5m · 15:20 with some target price.
+    slots_prev = _make_slots(t_prev)
+    meta_prev = HS.forecast_slots_with_horizon_bundle(
+        bundle, sym, slots_prev, champion_meta={"version": "v1"}, symbol="SYN01", market_df=mkt, now_ist=t_prev
+    )
+    assert meta_prev["status"] == "OK"
+    df_prev = build_slot_table_rows(slots_prev)
+    row_t_at_prev = df_prev.loc[df_prev["Slot (IST)"] == "15:25 IST"].iloc[0]
+    assert row_t_at_prev["Status"].startswith("FORECAST +5m · 15:20")
+    expected_target_at_t = row_t_at_prev["Target close"]
+
+    # Step 2a: At T (15:25), T arrives as REPLAYED -> Target close for 15:25 MUST remain identical.
+    slots_replayed = _make_slots(t_curr, predicted_at_t=False)
+    meta_rep = HS.forecast_slots_with_horizon_bundle(
+        bundle, sym, slots_replayed, champion_meta={"version": "v1"}, symbol="SYN01", market_df=mkt, now_ist=t_curr
+    )
+    assert meta_rep["status"] == "OK"
+    df_rep = build_slot_table_rows(slots_replayed)
+    row_t_rep = df_rep.loc[df_rep["Slot (IST)"] == "15:25 IST"].iloc[0]
+    assert row_t_rep["Status"].startswith("REPLAYED")
+    assert row_t_rep["Target close"] == expected_target_at_t
+
+    # Step 2b: At T (15:25), T arrives as PREDICTED -> Target close for 15:25 MUST STILL remain identical.
+    slots_pred = _make_slots(t_curr, predicted_at_t=True)
+    meta_pred = HS.forecast_slots_with_horizon_bundle(
+        bundle, sym, slots_pred, champion_meta={"version": "v1"}, symbol="SYN01", market_df=mkt, now_ist=t_curr
+    )
+    assert meta_pred["status"] == "OK"
+    df_pred = build_slot_table_rows(slots_pred)
+    row_t_pred = df_pred.loc[df_pred["Slot (IST)"] == "15:25 IST"].iloc[0]
+    assert row_t_pred["Status"] == "PREDICTED"
+    assert row_t_pred["Target close"] == expected_target_at_t
+
+
+def test_horizon_forecast_origin_uses_slot_actual_price_when_bar_close_differs():
+    bars, mkt, _, bundle = _cached_horizon_bundle_for_serving()
+    sym = bars[bars.symbol == "SYN01"].set_index("Timestamp")[["Open", "High", "Low", "Close", "Volume"]].sort_index()
+    d0 = sorted(set(sym.index.floor("D")))[-1]
+    d0 = d0.tz_convert("Asia/Kolkata") if d0.tzinfo else d0
+    now = d0 + pd.Timedelta(hours=15, minutes=20)
+    close_ts = d0 + pd.Timedelta(hours=15, minutes=30)
+    all_slots = pd.date_range(d0 + pd.Timedelta(hours=9, minutes=15), close_ts, freq="5min")
+
+    # Simulate live quote snapshot at 15:20 differing from 5m bar Close by ₹1.20.
+    bar_1520 = float(sym.loc[now, "Close"])
+    live_quote_1520 = bar_1520 + 1.20
+    slots = []
+    for ts in all_slots:
+        actual = (
+            float(sym[sym.index.floor("D") == d0].iloc[0]["Open"])
+            if ts == all_slots[0]
+            else (live_quote_1520 if ts == now else (float(sym.loc[ts, "Close"]) if (ts < now and ts in sym.index) else None))
+        )
+        slots.append({
+            "slot_ist": ts.isoformat(),
+            "slot_label": ts.strftime("%H:%M IST"),
+            "horizon_minutes": int((close_ts - ts).total_seconds() // 60),
+            "actual_price": actual,
+        })
+
+    meta = HS.forecast_slots_with_horizon_bundle(
+        bundle, sym, slots, champion_meta={"version": "v1"}, symbol="SYN01", market_df=mkt, now_ist=now
+    )
+    assert meta["status"] == "OK"
+    s_1520 = next(s for s in slots if s["slot_label"] == "15:20 IST")
+    s_1525 = next(s for s in slots if s["slot_label"] == "15:25 IST")
+    s_1530 = next(s for s in slots if s["slot_label"] == "15:30 IST")
+    assert s_1525["forecast_prediction"]["reference_price"] == pytest.approx(live_quote_1520)
+    assert s_1530["forecast_prediction"]["reference_price"] == pytest.approx(live_quote_1520)
+    assert s_1530["forecast_prediction"]["predicted_price"] == pytest.approx(
+        s_1520["forecast_prediction"]["predicted_price"], rel=1e-6
+    )

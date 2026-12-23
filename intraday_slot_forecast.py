@@ -362,7 +362,30 @@ def forecast_unpredicted_slots(
         latest_ts = latest_ts.tz_localize(IST) if latest_ts.tzinfo is None else latest_ts.tz_convert(IST)
         if anchor_ts < latest_ts:
             return {"status": "STALE_ANCHOR", "forecast_count": 0}
-    anchor_price = float(today_bars["Close"].iloc[-1])
+    slot_by_ts: dict[pd.Timestamp, dict[str, Any]] = {}
+    for item in slots:
+        ts_val = pd.to_datetime(item.get("slot_ist"), errors="coerce")
+        if pd.notna(ts_val):
+            ts_ist = pd.Timestamp(ts_val)
+            ts_ist = ts_ist.tz_localize(IST) if ts_ist.tzinfo is None else ts_ist.tz_convert(IST)
+            slot_by_ts[ts_ist] = item
+
+    def _slot_px(ts_key: pd.Timestamp) -> float | None:
+        item = slot_by_ts.get(ts_key)
+        if item is not None:
+            av = pd.to_numeric(item.get("actual_price"), errors="coerce")
+            if pd.notna(av) and float(av) > 0:
+                return float(av)
+        if ts_key in today_bars.index:
+            bv = pd.to_numeric(today_bars["Close"].loc[ts_key], errors="coerce")
+            if isinstance(bv, pd.Series):
+                bv = bv.iloc[-1]
+            if pd.notna(bv) and float(bv) > 0:
+                return float(bv)
+        return None
+
+    anchor_px_slot = _slot_px(anchor_ts)
+    anchor_price = anchor_px_slot if anchor_px_slot is not None else float(today_bars["Close"].iloc[-1])
     anchor_label = anchor_ts.strftime("%H:%M IST")
     if anchor_ts not in base_features.index:
         return {"status": "NO_ANCHOR_FEATURES", "forecast_count": 0}
@@ -412,7 +435,30 @@ def forecast_unpredicted_slots(
             "origin": state_ts,
             "target": target_ts,
             "is_direct_lagging": is_direct_lagging,
+            "is_prior_slot": False,
             "source_label": slot_ts.strftime("%H:%M IST") if is_direct_lagging else anchor_label,
+        })
+
+    # Also compute T-5m (+5m) forecasts for elapsed slots up to anchor_ts so arriving
+    # slots retain the T-5m target price in the table.
+    for slot_ts, item in slot_by_ts.items():
+        if slot_ts > anchor_ts:
+            continue
+        prev_ts = slot_ts - pd.Timedelta(minutes=5)
+        if prev_ts.date() != session_date or prev_ts not in base_features.index:
+            continue
+        prev_px = _slot_px(prev_ts)
+        if prev_px is None or not np.isfinite(prev_px) or prev_px <= 0:
+            continue
+        inference_rows.append(_make_row(prev_ts, slot_ts))
+        meta_rows.append({
+            "slot_item": item,
+            "state_price": prev_px,
+            "origin": prev_ts,
+            "target": slot_ts,
+            "is_direct_lagging": False,
+            "is_prior_slot": True,
+            "source_label": prev_ts.strftime("%H:%M IST"),
         })
 
     if not inference_rows:
@@ -431,6 +477,23 @@ def forecast_unpredicted_slots(
         p_up = float(probabilities[idx])
         target_price = state_price * (1.0 + path_ret)
         minutes = int((meta["target"] - meta["origin"]).total_seconds() // 60)
+        if meta["is_prior_slot"]:
+            item["prior_slot_forecast"] = {
+                "prediction_status": "MODEL_FORECAST",
+                "status_label": f"FORECAST +5m · {meta['origin']:%H:%M}",
+                "probability_up": p_up,
+                "expected_return": path_ret,
+                "predicted_price": target_price,
+                "reference_price": state_price,
+                "horizon_minutes": minutes,
+                "minutes_ahead": minutes,
+                "horizon": f"h{minutes}",
+                "issued_at": meta["origin"].isoformat(),
+                "target_ts": meta["target"].isoformat(),
+                "return_basis": "forecast_origin",
+                "model_family": "direct_multihorizon_5m_hgb_ridge",
+            }
+            continue
         lagging = meta["is_direct_lagging"]
         advisory = _signal_from_prediction(p_up, path_ret, buy_threshold, sell_threshold)
         item["forecast_prediction"] = {

@@ -108,11 +108,14 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
                 float(ref_price) * (1.0 + float(exp_ret))
                 if pd.notna(ref_price) and pd.notna(exp_ret) else np.nan
             )
+        prior_fc = slot.get("prior_slot_forecast") or {}
+        prior_fc_price = pd.to_numeric(prior_fc.get("predicted_price"), errors="coerce")
+        has_prior_fc = pd.notna(prior_fc_price) and float(prior_fc_price) > 0
 
         if forecast_from:
-            fc_price = pred_fc_price
-            if pred.get("return_basis") != "forecast_origin" and pd.notna(fc_price) and float(fc_price) > 0:
-                carried_target_close = float(fc_price)
+            is_slot_forecast = pred.get("return_basis") == "forecast_origin"
+            if not is_slot_forecast and pd.notna(pred_fc_price) and float(pred_fc_price) > 0:
+                carried_target_close = float(pred_fc_price)
                 base_price = (
                     float(actual_price)
                     if pd.notna(actual_price) and float(actual_price) > 0
@@ -122,24 +125,29 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
                     anchor_price = base_price
                 if pd.notna(horizon) and float(horizon) > 0:
                     anchor_horizon = float(horizon)
+            fc_price = (
+                float(prior_fc_price)
+                if (not is_slot_forecast and has_prior_fc)
+                else pred_fc_price
+            )
             explicit_status = str(pred.get("status_label") or "").strip()
             status = explicit_status if explicit_status else f"FORECAST · {forecast_from}"
         elif carried_from:
-            fc_price = carried_target_close if carried_target_close is not None else pred_fc_price
-            if pd.notna(fc_price) and float(fc_price) > 0:
-                carried_target_close = float(fc_price)
+            session_close_target = carried_target_close if carried_target_close is not None else pred_fc_price
+            if pd.notna(session_close_target) and float(session_close_target) > 0:
+                carried_target_close = float(session_close_target)
 
-            if pd.notna(actual_price) and float(actual_price) > 0 and pd.notna(fc_price) and float(fc_price) > 0:
+            if pd.notna(actual_price) and float(actual_price) > 0 and pd.notna(session_close_target) and float(session_close_target) > 0:
                 # Recompute implied remaining return from this slot's observed
                 # quote to the carried 15:30 session-close target, and advance
                 # the anchor for subsequent future slots.
-                exp_ret = (float(fc_price) / float(actual_price)) - 1.0
+                exp_ret = (float(session_close_target) / float(actual_price)) - 1.0
                 anchor_price = float(actual_price)
                 if pd.notna(horizon) and float(horizon) > 0:
                     anchor_horizon = float(horizon)
             elif (
-                pd.notna(fc_price)
-                and float(fc_price) > 0
+                pd.notna(session_close_target)
+                and float(session_close_target) > 0
                 and anchor_price is not None
                 and anchor_price > 0
                 and anchor_horizon is not None
@@ -149,8 +157,9 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
                 # Scale remaining expected return to the fraction of horizon left
                 # until 15:30 close rather than repeating the stale source return.
                 remaining = max(0.0, min(float(horizon), anchor_horizon))
-                exp_ret = (float(fc_price) / anchor_price) ** (remaining / anchor_horizon) - 1.0
+                exp_ret = (float(session_close_target) / anchor_price) ** (remaining / anchor_horizon) - 1.0
 
+            fc_price = float(prior_fc_price) if has_prior_fc else session_close_target
             status = f"LATEST · {carried_from}"
             if str(slot.get("carried_reason") or "").strip():
                 status += f" · {str(slot['carried_reason']).strip()}"
@@ -158,7 +167,6 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
             # The reference basis is the slot's own actual price when it exists.
             # When the actual is missing, capture stores the previous predicted
             # close here and labels the source so the target is reproducible.
-            fc_price = pred_fc_price
             if not status:
                 if pred:
                     status = "STORED"
@@ -173,8 +181,8 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
                 # calculation chained to the last predicted session-close value.
                 status = f"{status} · CHAINED"
 
-            if pd.notna(fc_price) and float(fc_price) > 0:
-                carried_target_close = float(fc_price)
+            if pd.notna(pred_fc_price) and float(pred_fc_price) > 0:
+                carried_target_close = float(pred_fc_price)
                 base_price = (
                     float(actual_price)
                     if pd.notna(actual_price) and float(actual_price) > 0
@@ -184,6 +192,7 @@ def build_slot_table_rows(slots: list[dict[str, Any]] | None) -> pd.DataFrame:
                     anchor_price = base_price
                 if pd.notna(horizon) and float(horizon) > 0:
                     anchor_horizon = float(horizon)
+            fc_price = float(prior_fc_price) if has_prior_fc else pred_fc_price
 
         if pd.notna(exp_ret) and abs(float(exp_ret)) < 5e-5:
             # Avoid rendering "-0.00%" when remaining horizon hits zero.

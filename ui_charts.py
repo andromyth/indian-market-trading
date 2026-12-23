@@ -1153,7 +1153,8 @@ def render_slot_predictions_grid(slot_predictions: dict[str, Any], selected_symb
         height=min(520, 42 + 34 * len(table_rows)),
         column_config={
             "Target close": st.column_config.TextColumn(
-                "Target price", help="FORECAST +Xm targets the row's slot. Session-close rows target 15:30 IST."
+                "Target price",
+                help="Predicted price for this slot from T-5m (or latest FORECAST +Xm for future slots; 09:15 targets 15:30 IST).",
             ),
             "Exp. return (%)": st.column_config.TextColumn(
                 "Exp. return (%)", help="FORECAST +Xm returns are cumulative from the displayed origin."
