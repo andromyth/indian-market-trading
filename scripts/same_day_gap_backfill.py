@@ -436,7 +436,13 @@ def snapshot_symbol_gaps(store, session_date, roster, *, repair=False):
             frame = pd.DataFrame()
             valid = set()
             if matches:
-                raw = store.service.files().get_media(fileId=matches[0]["id"]).execute()
+                from persistent_store import _drive_execute_with_retry
+
+                file_id = matches[0]["id"]
+                raw = _drive_execute_with_retry(
+                    "same_day_gap_download_snapshot",
+                    lambda file_id=file_id: store.service.files().get_media(fileId=file_id).execute(),
+                )
                 frame = pd.read_parquet(io.BytesIO(raw))
                 price = pd.to_numeric(frame["actual_observed_price"], errors="coerce")
                 stamp = pd.to_datetime(frame["cycle_minute_ist"], utc=True, errors="coerce")
