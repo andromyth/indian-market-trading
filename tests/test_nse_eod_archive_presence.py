@@ -127,3 +127,30 @@ def test_cached_local_eod_parquet_retries_drive_upload(monkeypatch, tmp_path):
     assert len(uploaded) == 1
     assert uploaded[0][0] == day
     assert uploaded[0][1] == parquet_path
+
+
+def test_latest_expected_session_skips_unpublished_current_day():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ist = ZoneInfo("Asia/Kolkata")
+    # Early morning Monday (08:10 IST, like Dec 21 throttled cron) -> Friday
+    assert nse_bulk_eod_ingest._latest_expected_session_ist(
+        datetime(2026, 12, 21, 8, 10, tzinfo=ist)
+    ) == date(2026, 12, 18)
+    # Midday Wednesday (12:48 IST, like Dec 23 throttled cron) -> Tuesday
+    assert nse_bulk_eod_ingest._latest_expected_session_ist(
+        datetime(2026, 12, 23, 12, 48, tzinfo=ist)
+    ) == date(2026, 12, 22)
+    # Post-close Wednesday (20:15 IST) -> Wednesday
+    assert nse_bulk_eod_ingest._latest_expected_session_ist(
+        datetime(2026, 12, 23, 20, 15, tzinfo=ist)
+    ) == date(2026, 12, 23)
+    # Sunday -> Friday
+    assert nse_bulk_eod_ingest._latest_expected_session_ist(
+        datetime(2026, 12, 20, 20, 0, tzinfo=ist)
+    ) == date(2026, 12, 18)
+    # Early morning Friday (03:41 IST, like Dec 17/18 throttled cron) -> Thursday
+    assert nse_bulk_eod_ingest._latest_expected_session_ist(
+        datetime(2026, 12, 18, 3, 41, tzinfo=ist)
+    ) == date(2026, 12, 17)
