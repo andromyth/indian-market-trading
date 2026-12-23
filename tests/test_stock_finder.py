@@ -154,9 +154,11 @@ def test_streamlit_apptest_stock_finder_tab_renders_cleanly():
     from streamlit.testing.v1 import AppTest
 
     at = AppTest.from_file(str(REPO_ROOT / "app.py"), default_timeout=30)
-    at.session_state["terminal_primary_nav"] = "Stock Finder"
     at.run()
     assert list(at.exception) == []
+    ws = next(sc for sc in at.segmented_control if sc.key == "trading_workspace")
+    assert ws.options[0] == "Stock Finder"
+    assert ws.value == "Stock Finder"
     # Either renders the populated toolbar or the honest empty-source message with retry button.
     has_mode = any(sc.key == "stock_finder_mode" for sc in at.segmented_control)
     has_empty_info = any("No live Intraday or Delivery signal files" in info.value for info in at.info)

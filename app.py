@@ -1411,7 +1411,7 @@ with st.sidebar:
             st.session_state["trading_workspace"] = _target_ws
     _primary_nav = st.segmented_control(
         "Terminal Mode",
-        ["Stock Finder", "Live Desk", "Paper Trading", "Selection"],
+        ["Live Desk", "Paper Trading", "Selection"],
         default="Live Desk",
         key="terminal_primary_nav",
         label_visibility="collapsed",
@@ -1428,36 +1428,6 @@ if _primary_nav == "Selection":
     from intraday_selection_ui import page
 
     page(_drive_store_resource)
-    st.stop()
-
-if _primary_nav == "Stock Finder":
-    from prediction_universe import authoritative_roster as _sf_authoritative_roster
-    from stock_finder import render_stock_finder
-
-    def _sf_refresh() -> None:
-        st.session_state["trading_refresh_revision"] = (
-            int(st.session_state.get("trading_refresh_revision", 0)) + 1
-        )
-        _cached_latest_all_nse_5m_snapshot.clear()
-        st.rerun()
-
-    def _sf_open_in_live_desk(symbol_root: str, target_workspace: str = "Intraday · 5 minute") -> None:
-        st.session_state["_pending_nav_target"] = ("Live Desk", symbol_root, target_workspace)
-        st.rerun()
-
-    try:
-        _sf_roster = list(_sf_authoritative_roster())
-    except Exception:
-        _sf_roster = []
-
-    render_stock_finder(
-        get_intraday_snapshot=_cached_latest_all_nse_5m_snapshot,
-        get_drive_store=_drive_store_resource,
-        pinned_roster=_sf_roster,
-        refresh_revision=int(st.session_state.get("trading_refresh_revision", 0)),
-        on_refresh=_sf_refresh,
-        on_open_in_live_desk=_sf_open_in_live_desk,
-    )
     st.stop()
 
 if _show_research_tools:
@@ -2776,7 +2746,7 @@ if interface_mode == "Live Test":
 
     refresh_revision = int(st.session_state.get("trading_refresh_revision", 0))
     active_workspace = str(
-        st.session_state.get("trading_workspace") or "Intraday · 5 minute"
+        st.session_state.get("trading_workspace") or "Stock Finder"
     )
     pinned_roster = _pinned_roster_symbols()
     roster_set = set(pinned_roster)
@@ -2894,16 +2864,39 @@ if interface_mode == "Live Test":
 
     workspace = st.segmented_control(
         "Workspace",
-        ["Market overview", "5-minute NSE snapshots", "Delivery · 7 sessions", "Intraday · 5 minute"],
-        default="Intraday · 5 minute",
+        ["Stock Finder", "Market overview", "5-minute NSE snapshots", "Delivery · 7 sessions", "Intraday · 5 minute"],
+        default="Stock Finder",
         key="trading_workspace",
         label_visibility="collapsed",
         width="stretch",
-    ) or "Intraday · 5 minute"
+    ) or "Stock Finder"
 
     poll_active = bool(market_open and live_polling_on)
 
-    if workspace == "Market overview":
+    if workspace == "Stock Finder":
+        from stock_finder import render_stock_finder
+
+        def _sf_refresh() -> None:
+            st.session_state["trading_refresh_revision"] = (
+                int(st.session_state.get("trading_refresh_revision", 0)) + 1
+            )
+            _cached_latest_all_nse_5m_snapshot.clear()
+            st.rerun()
+
+        def _sf_open_in_live_desk(symbol_root: str, target_workspace: str = "Intraday · 5 minute") -> None:
+            st.session_state["_pending_nav_target"] = ("Live Desk", symbol_root, target_workspace)
+            st.rerun()
+
+        render_stock_finder(
+            get_intraday_snapshot=_cached_latest_all_nse_5m_snapshot,
+            get_drive_store=_drive_store_resource,
+            pinned_roster=pinned_roster,
+            refresh_revision=refresh_revision,
+            on_refresh=_sf_refresh,
+            on_open_in_live_desk=_sf_open_in_live_desk,
+        )
+
+    elif workspace == "Market overview":
         @st.fragment(run_every=_live_refresh_every(60, poll_active), key="desk_market_overview")
         def _render_market_overview_panel():
             ov_left, ov_right = st.columns([1.25, 1.0], gap="large")
