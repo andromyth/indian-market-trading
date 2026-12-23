@@ -7,7 +7,10 @@ import pytest
 
 from monitor_blend_ma10_mom60_health import (
     _append_history_csv,
+    _format_markdown_summary,
     classify_health,
+    pick_fresher_csv,
+    pick_fresher_json,
     run_health_check,
 )
 
@@ -98,6 +101,11 @@ def test_run_health_check_on_synthetic_panel(tmp_path):
         fno_2026_p, index=False
     )
 
+    state_p = tmp_path / "state.json"
+    state_p.write_text(
+        json.dumps({"last_rebalance_date": "2026-05-01", "holdings": {}}),
+        encoding="utf-8",
+    )
     rep = run_health_check(
         inception_date=date(2026, 4, 15),
         lookback_days=200,
@@ -105,15 +113,65 @@ def test_run_health_check_on_synthetic_panel(tmp_path):
         deliv_path=deliv_p,
         fno_hist_path=tmp_path / "missing.parquet",
         fno_2026_path=fno_2026_p,
-        state_path=tmp_path / "missing_state.json",
+        state_path=state_p,
     )
     assert rep["weights_mutated"] is False
     assert rep["performance"]["since_inception"]["days"] > 20
+    assert rep["performance_h20"]["since_inception"]["days"] > 20
     assert rep["ic_10d_fwd"]["blend_ma10_mom60"]["since_inception"]["mean_ic"] is not None
+    assert rep["ic_20d_fwd"]["blend_ma10_mom60"]["since_inception"]["mean_ic"] is not None
     assert rep["data_quality"]["eligible_count"] == 60
+    assert rep["data_quality"]["last_rebalance_date"] == "2026-05-01"
+
+    md = _format_markdown_summary(rep)
+    assert "Rolling OOS `20d` check" in md
 
     hist_csv = tmp_path / "health_history.csv"
     _append_history_csv(hist_csv, rep)
     _append_history_csv(hist_csv, rep)  # idempotent on same as_of_date
     hist_df = pd.read_csv(hist_csv)
     assert len(hist_df) == 1
+
+
+def test_pick_fresher_json_prefers_newer_logical_date_over_local_mtime():
+    local = {"as_of_date": "2026-12-15", "generated_at_utc": "2026-12-16T10:00:00+00:00"}
+    drive = {"as_of_date": "2026-12-22", "generated_at_utc": "2026-12-22T20:31:00+00:00"}
+    picked, src = pick_fresher_json(local, local_mtime=9999999999.0, drive_payload=drive, drive_mtime=100.0)
+    assert picked["as_of_date"] == "2026-12-22"
+    assert src == "Google Drive"
+
+    # Same as_of_date breaks tie using generated_at_utc
+    local_same = {"as_of_date": "2026-12-22", "generated_at_utc": "2026-12-22T18:00:00+00:00"}
+    picked, src = pick_fresher_json(local_same, local_mtime=9999999999.0, drive_payload=drive, drive_mtime=100.0)
+    assert picked["generated_at_utc"] == "2026-12-22T20:31:00+00:00"
+    assert src == "Google Drive"
+
+    # Offline Drive falls back cleanly to local
+    picked, src = pick_fresher_json(local, local_mtime=100.0, drive_payload=None, drive_mtime=None)
+    assert picked["as_of_date"] == "2026-12-15"
+    assert src == "Local cache"
+
+    # Missing local loads from Drive
+    picked, src = pick_fresher_json(None, local_mtime=None, drive_payload=drive, drive_mtime=100.0)
+    assert picked["as_of_date"] == "2026-12-22"
+    assert src == "Google Drive"
+
+
+def test_pick_fresher_csv_prefers_newer_signal_date_over_local_mtime():
+    local_df = pd.DataFrame({"date": ["2026-12-15"], "symbol": ["AAA"]})
+    drive_df = pd.DataFrame({"date": ["2026-12-22"], "symbol": ["BBB"]})
+
+    picked, src = pick_fresher_csv(local_df, "Local cache", local_mtime=9999999999.0, drive_df=drive_df, drive_mtime=100.0)
+    assert picked["symbol"].iloc[0] == "BBB"
+    assert src == "Google Drive"
+
+    picked, src = pick_fresher_csv(drive_df, "Local cache", local_mtime=100.0, drive_df=local_df, drive_mtime=9999999999.0)
+    assert picked["symbol"].iloc[0] == "BBB"
+    assert src == "Local cache"
+
+    # No date column (e.g. trades CSV without date) falls back to mtime
+    l_nodate = pd.DataFrame({"symbol": ["OLD"]})
+    d_nodate = pd.DataFrame({"symbol": ["NEW"]})
+    picked, src = pick_fresher_csv(l_nodate, "Local cache", local_mtime=100.0, drive_df=d_nodate, drive_mtime=200.0)
+    assert picked["symbol"].iloc[0] == "NEW"
+    assert src == "Google Drive"

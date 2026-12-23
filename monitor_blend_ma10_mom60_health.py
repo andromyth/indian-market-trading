@@ -94,14 +94,111 @@ def _summarize_ic_window(ic_df: pd.DataFrame, tail_days: int | None = None) -> d
     }
 
 
+def _parse_iso_epoch(value: Any) -> float | None:
+    if not value:
+        return None
+    try:
+        ts = pd.Timestamp(value)
+        if pd.isna(ts):
+            return None
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        return float(ts.timestamp())
+    except Exception:
+        return None
+
+
+def _extract_json_freshness(payload: dict[str, Any] | None) -> tuple[str, float]:
+    """Return comparable (logical_date_iso, timestamp_epoch) for health/state JSON."""
+    if not isinstance(payload, dict) or not payload:
+        return "", 0.0
+    logical_date = str(payload.get("as_of_date") or payload.get("last_rebalance_date") or "")
+    ts_epoch = (
+        _parse_iso_epoch(payload.get("generated_at_utc"))
+        or _parse_iso_epoch(payload.get("updated_at_utc"))
+        or 0.0
+    )
+    return logical_date, ts_epoch
+
+
+def _extract_csv_freshness(df: pd.DataFrame | None) -> str:
+    """Return max normalized ISO date string from a CSV DataFrame's `date` column."""
+    if df is None or df.empty or "date" not in df.columns:
+        return ""
+    dts = pd.to_datetime(df["date"], errors="coerce").dropna()
+    if dts.empty:
+        return ""
+    return dts.max().date().isoformat()
+
+
+def pick_fresher_json(
+    local_payload: dict[str, Any] | None,
+    local_mtime: float | None,
+    drive_payload: dict[str, Any] | None,
+    drive_mtime: float | None,
+) -> tuple[dict[str, Any], str]:
+    """Choose the fresher JSON payload between local cache and Google Drive."""
+    has_local = bool(local_payload)
+    has_drive = bool(drive_payload)
+    if has_local and not has_drive:
+        return local_payload or {}, "Local cache"
+    if has_drive and not has_local:
+        return drive_payload or {}, "Google Drive"
+    if not has_local and not has_drive:
+        return {}, "Unavailable"
+
+    l_date, l_ts = _extract_json_freshness(local_payload)
+    d_date, d_ts = _extract_json_freshness(drive_payload)
+    if d_date > l_date:
+        return drive_payload or {}, "Google Drive"
+    if l_date > d_date:
+        return local_payload or {}, "Local cache"
+    if d_ts > l_ts:
+        return drive_payload or {}, "Google Drive"
+    if l_ts > d_ts:
+        return local_payload or {}, "Local cache"
+    if (drive_mtime or 0.0) > (local_mtime or 0.0):
+        return drive_payload or {}, "Google Drive"
+    return local_payload or {}, "Local cache"
+
+
+def pick_fresher_csv(
+    local_df: pd.DataFrame | None,
+    local_label: str,
+    local_mtime: float | None,
+    drive_df: pd.DataFrame | None,
+    drive_mtime: float | None,
+) -> tuple[pd.DataFrame, str]:
+    """Choose the fresher CSV DataFrame between local cache and Google Drive."""
+    has_local = local_df is not None and not local_df.empty
+    has_drive = drive_df is not None and not drive_df.empty
+    if has_local and not has_drive:
+        return local_df, local_label
+    if has_drive and not has_local:
+        return drive_df, "Google Drive"
+    if not has_local and not has_drive:
+        return pd.DataFrame(), "Unavailable"
+
+    l_date = _extract_csv_freshness(local_df)
+    d_date = _extract_csv_freshness(drive_df)
+    if d_date > l_date:
+        return drive_df, "Google Drive"
+    if l_date > d_date:
+        return local_df, local_label
+    if (drive_mtime or 0.0) > (local_mtime or 0.0):
+        return drive_df, "Google Drive"
+    return local_df, local_label
+
+
 def _load_daily_return_and_fwd_frame(
     *,
     adj_path: Path,
     min_date: date,
     max_date: date | None,
     horizon: int = DEFAULT_HORIZON,
+    horizons: tuple[int, ...] = (10, 20),
 ) -> pd.DataFrame:
-    """Load clean daily return + forward open-to-open return for portfolio MTM and IC."""
+    """Load clean daily return + forward open-to-open returns for portfolio MTM and IC."""
     con = duckdb.connect()
     adj_sql = str(adj_path).replace("'", "''")
     max_clause = f"AND date <= DATE '{max_date.isoformat()}'" if max_date else ""
@@ -132,8 +229,6 @@ def _load_daily_return_and_fwd_frame(
     df["date"] = pd.to_datetime(df["date"]).dt.normalize()
     g = df.groupby("security_uid", sort=False)
     o_entry = g["adj_open"].shift(-1)
-    o_exit = g["adj_open"].shift(-(1 + horizon))
-    fwd = np.where((o_entry > 0) & (o_exit > 0), o_exit / o_entry - 1.0, np.nan)
 
     # Mask forward windows that cross an exchange demerger/rights event or >21d gap
     step_bad = (
@@ -143,13 +238,16 @@ def _load_daily_return_and_fwd_frame(
         | df["prev_trade_gap_days"].gt(21).fillna(True).to_numpy(dtype=bool)
     )
     df["_bad"] = step_bad.astype(float)
-    bad_forward = (
-        df.groupby("security_uid", sort=False)["_bad"]
-        .transform(lambda s: s.shift(-1).rolling(horizon + 1, min_periods=1).max().shift(-horizon))
-        .fillna(1.0)
-        > 0
-    )
-    df[f"fwd_o2o_{horizon}d"] = np.where(bad_forward | (fwd < -0.95) | (fwd > 5.0), np.nan, fwd)
+    bad_grp = df.groupby("security_uid", sort=False)["_bad"]
+    for h in sorted({int(horizon), *(int(x) for x in horizons)}):
+        o_exit = g["adj_open"].shift(-(1 + h))
+        fwd = np.where((o_entry > 0) & (o_exit > 0), o_exit / o_entry - 1.0, np.nan)
+        bad_forward = (
+            bad_grp.transform(lambda s, _h=h: s.shift(-1).rolling(_h + 1, min_periods=1).max().shift(-_h))
+            .fillna(1.0)
+            > 0
+        )
+        df[f"fwd_o2o_{h}d"] = np.where(bad_forward | (fwd < -0.95) | (fwd > 5.0), np.nan, fwd)
     df["daily_mtm_ret"] = np.where(
         step_bad | df["ret_total"].isna(),
         0.0,
@@ -385,28 +483,37 @@ def run_health_check(
     min_d = pd.Timestamp(elig["date"].min()).date()
     max_d = pd.Timestamp(elig["date"].max()).date()
 
+    all_horizons = tuple(sorted({int(horizon), 20}))
     daily_ret = _load_daily_return_and_fwd_frame(
-        adj_path=adj_path, min_date=min_d, max_date=max_d, horizon=horizon
+        adj_path=adj_path, min_date=min_d, max_date=max_d, horizon=horizon, horizons=all_horizons
     )
-    fwd_col = f"fwd_o2o_{horizon}d"
+    fwd_cols = [f"fwd_o2o_{h}d" for h in all_horizons]
     merged_ic = elig.merge(
-        daily_ret[["security_uid", "date", fwd_col]],
+        daily_ret[["security_uid", "date", *fwd_cols]],
         on=["security_uid", "date"],
         how="left",
     )
     merged_live_ic = merged_ic[merged_ic["date"] >= pd.Timestamp(inception_date)]
 
-    ic_summary: dict[str, Any] = {}
-    for sig in ("blend_ma10_mom60", "deliv_ma10", "ret_60"):
-        ic_df = _spearman_ic_daily(merged_live_ic, sig, fwd_col)
-        ic_summary[sig] = {
-            "trailing_1m_21d": _summarize_ic_window(ic_df, 21),
-            "trailing_3m_63d": _summarize_ic_window(ic_df, 63),
-            "since_inception": _summarize_ic_window(ic_df, None),
-        }
+    def _compute_ic_summary(fwd_col: str) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for sig in ("blend_ma10_mom60", "deliv_ma10", "ret_60"):
+            ic_df = _spearman_ic_daily(merged_live_ic, sig, fwd_col)
+            out[sig] = {
+                "trailing_1m_21d": _summarize_ic_window(ic_df, 21),
+                "trailing_3m_63d": _summarize_ic_window(ic_df, 63),
+                "since_inception": _summarize_ic_window(ic_df, None),
+            }
+        return out
+
+    ic_summary = _compute_ic_summary(f"fwd_o2o_{horizon}d")
+    ic_20d_summary = _compute_ic_summary("fwd_o2o_20d")
 
     mtm_df = simulate_daily_mtm_portfolio(
         elig, daily_ret, start_date=inception_date, horizon=horizon, cost_bps=cost_bps
+    )
+    mtm_h20_df = simulate_daily_mtm_portfolio(
+        elig, daily_ret, start_date=inception_date, horizon=20, cost_bps=cost_bps
     )
 
     latest_elig = elig[elig["date"] == pd.Timestamp(max_d)]
@@ -417,9 +524,11 @@ def run_health_check(
     )
 
     # Verify latest target portfolio (from state or simulated day targets) has zero F&O leakage
-    state_holdings: dict[str, Any] = {}
+    state_payload: dict[str, Any] = {}
     if state_path.exists() and state_path.stat().st_size > 0:
-        state_holdings = json.loads(state_path.read_text(encoding="utf-8")).get("holdings", {})
+        state_payload = json.loads(state_path.read_text(encoding="utf-8"))
+    state_holdings: dict[str, Any] = state_payload.get("holdings", {})
+    last_rebalance_date = state_payload.get("last_rebalance_date")
     held_syms = {str(v.get("symbol", "")).upper() for v in state_holdings.values()} if state_holdings else set()
     fno_syms: set[str] = set()
     if fno_2026_path.exists():
@@ -453,7 +562,13 @@ def run_health_check(
             "trailing_3m_63d": _window_perf(mtm_df, 63),
             "since_inception": _window_perf(mtm_df, None),
         },
+        "performance_h20": {
+            "trailing_1m_21d": _window_perf(mtm_h20_df, 21),
+            "trailing_3m_63d": _window_perf(mtm_h20_df, 63),
+            "since_inception": _window_perf(mtm_h20_df, None),
+        },
         "ic_10d_fwd": ic_summary,
+        "ic_20d_fwd": ic_20d_summary,
         "data_quality": {
             "eligible_count": int(len(latest_elig)),
             "delivery_coverage_pct": round(deliv_cov, 2),
@@ -461,6 +576,7 @@ def run_health_check(
             "max_target_weight_pct": round(max_state_wt, 2),
             "fno_overlap_count": int(len(fno_overlap)),
             "fno_overlap_symbols": fno_overlap,
+            "last_rebalance_date": last_rebalance_date,
         },
     }
     status, reasons = classify_health(report)
@@ -567,6 +683,21 @@ def _format_markdown_summary(report: dict[str, Any]) -> str:
             f"| `{sig}` | {s1['mean_ic']} ({s1['pos_pct']}%) | {s3['mean_ic']} ({s3['pos_pct']}%) | "
             f"{sl['mean_ic']} (t={sl['t_stat']}, {sl['pos_pct']}%) |"
         )
+    p20 = report.get("performance_h20", {}).get("since_inception")
+    ic20 = report.get("ic_20d_fwd", {}).get("blend_ma10_mom60", {}).get("since_inception")
+    if p20 or ic20:
+        lines.append("")
+        parts: list[str] = []
+        if p20 and p20.get("days", 0) > 0:
+            parts.append(
+                f"`h=20d` live continuous: **{p20['net_ret_pct']}%** vs Univ `{p20['univ_ret_pct']}%` "
+                f"(Sharpe `{p20['ann_sharpe']}`, Max DD `{p20['max_dd_pct']}%`)"
+            )
+        if ic20 and ic20.get("days", 0) > 0:
+            parts.append(
+                f"`20d` fwd Rank IC: **{ic20['mean_ic']}** (t=`{ic20['t_stat']}`, positive on `{ic20['pos_pct']}%` of `{ic20['days']}` sessions)"
+            )
+        lines.append("- **Rolling OOS `20d` check:** " + " | ".join(parts))
     return "\n".join(lines) + "\n"
 
 
