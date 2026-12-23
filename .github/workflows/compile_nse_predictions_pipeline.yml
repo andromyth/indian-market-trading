@@ -170,6 +170,12 @@ jobs:
           PY
 
       - name: Compile and test Drive-only prediction path
+        env:
+          # Isolate unit tests from live Google Drive credentials set at the job level.
+          GOOGLE_DRIVE_ROOT_ID: ""
+          GDRIVE_ROOT_FOLDER_ID: ""
+          GOOGLE_OAUTH_TOKEN_JSON: ""
+          GOOGLE_SERVICE_ACCOUNT_JSON: ""
         run: |
           set -euo pipefail
           python -m py_compile drive_all_nse_prediction_compiler.py all_nse_minute_prediction_capture.py
