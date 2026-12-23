@@ -1205,6 +1205,7 @@ def test_worker_cycle_predicts_session_close_only_on_five_minute_anchors(tmp_pat
     monkeypatch.setattr(worker, "_refresh_watchlist_if_due", lambda force=False: None)
     monkeypatch.setattr(worker, "_persist_minute_snapshot", lambda now, res: {"status": "OK"})
     monkeypatch.setattr(worker, "_flush", lambda final=False: {"status": "OK", "errors": []})
+    monkeypatch.setattr(worker, "_champion_context_for_symbol", lambda sym, slot: None)
 
     full_day_1m = _bars("2026-10-13 09:15", 375)
     nifty_day_1m = _bars("2026-10-13 09:15", 375)
@@ -1221,7 +1222,7 @@ def test_worker_cycle_predicts_session_close_only_on_five_minute_anchors(tmp_pat
 
     predict_calls = []
 
-    def fake_predict(sym, stock_hist, mkt_hist, slot):
+    def fake_predict(sym, stock_hist, mkt_hist, slot, fno_context=None):
         predict_calls.append(slot)
         target = pd.Timestamp("2026-10-13 15:30:00", tz=IST)
         return [{
