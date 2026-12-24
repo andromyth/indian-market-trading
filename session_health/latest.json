@@ -1,5 +1,5 @@
 {
-  "checked_at_ist": "2026-12-24T15:37:55.555023+05:30",
+  "checked_at_ist": "2026-12-24T15:40:12.834010+05:30",
   "day_folder": "2026/12/24",
   "live_history_capture_count": 74,
   "live_history_folder_present": true,
@@ -8,7 +8,7 @@
   "live_history_latest_size": "19006",
   "ohlcv_live_present": true,
   "prediction_actual_quote_count": 498,
-  "prediction_age_minutes": 12.9,
+  "prediction_age_minutes": 15.2,
   "prediction_count": 376,
   "prediction_cycle_minute_ist": "2026-12-24T15:25:00+05:30",
   "prediction_data_limited_count": 0,
@@ -16,7 +16,7 @@
   "prediction_eligible_symbol_count": 498,
   "prediction_expected_slots": 75,
   "prediction_folder_present": true,
-  "prediction_fresh": true,
+  "prediction_fresh": false,
   "prediction_history_seed_coverage_symbols": 498,
   "prediction_latest_manifest": "manifest_20261224_1525.json",
   "prediction_missing_slot_labels": [],
@@ -28,7 +28,7 @@
   "prediction_slot_count": 75,
   "prediction_snapshot_symbol_count": 500,
   "prediction_status": "STORED",
-  "snapshot_age_minutes": 7.9,
+  "snapshot_age_minutes": 10.2,
   "snapshot_assembly_status": null,
   "snapshot_cycle_minute_ist": "2026-12-24T15:30:00+05:30",
   "snapshot_expected_slots": 76,
@@ -48,5 +48,5 @@
   "snapshot_status": "STORED",
   "snapshot_worker_count": 1,
   "trading_day": true,
-  "verdict": "LIVE_OK"
+  "verdict": "LIVE_GAP"
 }
