@@ -225,3 +225,67 @@ def test_champion_api_caches_serving_policy_and_matches_batch_and_prepared_marke
         assert p_cal_batch[0] == pytest.approx(api.calibrate_probability(float(p_raw_batch[0])), rel=1e-12)
     finally:
         api.configure(None)
+
+
+def test_execution_filters_paper_friction_and_tradability_hold_policy(monkeypatch):
+    import sys
+    import champion_model_api as api
+    import daily_cycle as D
+
+    class _FakeStore:
+        def stamp(self, rel):
+            return "stamp-exec"
+
+    champ = {
+        "version": "v-exec",
+        "trained_through": "2026-12-06",
+        "bundle_path": "bundle.joblib",
+        "bundle_sha256": "abc",
+        "execution": {
+            "cost_bps": 35.0,
+            "entry_lag_bars": 1,
+            "min_price": 100.0,
+            "min_liquidity_quantile": 0.5,
+            "long_only": True,
+        },
+        "horizons": {
+            "close": {
+                "active": True,
+                "pass_streak": 3,
+                "verdict": "PASS",
+                "tradability_passed": True,
+                "thresholds": {"buy_p": 0.62, "sell_p": -0.01, "min_edge": 0.0020},
+            }
+        },
+    }
+    api.configure(
+        _FakeStore(),
+        session_dates=lambda: ["2026-12-06"],
+        ledger=lambda: pd.DataFrame(columns=D.LEDGER_COLS),
+        max_lag_sessions=1,
+        recheck_seconds=120.0,
+        now=lambda: pd.Timestamp("2026-12-07 11:00", tz=IST),
+    )
+    api._STATE.update(stamp="stamp-exec", champion=champ, bundle={"close": {"features": []}}, error=None, checked=1e18)
+    fake_pt = SimpleNamespace(
+        estimate_round_trip_friction_bps=lambda seg, amt: {"break_even_return": 0.0034}
+    )
+    monkeypatch.setitem(sys.modules, "paper_trading", fake_pt)
+    try:
+        assert api.serving_mode() == "PAPER"
+        assert api.signal_min_edge() == pytest.approx(0.0034)
+        assert api.evaluate_execution_filters(250.0, signal="SELL", bar_volume=100, bar_high=252, bar_low=248) == (False, "LONG_ONLY")
+        assert api.evaluate_execution_filters(80.0, signal="BUY", bar_volume=100, bar_high=81, bar_low=79) == (False, "PRICE_BELOW_MIN")
+        assert api.evaluate_execution_filters(250.0, signal="BUY", bar_volume=0, bar_high=252, bar_low=248) == (False, "ZERO_VOLUME_BAR")
+        assert api.evaluate_execution_filters(250.0, signal="BUY", bar_volume=100, bar_high=250, bar_low=250) == (False, "FLAT_BAR")
+        assert api.evaluate_execution_filters(250.0, signal="BUY", bar_volume=100, bar_high=252, bar_low=248) == (True, None)
+
+        bad_champ = {
+            **champ,
+            "horizons": {"close": {**champ["horizons"]["close"], "tradability_passed": False, "tradability_reason": "tradability_check=FAIL"}},
+        }
+        pol = D.serving_policy(bad_champ, ["2026-12-06"], pd.DataFrame(columns=D.LEDGER_COLS))
+        assert pol["horizons"]["close"]["mode"] == "HOLD"
+        assert "tradability check failed" in pol["horizons"]["close"]["reason"]
+    finally:
+        api.configure(None)

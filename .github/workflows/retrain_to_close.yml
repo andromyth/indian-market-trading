@@ -18,9 +18,9 @@ on:
         required: false
         default: "500"
       cost:
-        description: "Assumed round-trip cost + slippage (0.0011 = 11 bps)"
+        description: "Assumed round-trip cost + slippage (0.0035 = 35 bps)"
         required: false
-        default: "0.0011"
+        default: "0.0035"
       cost_bps:
         description: "Optional round-trip bps (e.g. 35) overrides cost. Execution options use isolated to-close candidates only."
         required: false
@@ -104,7 +104,7 @@ jobs:
       UNIVERSE: ${{ inputs.universe || 'pinned' }}
       SESSIONS: ${{ inputs.sessions || '500' }}
       MAX_SYMBOLS: ${{ inputs.max_symbols || '500' }}
-      COST: ${{ inputs.cost || '0.0011' }}
+      COST: ${{ inputs.cost || '0.0035' }}
       WARMUP_BARS: ${{ inputs.warmup_bars || '3' }}
       CONSOLIDATE_LIVE_DAYS: ${{ inputs.consolidate_live_days || '5' }}
       SESSION_DATE: ${{ inputs.session_date || '' }}
@@ -248,6 +248,10 @@ jobs:
             if [ "$LONG_ONLY" = "true" ]; then
               EXTRA_ARGS+=",--long-only"
             fi
+          else
+            # Scheduled production runs train and threshold directly on tradable execution rules.
+            COST_ARG="--cost=0.0035"
+            EXTRA_ARGS+=",--entry-lag-bars=1,--min-price=100,--min-liquidity-quantile=0.50,--long-only,--allow-primary-publish"
           fi
           if [ "${ALLOW_STALE_ARCHIVE:-false}" = "true" ]; then
             EXTRA_ARGS+=",--allow-stale-archive"
@@ -320,8 +324,25 @@ jobs:
           GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
           GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           : "${SESSION_DATE:?missing verified session}"
           args=(--run-id "${CANDIDATE_RUN:?missing training run}" --required-session "$SESSION_DATE")
+          set +e
           python promote_to_close_candidate.py "${args[@]}"
+          TO_CLOSE_RC=$?
           python promote_to_close_candidate.py --horizon "${args[@]}"
+          HORIZON_RC=$?
+          set -e
+          echo "PROMOTE_RCS to_close=$TO_CLOSE_RC horizon=$HORIZON_RC"
+          if [ "$TO_CLOSE_RC" -eq 3 ]; then
+            echo "::warning::to_close candidate kept previous champion (failed gate or tradability check)"
+          fi
+          if [ "$HORIZON_RC" -eq 3 ]; then
+            echo "::warning::horizon candidate kept previous champion (failed forecast gate)"
+          fi
+          if [ "$TO_CLOSE_RC" -ne 0 ] && [ "$TO_CLOSE_RC" -ne 3 ]; then
+            exit "$TO_CLOSE_RC"
+          fi
+          if [ "$HORIZON_RC" -ne 0 ] && [ "$HORIZON_RC" -ne 3 ]; then
+            exit "$HORIZON_RC"
+          fi

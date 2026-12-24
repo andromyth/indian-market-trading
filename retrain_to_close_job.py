@@ -580,13 +580,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stride", type=int, default=3)
     parser.add_argument("--n-splits", type=int, default=4)
     parser.add_argument("--max-train-rows", type=int, default=2_500_000)
+    parser.add_argument(
+        "--allow-primary-publish",
+        action="store_true",
+        help="Allow tradable execution options to publish under models/to_close (scheduled production runs).",
+    )
     parser.add_argument("--work-root", type=Path, default=Path("/tmp/to_close"))
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--drive-root", type=Path, default=None, help="Local mounted Drive for debugging")
     parser.add_argument("--no-upload", action="store_true")
     args = parser.parse_args(argv)
     tradable = validate_execution_args(parser, args)
-    if tradable:
+    if tradable and not args.allow_primary_publish:
         # Manual experiments must not replace the regular candidate pointer.
         args.candidate_prefix = "models/to_close_tradable"
         args.also_horizon = False
@@ -847,7 +852,7 @@ def main(argv: list[str] | None = None) -> int:
                 "--max-train-rows",
                 str(args.max_train_rows),
             ]
-            if tradable:
+            if tradable and not use_horizon:
                 cmd += ["--entry-lag-bars", str(args.entry_lag_bars), "--min-price", str(args.min_price),
                         "--min-liquidity-quantile", str(args.min_liquidity_quantile)]
                 if args.long_only:
@@ -900,6 +905,8 @@ def main(argv: list[str] | None = None) -> int:
                 "holdout_auc": result.get("holdout_auc"),
                 "holdout_trading": result.get("holdout_trading"),
                 "tradability_check": result.get("tradability_check"),
+                "capital_plan_simulation": result.get("capital_plan_simulation"),
+                "execution": result.get("execution"),
                 "holdout_gross_concentration": result.get("holdout_gross_concentration"),
                 "candidate_bundle_sha256": _sha256(bundle),
                 "training_report_sha256": _sha256(training_report),
@@ -976,6 +983,8 @@ def main(argv: list[str] | None = None) -> int:
                     "holdout_return_ic": hz_res.get("holdout_return_ic"),
                     "holdout_trading": hz_res.get("holdout_trading"),
                     "tradability_check": hz_res.get("tradability_check"),
+                    "capital_plan_simulation": hz_res.get("capital_plan_simulation"),
+                    "execution": hz_res.get("execution"),
                     "holdout_gross_concentration": hz_res.get("holdout_gross_concentration"),
                     "candidate_bundle_sha256": _sha256(hz_bundle),
                     "training_report_sha256": _sha256(hz_report),

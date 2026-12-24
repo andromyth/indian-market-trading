@@ -55,6 +55,33 @@ def test_horizon_bundle_failing_only_the_trading_gate_is_promoted_and_signals_st
     assert pol.active is False and T.signal_for(0.9, 0.01, pol) == "HOLD"
 
 
+def test_horizon_bundle_passing_headline_but_failing_tradability_holds_signals():
+    cand, champ, _ = _candidate(
+        {
+            **GOOD,
+            "tradability_check": {"verdict": "FAIL", "holdout_trading": {"lower_net_bps": -4.28}},
+        },
+        trading_verdict="PASS",
+        gate="PASS",
+    )
+    latest = json.loads(cand.read("latest.json"))
+    latest["status"] = "COMPLETED_PASS"
+    cand.write("latest.json", json.dumps(latest).encode())
+    cand.write(f"runs/{latest['run_id']}/retrain_horizon_status.json", json.dumps(latest).encode())
+    out = promo.promote(cand, champ, run_id=latest["run_id"], required_session="2026-12-02")
+    assert out["decision"] == "PROMOTE"
+    assert out["forecast_verdict"] == "PASS"
+    assert out["raw_trading_verdict"] == "PASS"
+    assert out["tradability_passed"] is False
+    assert out["verdict"] == "FAIL"
+    assert out["active"] is False
+    assert out["signals_active"] is False
+    assert out["pass_streak"] == 0
+    meta = json.loads(champ.read("champion.json"))
+    assert meta["horizons"]["close"]["tradability_passed"] is False
+    assert meta["horizons"]["close"]["active"] is False
+
+
 def test_horizon_bundle_failing_the_forecast_gate_is_not_promoted():
     cand, champ, _ = _candidate({"forecast_verdict": "FAIL", "holdout_auc": {"mean": 0.44, "lower": 0.40}})
     out = promo.promote(cand, champ)
@@ -73,7 +100,12 @@ def test_candidate_from_before_the_forecast_gate_existed_is_judged_from_its_hold
 def test_to_close_candidate_still_requires_the_trading_gate():
     cand, champ, _ = _candidate(GOOD, horizon=False)
     assert promo.promote(cand, champ)["decision"] == "KEEP_PREVIOUS"
-    ok, champ2, _ = _candidate(GOOD, horizon=False, trading_verdict="PASS", gate="PASS")
+    ok, champ2, _ = _candidate(
+        {**GOOD, "tradability_check": {"verdict": "PASS", "holdout_trading": {"lower_net_bps": 15.0}}},
+        horizon=False,
+        trading_verdict="PASS",
+        gate="PASS",
+    )
     assert promo.promote(ok, champ2)["decision"] == "PROMOTE"
 
 

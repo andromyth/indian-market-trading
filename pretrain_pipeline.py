@@ -696,12 +696,169 @@ def tradability_check(z: pd.DataFrame, p, er, fr, threshold: dict | None, *, ste
     out["holdout_trading"] = {**st, "mean_net_bps": st["mean"] * 1e4, "lower_net_bps": st["lower"] * 1e4,
                               "se_bps": st["se"] * 1e4, "coverage": float(taken.mean()) if len(net) else None,
                               "gross_hit_rate": float(((net[taken] + cost) > 0).mean()) if taken.any() else None}
-    out["gross_concentration"] = gross_pnl_concentration(
+    gc = gross_pnl_concentration(
         (net[taken] + cost) * 1e4, symbols[keep][taken], ages[keep][taken], sessions[keep][taken],
         top_n=20, young_sessions=young_sessions,
     )
+    out["gross_concentration"] = gc
+    top_syms = {str(r["symbol"]) for r in (gc.get("top_symbols") or [])}
+    ex_mask = taken & ~np.isin(symbols[keep], list(top_syms))
+    if ex_mask.any():
+        ex_net = np.where(ex_mask, net, np.nan)
+        ex_st = _cluster_stat(ex_net, sessions[keep])
+        out["ex_top20_holdout_trading"] = {
+            **ex_st,
+            "mean_net_bps": ex_st["mean"] * 1e4,
+            "lower_net_bps": ex_st["lower"] * 1e4,
+            "se_bps": ex_st["se"] * 1e4,
+            "excluded_symbols": len(top_syms),
+            "gross_hit_rate": float(((net[ex_mask] + cost) > 0).mean()),
+        }
+    else:
+        out["ex_top20_holdout_trading"] = {
+            "n": 0,
+            "sessions": 0,
+            "excluded_symbols": len(top_syms),
+            "reason": "no_trades_outside_top_20",
+        }
     out["verdict"] = "PASS" if (np.isfinite(st["lower"]) and st["lower"] > 0 and st["sessions"] >= 5 and st["n"] >= 100) else "FAIL"
     return out
+
+
+def capital_plan_simulation(
+    z: pd.DataFrame,
+    p,
+    er,
+    fr,
+    threshold: dict | None,
+    *,
+    plan: dict | None = None,
+    steps=None,
+    cost: float = 0.0035,
+    min_price: float = 100.0,
+    top_n: int = 200,
+    use_edge: bool = True,
+    long_only: bool = False,
+    already_next_open: bool = False,
+) -> dict:
+    """Constrained sequential account simulation matching ``capital_plan.json``.
+
+    Unlike the unconstrained average-per-trade stat, this picks at most ``max_positions``
+    trades per session (earliest qualifying signal per symbol, ranked by predicted net edge),
+    applies integer share sizing, price cap, and reinvested realised P&L."""
+    if not threshold:
+        return {"status": "NO_THRESHOLD"}
+    if plan is None:
+        try:
+            from prediction_universe import load_capital_plan
+
+            plan = load_capital_plan()
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "UNAVAILABLE", "error": f"{type(exc).__name__}: {exc}"}
+    from prediction_universe import position_budget
+
+    n = len(z)
+
+    def col(name: str, default: float) -> np.ndarray:
+        return z[name].to_numpy(float) if name in z.columns else np.full(n, default, float)
+
+    fr_arr = np.asarray(fr, float)
+    ratio = col("exec_entry_ratio", np.nan)
+    price = col("exec_price", np.nan)
+    prev_tv = col("exec_prev_session_turnover", np.nan)
+    zero_vol = col("exec_zero_volume", 0.0) > 0.5
+    flat = col("exec_flat_bar", 0.0) > 0.5
+    sessions = z["session"].to_numpy()
+    symbols = z["symbol"].to_numpy()
+    d_ts = z["decision_ts"].to_numpy() if "decision_ts" in z.columns else np.arange(n)
+
+    available = np.isfinite(ratio) & (ratio > 0) & np.isfinite(fr_arr) & np.isfinite(price) & (price > 0)
+    top_mask = top_turnover_mask(sessions, symbols, prev_tv, top_n)
+    keep = available & (price >= min_price) & ~zero_vol & ~flat & (fr_arr != 0) & top_mask
+    if not keep.any():
+        return {"status": "NO_ELIGIBLE_ROWS"}
+
+    if already_next_open:
+        e_r, f_r = np.asarray(er, float)[keep], fr_arr[keep]
+    else:
+        e_r, f_r = entry_adjusted_returns(np.asarray(er, float)[keep], fr_arr[keep], ratio[keep])
+    # exec_entry_ratio = Close_decision / Open_next, so fill_price is the actual next-bar Open in both modes.
+    fill_price = price[keep] / ratio[keep]
+    step_r = np.asarray(steps, float)[keep] if steps is not None else None
+    net = _net_next_open_thresholds(np.asarray(p, float)[keep], e_r, f_r, threshold, step_r,
+                                    cost, use_edge, long_only)
+    taken = np.isfinite(net)
+    if not taken.any():
+        return {"status": "NO_TRADES", "cost_bps": float(cost) * 1e4}
+
+    cand = pd.DataFrame({
+        "session": sessions[keep][taken],
+        "symbol": symbols[keep][taken],
+        "decision_ts": d_ts[keep][taken],
+        "entry_price": fill_price[taken],
+        "pred_edge": np.abs(e_r[taken]) - cost,
+        "net_ret": net[taken],
+    })
+    cand = cand.sort_values(["session", "symbol", "decision_ts"]).drop_duplicates(
+        ["session", "symbol"], keep="first"
+    )
+    starting_capital = float(plan.get("monthly_capital", 7000.0))
+    equity = starting_capital
+    peak = starting_capital
+    max_dd = 0.0
+    realised = 0.0
+    wins = 0
+    trades = 0
+    skipped_price_cap = 0
+    skipped_unaffordable = 0
+    traded_sessions = 0
+    for _, grp in cand.groupby("session", sort=True):
+        budget = position_budget(plan, realised)
+        max_pos = int(budget["positions"])
+        price_cap = float(budget["price_cap"])
+        per_trade = float(budget["per_trade"])
+        day_pnl = 0.0
+        day_trades = 0
+        for row in grp.sort_values("pred_edge", ascending=False).itertuples(index=False):
+            if day_trades >= max_pos:
+                break
+            ep = float(row.entry_price)
+            if not np.isfinite(ep) or ep <= 0 or ep > price_cap:
+                skipped_price_cap += 1
+                continue
+            qty = int(per_trade // ep)
+            if qty < 1:
+                skipped_unaffordable += 1
+                continue
+            notional = ep * qty
+            pnl = notional * float(row.net_ret)
+            day_pnl += pnl
+            day_trades += 1
+            trades += 1
+            if pnl > 0:
+                wins += 1
+        if day_trades > 0:
+            traded_sessions += 1
+            realised += day_pnl
+            equity = starting_capital + realised
+            peak = max(peak, equity)
+            if peak > 0:
+                max_dd = max(max_dd, (peak - equity) / peak)
+    return {
+        "status": "OK",
+        "starting_capital": round(starting_capital, 2),
+        "ending_capital": round(equity, 2),
+        "realised_pnl": round(realised, 2),
+        "return_pct": round((realised / starting_capital) * 100.0, 2) if starting_capital > 0 else None,
+        "max_drawdown_pct": round(max_dd * 100.0, 2),
+        "trades": trades,
+        "sessions_traded": traded_sessions,
+        "win_rate": round(wins / trades, 4) if trades else None,
+        "skipped_price_cap": skipped_price_cap,
+        "skipped_unaffordable": skipped_unaffordable,
+        "cost_bps": round(float(cost) * 1e4, 2),
+        "long_only": bool(long_only),
+    }
 
 
 def _cluster_stat(values: np.ndarray, sessions: np.ndarray) -> dict:
@@ -941,6 +1098,7 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
         res["holdout_trading"] = None
         res["holdout_gross_concentration"] = None
         res["tradability_check"] = None
+        res["capital_plan_simulation"] = None
         gate.update({"net_expectancy_lower_gt_0": False, "min_trades": False, "trade_sessions": False, "cv_fold_stability": False})
     else:
         holdout_steps = ks_arr[ho_idx] if hm_arr is not None else np.ones(len(ph))
@@ -950,7 +1108,7 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
         res["holdout_trading"] = {**st, "mean_net_bps": st["mean"] * 1e4, "lower_net_bps": st["lower"] * 1e4, "se_bps": st["se"] * 1e4,
                                   "coverage": float(taken.mean()),
                                   "gross_hit_rate": float(((net[taken] + cost) > 0).mean()) if taken.any() else None}
-        need = [c for c in ("symbol", "session", *EXEC_COLUMNS) if c in z.columns]
+        need = [c for c in ("symbol", "session", "decision_ts", *EXEC_COLUMNS) if c in z.columns]
         zh = z[need].iloc[ho_idx].reset_index(drop=True)
         if {"symbol", "session"}.issubset(zh.columns):
             res["holdout_gross_concentration"] = gross_pnl_concentration(
@@ -967,9 +1125,18 @@ def run_target(z: pd.DataFrame, features: list[str], a: argparse.Namespace, *, e
                 use_edge=ue, long_only=long_only,
                 already_next_open=bool(getattr(a, "entry_lag_bars", 0)),
             )
+            res["capital_plan_simulation"] = capital_plan_simulation(
+                zh, ph, erh, fh, thr, steps=holdout_steps,
+                cost=float(getattr(a, "tradability_cost", 0.0035)),
+                min_price=float(getattr(a, "tradability_min_price", 100.0)),
+                top_n=int(getattr(a, "top_turnover_names", 200)),
+                use_edge=ue, long_only=long_only,
+                already_next_open=bool(getattr(a, "entry_lag_bars", 0)),
+            )
         else:
             res["holdout_gross_concentration"] = None
             res["tradability_check"] = {"verdict": "MISSING_METADATA"}
+            res["capital_plan_simulation"] = {"status": "MISSING_METADATA"}
         del zh
         pos = []
         for k in sorted(oof["fold"].unique()):

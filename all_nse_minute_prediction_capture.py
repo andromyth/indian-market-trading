@@ -3049,6 +3049,7 @@ class AllNSEMinutePredictor:
         current_rows: list[dict[str, Any]] = []
         feature_rows: list[dict[str, float]] = []
         feature_symbols: list[str] = []
+        decision_bar_meta: dict[str, dict[str, float | None]] = {}
         quote_actuals: dict[str, dict[str, Any]] = {}
         data_limited_count = 0
         model_failures = 0
@@ -3130,6 +3131,12 @@ class AllNSEMinutePredictor:
                                 )
                                 quote_info["history_input_mode"] = "OPEN_PRIOR_FEATURES"
                                 quote_info["decision_bar_ist"] = minute.isoformat()
+                                decision_bar_meta[symbol] = {
+                                    "price": open_px,
+                                    "volume": None,
+                                    "high": None,
+                                    "low": None,
+                                }
                                 feature_rows.append(model_feature_row)
                                 feature_symbols.append(symbol)
                                 current_rows.append(quote_info)
@@ -3183,6 +3190,16 @@ class AllNSEMinutePredictor:
                                 fno=fno_context_by_symbol.get(symbol),
                                 decision_timestamp=decision_ts,
                             )
+                    if decision_ts in feature_history.index:
+                        bar_row = feature_history.loc[decision_ts]
+                        if isinstance(bar_row, pd.DataFrame):
+                            bar_row = bar_row.iloc[-1]
+                        decision_bar_meta[symbol] = {
+                            "price": float(bar_row["Close"]) if "Close" in bar_row and pd.notna(bar_row["Close"]) else None,
+                            "volume": float(bar_row["Volume"]) if "Volume" in bar_row and pd.notna(bar_row["Volume"]) else None,
+                            "high": float(bar_row["High"]) if "High" in bar_row and pd.notna(bar_row["High"]) else None,
+                            "low": float(bar_row["Low"]) if "Low" in bar_row and pd.notna(bar_row["Low"]) else None,
+                        }
                     feature_rows.append(model_feature_row)
                     feature_symbols.append(symbol)
                     current_rows.append(quote_info)
@@ -3361,6 +3378,26 @@ class AllNSEMinutePredictor:
                         else "HOLD"
                     )
                     signal = _apply_edge_rule(signal, expected_return, signal_min_edge)
+                    execution_filter_reason = None
+                    exec_filter_fn = getattr(self._model_api, "evaluate_execution_filters", None)
+                    if callable(exec_filter_fn) and signal in {"BUY", "SELL"}:
+                        bar_meta = decision_bar_meta.get(symbol) or {}
+                        exec_price = bar_meta.get("price")
+                        if exec_price is None:
+                            exec_price = row.get("reference_price")
+                        try:
+                            exec_ok, exec_reason = exec_filter_fn(
+                                exec_price,
+                                signal=signal,
+                                bar_volume=bar_meta.get("volume"),
+                                bar_high=bar_meta.get("high"),
+                                bar_low=bar_meta.get("low"),
+                            )
+                        except Exception:
+                            exec_ok, exec_reason = True, None
+                        if not exec_ok:
+                            signal = "HOLD"
+                            execution_filter_reason = exec_reason
                     if data_limited:
                         prediction_status = "PREDICTED_DATA_LIMITED"
                     elif trained_for_symbol is False:
@@ -3385,6 +3422,7 @@ class AllNSEMinutePredictor:
                         "trained_for_symbol": trained_for_symbol,
                         "model_serving_mode": serving_mode,
                         "model_serving_reason": serving_reason,
+                        "execution_filter_reason": execution_filter_reason,
                         "signal_min_edge": signal_min_edge,
                         "served_features_json": served_features_json,
                         "prediction_horizon": HORIZON_NAME,

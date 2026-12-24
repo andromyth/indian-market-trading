@@ -184,3 +184,54 @@ def test_tradability_check_does_not_double_adjust_already_next_open_labels():
     already = P.tradability_check(z, p, er, fr, {"t_buy": 0.55}, cost=0.0035, already_next_open=True)
     assert adjusted["holdout_trading"]["mean_net_bps"] == pytest.approx((1.01 * 1.01 - 1.0 - 0.0035) * 1e4)
     assert already["holdout_trading"]["mean_net_bps"] == pytest.approx((0.01 - 0.0035) * 1e4)
+
+
+def test_tradability_check_ex_top20_and_capital_plan_simulation():
+    days = [pd.Timestamp(d, tz="Asia/Kolkata") for d in ("2025-02-03", "2025-02-04")]
+    rows = []
+    # 25 liquid symbols across 2 sessions; S00..S19 have large gains, S20..S24 have modest gains.
+    for day in days:
+        for i in range(25):
+            sym = f"S{i:02d}"
+            fr_val = 0.04 if i < 20 else 0.01
+            rows.append({
+                "symbol": sym,
+                "session": day,
+                "decision_ts": day + pd.Timedelta(hours=9, minutes=30),
+                "exec_prev_session_turnover": float(10_000 - i),
+                "exec_price": 500.0,
+                "exec_entry_ratio": 1.0,
+                "exec_zero_volume": 0.0,
+                "exec_flat_bar": 0.0,
+                "exec_symbol_sessions": 300.0,
+                "p": 0.70,
+                "er": fr_val,
+                "fr": fr_val,
+            })
+    z = pd.DataFrame(rows)
+    out = P.tradability_check(
+        z, z["p"].to_numpy(), z["er"].to_numpy(), z["fr"].to_numpy(),
+        {"t_buy": 0.55}, cost=0.0035, min_price=100.0, top_n=200, use_edge=True,
+    )
+    assert out["ex_top20_holdout_trading"]["excluded_symbols"] == 20
+    assert out["ex_top20_holdout_trading"]["n"] == 10
+    assert out["ex_top20_holdout_trading"]["mean_net_bps"] == pytest.approx((0.01 - 0.0035) * 1e4)
+
+    plan = {
+        "monthly_capital": 7000.0,
+        "max_positions": 2,
+        "reserve_amount": 150.0,
+        "price_cap_multiplier": 0.95,
+        "hard_price_cap": 2500.0,
+    }
+    sim = P.capital_plan_simulation(
+        z, z["p"].to_numpy(), z["er"].to_numpy(), z["fr"].to_numpy(),
+        {"t_buy": 0.55}, plan=plan, cost=0.0035, min_price=100.0, top_n=200, use_edge=True,
+    )
+    assert sim["status"] == "OK"
+    assert sim["trades"] == 4
+    assert sim["sessions_traded"] == 2
+    assert sim["win_rate"] == 1.0
+    assert sim["realised_pnl"] > 0
+    assert sim["ending_capital"] == pytest.approx(7000.0 + sim["realised_pnl"])
+    assert sim["max_drawdown_pct"] == 0.0

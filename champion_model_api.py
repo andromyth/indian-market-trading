@@ -174,6 +174,8 @@ def model_status() -> dict[str, Any]:
             "features": _declared(ms), "feature_contract_match": True, "target_contract_match": True,
             "manifest_sha256_match": True, "training_symbols": ms.get("training_symbols", []),
             "probability_calibration_method": (ms.get("calibration") or {}).get("method"),
+            "execution": execution_policy(),
+            "tradability_passed": ((champ.get("horizons") or {}).get("close") or {}).get("tradability_passed"),
             "serving_mode": pol["mode"], "serving_reason": pol["reason"]}
 
 
@@ -235,13 +237,64 @@ def signal_thresholds() -> tuple[float, float]:
         return _NEVER
 
 
+def execution_policy() -> dict[str, Any]:
+    """Execution filters recorded on the active champion (empty dict for legacy champions)."""
+    try:
+        champ, ms = _target()
+    except Exception:                                        # noqa: BLE001 - fail open only for legacy metadata lookup
+        return {}
+    hz = ((champ or {}).get("horizons") or {}).get("close") or {}
+    policy = (champ or {}).get("execution") or hz.get("execution") or ms.get("execution") or {}
+    return dict(policy) if isinstance(policy, dict) else {}
+
+
+def evaluate_execution_filters(
+    price: float | None,
+    *,
+    signal: str,
+    bar_volume: float | None = None,
+    bar_high: float | None = None,
+    bar_low: float | None = None,
+) -> tuple[bool, str | None]:
+    """Enforce the active champion's tradability filters at live serving time."""
+    sig = str(signal or "HOLD").strip().upper()
+    if sig not in {"BUY", "SELL"}:
+        return True, None
+    policy = execution_policy()
+    if not policy:
+        return True, None
+    if policy.get("long_only") and sig == "SELL":
+        return False, "LONG_ONLY"
+    min_price = float(policy.get("min_price") or 0.0)
+    if min_price > 0.0:
+        if price is None or not np.isfinite(float(price)) or float(price) < min_price:
+            return False, "PRICE_BELOW_MIN"
+    strict_bars = bool(
+        policy.get("entry_lag_bars")
+        or policy.get("min_price")
+        or policy.get("min_liquidity_quantile")
+    )
+    if strict_bars:
+        if bar_volume is not None and np.isfinite(float(bar_volume)) and float(bar_volume) <= 0.0:
+            return False, "ZERO_VOLUME_BAR"
+        if (
+            bar_high is not None
+            and bar_low is not None
+            and np.isfinite(float(bar_high))
+            and np.isfinite(float(bar_low))
+            and float(bar_high) == float(bar_low)
+        ):
+            return False, "FLAT_BAR"
+    return True, None
+
+
 def signal_min_edge() -> float | None:
     """Expected-return margin (fraction) a signal must also clear, or None for probability-only signals.
-    Only honoured if the capture's _signal is patched (INTEGRATION.md); otherwise train with --no-edge-rule."""
+    Enforces the realistic intraday friction floor in both PAPER and LIVE modes so paper metrics match live."""
     try:
         policy = serving_policy()["horizons"]["close"]
         trained_edge = (policy.get("thresholds") or {}).get("min_edge")
-        if policy["mode"] != "LIVE":
+        if policy["mode"] not in {"LIVE", "PAPER"}:
             return trained_edge
 
         from paper_trading import estimate_round_trip_friction_bps

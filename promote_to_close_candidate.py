@@ -87,18 +87,78 @@ def _verify_bundle(bundle_raw: bytes) -> dict:
     return deploy
 
 
-def _streak(previous: dict | None, *, trained_through: str, passed: bool, activate_after: int):
-    hz_prev = ((previous or {}).get("horizons") or {}).get("close") or {}
-    base = hz_prev.get("streak_base") or {} if previous and previous.get("trained_through") == trained_through else hz_prev
-    old = {
-        "pass_streak": int(base.get("pass_streak", 0) or 0),
-        "fail_streak": int(base.get("fail_streak", 0) or 0),
-        "active": bool(base.get("active", False)),
+def _execution_signature(execution: dict | None) -> dict:
+    """Normalized execution regime used to detect policy changes across promotions."""
+    if not isinstance(execution, dict) or not execution:
+        return {}
+    return {
+        "cost_bps": round(float(execution["cost_bps"]), 6) if execution.get("cost_bps") is not None else None,
+        "entry_lag_bars": int(execution.get("entry_lag_bars") or 0),
+        "min_price": round(float(execution.get("min_price") or 0.0), 6),
+        "min_liquidity_quantile": round(float(execution.get("min_liquidity_quantile") or 0.0), 6),
+        "long_only": bool(execution.get("long_only", False)),
     }
+
+
+def _tradability_status(
+    result: dict, *, max_top_share: float | None = None
+) -> tuple[bool, str]:
+    """Fail-closed check on the holdout tradability gate (35 bps, next-open, liquid, >=Rs 100)."""
+    tc = result.get("tradability_check")
+    if not isinstance(tc, dict):
+        return False, "missing tradability_check"
+    verdict = str(tc.get("verdict") or "UNKNOWN").upper()
+    if verdict != "PASS":
+        return False, f"tradability_check={verdict}"
+    ht = tc.get("holdout_trading") or {}
+    lower_bps = ht.get("lower_net_bps")
+    lower = ht.get("lower")
+    bound = lower_bps if lower_bps is not None else lower
+    if bound is not None:
+        try:
+            bval = float(bound)
+        except (TypeError, ValueError):
+            return False, "tradability lower bound invalid"
+        if bval != bval or bval <= 0.0:  # NaN or non-positive
+            return False, f"tradability lower bound <= 0 ({bval})"
+    if max_top_share is not None:
+        gc = tc.get("gross_concentration") or {}
+        share = gc.get("top_symbols_gross_share")
+        if share is not None:
+            try:
+                sval = float(share)
+            except (TypeError, ValueError):
+                return False, "tradability concentration invalid"
+            if sval != sval or sval > max_top_share:
+                return False, f"top-20 gross share {sval:.3f} > {max_top_share:.3f}"
+    return True, "PASS"
+
+
+def _streak(
+    previous: dict | None,
+    *,
+    trained_through: str,
+    passed: bool,
+    activate_after: int,
+    execution: dict | None = None,
+):
+    hz_prev = ((previous or {}).get("horizons") or {}).get("close") or {}
+    prev_exec = _execution_signature((previous or {}).get("execution") or hz_prev.get("execution"))
+    curr_exec = _execution_signature(execution)
+    regime_changed = previous is not None and prev_exec != curr_exec
+    if regime_changed:
+        old = {"pass_streak": 0, "fail_streak": 0, "active": False}
+    else:
+        base = hz_prev.get("streak_base") or {} if previous and previous.get("trained_through") == trained_through else hz_prev
+        old = {
+            "pass_streak": int(base.get("pass_streak", 0) or 0),
+            "fail_streak": int(base.get("fail_streak", 0) or 0),
+            "active": bool(base.get("active", False)),
+        }
     pass_streak = old["pass_streak"] + 1 if passed else 0
     fail_streak = 0 if passed else old["fail_streak"] + 1
     active = bool(passed and (old["active"] or pass_streak >= activate_after))
-    return old, pass_streak, fail_streak, active
+    return old, pass_streak, fail_streak, active, regime_changed
 
 
 def _version(champion_store, trained_through: str, sha: str) -> str:
@@ -137,43 +197,72 @@ def promote(
     force: bool = False,
     activate_after: int = ACTIVATE_AFTER,
     required_session: str | None = None,
+    max_top_share: float | None = None,
 ) -> dict:
     rid, latest, bundle_raw, sha, report = _load_candidate(candidate_store, run_id)
     deploy = _verify_bundle(bundle_raw)
     result = report.get("result") or {}
-    verdict = result.get("verdict") or latest.get("training_verdict") or "UNKNOWN"
+    raw_verdict = result.get("verdict") or latest.get("training_verdict") or "UNKNOWN"
     trained_through = latest.get("trained_through") or latest.get("covered_end")
     if not trained_through:
         raise RuntimeError("candidate status has no trained_through/covered_end; re-run the retrain")
     trained_through = str(trained_through)[:10]
 
-    previous = _read_json(champion_store, "champion.json")
-    if required_session and (
-        trained_through != required_session or latest.get("status") != "COMPLETED_PASS"
-        or verdict != "PASS" or not latest.get("candidate_bundle_sha256")
-        or (previous or {}).get("trained_through", "") > trained_through
-    ):
-        raise RuntimeError(f"Candidate {rid} does not pass promotion checks for {required_session}")
-    passed = verdict == "PASS"
-    # A per-slot (horizon) bundle is served for its forecasts; BUY/SELL stay gated by the trading verdict and its streak, so a bundle
-    # that cannot beat costs is promoted for display with every signal held. A to-close bundle still needs the trading PASS.
     is_horizon = bool(deploy.get("horizon_model"))
+    tradability_ok, tradability_reason = _tradability_status(result, max_top_share=max_top_share)
     display_verdict, display_source = _display_verdict(result) if is_horizon else (None, None)
+
+    previous = _read_json(champion_store, "champion.json")
+    if required_session:
+        base_ok = (
+            trained_through == required_session
+            and latest.get("status") == "COMPLETED_PASS"
+            and raw_verdict == "PASS"
+            and bool(latest.get("candidate_bundle_sha256"))
+            and (previous or {}).get("trained_through", "") <= trained_through
+        )
+        # Horizon bundles may still update display forecasts when tradability fails (signals stay HOLD).
+        # To-close bundles must pass realistic tradability checks to be promoted.
+        if is_horizon:
+            if not (base_ok and display_verdict == "PASS"):
+                raise RuntimeError(f"Candidate {rid} does not pass promotion checks for {required_session}")
+        elif not (base_ok and tradability_ok):
+            reason_suffix = "" if tradability_ok else f" ({tradability_reason})"
+            raise RuntimeError(f"Candidate {rid} does not pass promotion checks for {required_session}{reason_suffix}")
+
+    passed = (raw_verdict == "PASS") and tradability_ok
+    verdict = "PASS" if passed else "FAIL"
+    # A per-slot (horizon) bundle is served for its forecasts; BUY/SELL stay gated by the trading verdict,
+    # realistic tradability check, and streak, so a bundle that cannot beat realistic costs is promoted for
+    # display with every signal held. A to-close bundle must pass both trading and tradability gates.
     serve_ok = (display_verdict == "PASS") if is_horizon else passed
-    old, pass_streak, fail_streak, active = _streak(
-        previous, trained_through=trained_through, passed=passed, activate_after=activate_after
+    execution = result.get("execution") or deploy.get("execution") or {}
+    old, pass_streak, fail_streak, active, regime_changed = _streak(
+        previous,
+        trained_through=trained_through,
+        passed=passed,
+        activate_after=activate_after,
+        execution=execution,
     )
     thresholds = deploy.get("thresholds") or {}
     horizon = {
         "verdict": verdict,
+        "raw_trading_verdict": raw_verdict,
+        "tradability_passed": tradability_ok,
+        "tradability_reason": tradability_reason,
+        "tradability_check": result.get("tradability_check"),
+        "execution": execution,
         "pass_streak": pass_streak,
         "fail_streak": fail_streak,
         "active": active,
         "streak_base": old,
+        "regime_changed": regime_changed,
         "thresholds": thresholds,
         "holdout_auc": result.get("holdout_auc"),
         "holdout_auc_by_time_left": result.get("holdout_auc_by_time_left"),
         "holdout_trading": result.get("holdout_trading"),
+        "holdout_gross_concentration": result.get("holdout_gross_concentration"),
+        "capital_plan_simulation": result.get("capital_plan_simulation"),
         "gate": result.get("gate") or deploy.get("gate"),
     }
     if is_horizon:
@@ -206,6 +295,7 @@ def promote(
         "target": "target_session_close",
         "feature_count": len(deploy.get("features") or []),
         "feature_warmup": deploy.get("feature_warmup"),
+        "execution": execution,
         "signal_rule": {
             "use_edge": thresholds.get("min_edge") is not None,
             "min_edge": thresholds.get("min_edge"),
@@ -220,6 +310,10 @@ def promote(
         "decision": decision,
         "run_id": rid,
         "verdict": verdict,
+        "raw_trading_verdict": raw_verdict,
+        "tradability_passed": tradability_ok,
+        "tradability_reason": tradability_reason,
+        "regime_changed": regime_changed,
         "gate": horizon["gate"],
         "trained_through": trained_through,
         "version": version,
@@ -228,6 +322,8 @@ def promote(
         "bundle_sha256": sha,
         "previous_version": (previous or {}).get("version"),
     }
+    if execution:
+        out["execution"] = _execution_signature(execution)
     if is_horizon:
         out["forecast_verdict"] = display_verdict
         out["signals_active"] = active
@@ -255,6 +351,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="consecutive PASS nights before serving leaves HOLD")
     ap.add_argument("--horizon", action="store_true",
                     help="promote the multi-horizon per-slot candidate (models/horizon -> production_data/all_nse_horizon_champion)")
+    ap.add_argument("--max-top-share", type=float, default=None,
+                    help="Optional cap on top-20 symbols' share of tradable gross P&L (e.g. 0.60)")
     ap.add_argument("--candidate-prefix", default="")
     ap.add_argument("--champion-prefix", default="")
     a = ap.parse_args(argv)
@@ -269,7 +367,8 @@ def main(argv: list[str] | None = None) -> int:
     champion_store = _make_store(champ_prefix)
     try:
         out = promote(candidate_store, champion_store, run_id=a.run_id, dry_run=a.dry_run,
-                      force=a.force, activate_after=a.activate_after, required_session=a.required_session)
+                      force=a.force, activate_after=a.activate_after, required_session=a.required_session,
+                      max_top_share=a.max_top_share)
     except Exception as exc:  # noqa: BLE001 - the workflow must see a clean failure
         print("PROMOTE_ERROR=" + json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
         return 1

@@ -245,6 +245,7 @@ def test_promote_to_close_candidate_supports_horizon_bundle_metadata():
                     "holdout_auc_by_horizon": {"5_to_15m": 0.51, "over_180m": 0.61},
                     "holdout_return_ic": 0.12,
                     "holdout_trading": {"mean_net_bps": 4.0, "se_bps": 1.0},
+                    "tradability_check": {"verdict": "PASS", "holdout_trading": {"lower_net_bps": 5.0}},
                 },
             }
         ).encode(),

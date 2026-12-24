@@ -129,6 +129,64 @@ def test_isolated_tradable_candidate_training(tmp_path):
     assert res["by_side"]["BUY"]["threshold"] == bundle["thresholds"]["buy_p"]
 
 
+def test_allow_primary_publish_keeps_horizon_without_execution_flags(tmp_path, monkeypatch):
+    bars, market = make_synth(n_sessions=55, n_symbols=3, seed=9)
+    write_local_drive(tmp_path / "drive", bars, market)
+    work = tmp_path / "work"
+    commands: list[list[str]] = []
+    real_run = R._run
+
+    def capture_run(cmd, log_path):
+        commands.append(list(cmd))
+        if cmd[1] == "pretrain_pipeline.py":
+            out_dir = R.Path(cmd[cmd.index("--out") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            is_hz = "--horizon-model" in cmd
+            bundle = {"close": {"features": ["f1"], "thresholds": {"buy_p": 0.6, "sell_p": -0.01, "min_edge": 0.0035},
+                                "horizon_model": is_hz}}
+            joblib.dump(bundle, out_dir / "candidate_bundle.joblib")
+            report = {
+                "coverage": {"fno_available_share": 1.0},
+                "result": {
+                    "verdict": "PASS",
+                    "gate": {"auc_lower_gt_0.5": True},
+                    "execution": {"cost_bps": 35.0, "entry_lag_bars": 0 if is_hz else 1,
+                                  "min_price": 0.0 if is_hz else 100.0,
+                                  "min_liquidity_quantile": 0.0 if is_hz else 0.5,
+                                  "long_only": not is_hz},
+                    "tradability_check": {"verdict": "PASS", "holdout_trading": {"lower_net_bps": 10.0}},
+                    "capital_plan_simulation": {"status": "OK", "realised_pnl": 100.0},
+                },
+            }
+            (out_dir / "training_report.json").write_text(json.dumps(report), encoding="utf-8")
+            return 0
+        return real_run(cmd, log_path)
+
+    monkeypatch.setattr(R, "_run", capture_run)
+    rc = R.main(["--drive-root", str(tmp_path / "drive"), "--work-root", str(work), "--no-upload",
+                 "--universe", "all", "--sessions", "55", "--n-splits", "1", "--max-train-rows", "4000",
+                 "--v2", "--also-horizon", "--allow-primary-publish", "--cost-bps", "35",
+                 "--entry-lag-bars", "1", "--min-price", "100", "--min-liquidity-quantile", ".5", "--long-only"])
+    assert rc == 0
+    pretrain_cmds = [c for c in commands if c[1] == "pretrain_pipeline.py"]
+    assert len(pretrain_cmds) == 2
+    primary_cmd, hz_cmd = pretrain_cmds
+    assert primary_cmd[primary_cmd.index("--cost") + 1] == "0.0035"
+    for flag in ("--entry-lag-bars", "--min-price", "--min-liquidity-quantile", "--long-only"):
+        assert flag in primary_cmd
+        assert flag not in hz_cmd
+    assert hz_cmd[hz_cmd.index("--cost") + 1] == "0.0035"
+    assert "--horizon-model" in hz_cmd
+    status = json.loads((work / "retrain_status.json").read_text())
+    assert status["execution"]["cost_bps"] == 35.0
+    assert status["execution"]["long_only"] is True
+    assert status["capital_plan_simulation"]["status"] == "OK"
+    assert status["horizon_run"]["horizon_model"] is True
+    assert status["horizon_run"]["cost"] == pytest.approx(0.0035)
+    assert status["horizon_run"]["status"] == "COMPLETED_PASS"
+    assert (work / "out_horizon/candidate_bundle.joblib").is_file()
+
+
 @pytest.mark.parametrize("long_only", [False, True])
 def test_freeze_side_thresholds_and_holdout_expectancy(monkeypatch, long_only):
     # Deterministic predictions exercise the real fold, calibration and gate code.

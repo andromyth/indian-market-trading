@@ -462,8 +462,24 @@ def _predict_session_close_5m(
                     expected_ret if np.isfinite(expected_ret) else None,
                     champion.signal_min_edge(),
                 )
-                non_missing = int(X.notna().sum(axis=1).iloc[0])
                 serving_mode = str(status.get("serving_mode") or "UNKNOWN").upper()
+                signal_reason = f"CHAMPION_{serving_mode}"
+                exec_filter_fn = getattr(champion, "evaluate_execution_filters", None)
+                if callable(exec_filter_fn) and signal in {"BUY", "SELL"}:
+                    bar_row = bars_5m.loc[slot]
+                    if isinstance(bar_row, pd.DataFrame):
+                        bar_row = bar_row.iloc[-1]
+                    exec_ok, exec_reason = exec_filter_fn(
+                        ref_close,
+                        signal=signal,
+                        bar_volume=float(bar_row["Volume"]) if "Volume" in bar_row and pd.notna(bar_row["Volume"]) else None,
+                        bar_high=float(bar_row["High"]) if "High" in bar_row and pd.notna(bar_row["High"]) else None,
+                        bar_low=float(bar_row["Low"]) if "Low" in bar_row and pd.notna(bar_row["Low"]) else None,
+                    )
+                    if not exec_ok:
+                        signal = "HOLD"
+                        signal_reason = f"EXEC_FILTER_{exec_reason}"
+                non_missing = int(X.notna().sum(axis=1).iloc[0])
                 return [_build_row(
                     probability=p,
                     expected_return=expected_ret,
@@ -472,7 +488,7 @@ def _predict_session_close_5m(
                     model_family=str(status.get("model_family") or "hgb_logistic_ensemble"),
                     feature_count=len(features),
                     non_missing=non_missing,
-                    signal_reason=f"CHAMPION_{serving_mode}",
+                    signal_reason=signal_reason,
                 )]
     except Exception as exc:
         champion_error = f"{type(exc).__name__}: {exc}"
