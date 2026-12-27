@@ -8,8 +8,11 @@ on:
       - ".github/workflows/research_intraday_sip_orb.yml"
       - "intraday_costs.py"
       - "scripts/intraday_sip_orb_discovery.py"
+      - "scripts/sip_orb_frozen_data.py"
+      - "scripts/sip_orb_corporate_actions.csv"
       - "tests/test_intraday_costs.py"
       - "tests/test_intraday_sip_orb_discovery.py"
+      - "tests/test_sip_orb_frozen_data.py"
   workflow_dispatch:
     inputs:
       mode:
@@ -36,6 +39,11 @@ jobs:
     env:
       GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
       GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      MODE: ${{ github.event.inputs.mode || 'discover' }}
+      # Frozen inputs. Change the id only to take a new snapshot on purpose.
+      SNAPSHOT_ID: sip_orb_pre20260507_v1
+      WORK: /tmp/sip_orb_work
+      OUT_DIR: /tmp/sip_orb_outputs
     steps:
       - uses: actions/checkout@v4
 
@@ -49,271 +57,39 @@ jobs:
             "pandas<3" "pyarrow<25" "numpy<2.3" scipy scikit-learn joblib pytest \
             google-api-python-client google-auth google-auth-oauthlib
 
-      - name: Run SIP+ORB and cost unit tests
-        run: python -m pytest tests/test_intraday_costs.py tests/test_intraday_sip_orb_discovery.py -v
+      - name: Run unit tests
+        run: python -m pytest tests/test_intraday_costs.py tests/test_intraday_sip_orb_discovery.py tests/test_sip_orb_frozen_data.py -v
 
-      - name: Sync Drive inputs and run SIP+ORB discovery
+      - name: Set run id
         id: run
-        shell: bash
         env:
-          MODE: ${{ github.event.inputs.mode || 'discover' }}
           INPUT_RUN_ID: ${{ github.event.inputs.run_id || '' }}
-          UPLOAD_TO_DRIVE: ${{ github.event.inputs.upload_to_drive || 'true' }}
+        run: echo "run_id=${INPUT_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore or build frozen inputs
         run: |
-          set -euo pipefail
-          RUN_ID="${INPUT_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
-          DRIVE_ROOT="/tmp/drive_sip_orb_root"
-          OUT_DIR="/tmp/sip_orb_outputs"
-          mkdir -p "$DRIVE_ROOT" "$OUT_DIR"
-          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          python -u scripts/sip_orb_frozen_data.py prepare --work "$WORK" --out-dir "$OUT_DIR" \
+            --snapshot-id "$SNAPSHOT_ID" ${{ github.event.inputs.mode == 'phase0_audit' && '--raw-only' || '' }}
 
-          python - <<'PY' "$DRIVE_ROOT"
-          import io
-          import json
-          import os
-          import sys
-          from concurrent.futures import ThreadPoolExecutor, as_completed
-          from pathlib import Path
-          from threading import local
-
-          import pandas as pd
-          from google.auth.transport.requests import Request
-          from google.oauth2.credentials import Credentials
-          from googleapiclient.discovery import build
-          from googleapiclient.http import MediaIoBaseDownload
-
-          drive_root = Path(sys.argv[1])
-          creds = Credentials.from_authorized_user_info(
-              json.loads(os.environ["GOOGLE_OAUTH_TOKEN_JSON"]),
-              scopes=["https://www.googleapis.com/auth/drive"],
-          )
-          if not creds.valid:
-              creds.refresh(Request())
-
-          FOLDER = "application/vnd.google-apps.folder"
-          ROOT_ID = os.environ["GOOGLE_DRIVE_ROOT_ID"]
-          _tls = local()
-
-          def svc():
-              s = getattr(_tls, "svc", None)
-              if s is None:
-                  s = build("drive", "v3", credentials=creds, cache_discovery=False)
-                  _tls.svc = s
-              return s
-
-          def children(fid: str):
-              out, page = [], None
-              s = svc()
-              while True:
-                  r = s.files().list(
-                      q=f"'{fid}' in parents and trashed = false",
-                      pageSize=1000,
-                      pageToken=page,
-                      fields="nextPageToken,files(id,name,mimeType,size)",
-                      supportsAllDrives=True,
-                      includeItemsFromAllDrives=True,
-                  ).execute()
-                  out.extend(r.get("files", []))
-                  page = r.get("nextPageToken")
-                  if not page:
-                      return out
-
-          def descend(parts: str):
-              cur = ROOT_ID
-              for seg in [p for p in parts.strip("/").split("/") if p]:
-                  hits = [x for x in children(cur) if x["name"] == seg and x["mimeType"] == FOLDER]
-                  if not hits:
-                      return None
-                  cur = hits[0]["id"]
-              return cur
-
-          def download_file(fid: str, dest: Path):
-              dest.parent.mkdir(parents=True, exist_ok=True)
-              tmp = dest.with_suffix(dest.suffix + ".tmp")
-              with tmp.open("wb") as fh:
-                  dl = MediaIoBaseDownload(fh, svc().files().get_media(fileId=fid, supportsAllDrives=True))
-                  done = False
-                  while not done:
-                      _, done = dl.next_chunk()
-              tmp.replace(dest)
-
-          meta_dir = drive_root / "research_meta"
-          meta_dir.mkdir(parents=True, exist_ok=True)
-
-          # 1. Download FNO tables immediately so we know the pre-cutoff FNO symbol union
-          tasks = []
-          fno_rel = "production_data/nse_official/fno"
-          fno_id = descend(fno_rel)
-          fno_paths = []
-          if fno_id:
-              for it in children(fno_id):
-                  if it["mimeType"] != FOLDER and it["name"] in (
-                      "fno_daily_features_2024_2026.parquet",
-                      "fno_daily_features_2026.parquet",
-                  ):
-                      dest = drive_root / fno_rel / it["name"]
-                      download_file(it["id"], dest)
-                      fno_paths.append(dest)
-
-          fno_union = set()
-          for fp in fno_paths:
-              df_f = pd.read_parquet(fp, columns=["symbol", "date"])
-              d_f = pd.to_datetime(df_f["date"], errors="coerce").dt.tz_localize(None)
-              df_f = df_f.loc[d_f < pd.Timestamp("2026-05-07")]
-              fno_union.update(df_f["symbol"].astype(str).str.strip().str.upper().str.replace(".NS", "", regex=False))
-
-          # 2. Download NIFTY 50 raw 5m CSV
-          kag_id = descend("Kaggle_5m_Equity_Source")
-          if kag_id:
-              for it in children(kag_id):
-                  if it["mimeType"] != FOLDER and it["name"] == "NIFTY 50_5minute.csv":
-                      tasks.append((it["id"], drive_root / "Kaggle_5m_Equity_Source" / it["name"]))
-
-          # 3. Queue all olo_5m_archive symbol parquets
-          arch_rel = "production_data/nse_official/intraday_seed/olo_5m_archive/symbols"
-          arch_id = descend(arch_rel)
-          if not arch_id:
-              raise RuntimeError(f"Missing Drive folder: {arch_rel}")
-          sym_folders = [x for x in children(arch_id) if x["mimeType"] == FOLDER and x["name"].startswith("symbol=")]
-          eq_names = set()
-          for sf in sym_folders:
-              sym = sf["name"].split("=", 1)[1].strip().upper()
-              if "__NIFTY" not in sym and sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "NIFTY50"):
-                  eq_names.add(sym)
-          (meta_dir / "archive_symbols.json").write_text(json.dumps({"symbols": sorted(eq_names)}, indent=2))
-
-          def queue_5m_symbol(sf):
-              items = children(sf["id"])
-              sym = sf["name"].split("=", 1)[1]
-              if sym == "__NIFTY50__":
-                  hits = [x for x in items if x["name"] in ("nifty50_5m_merged_close_only.parquet", "nifty50_kaggle_5m_close_only.parquet")]
-              else:
-                  exact = f"{sym}.parquet"
-                  hits = [x for x in items if x["name"] == exact] or [x for x in items if x["name"].endswith(".parquet")][:1]
-              return [(h["id"], drive_root / arch_rel / sf["name"] / h["name"]) for h in hits]
-
-          with ThreadPoolExecutor(max_workers=12) as pool:
-              for fut in as_completed([pool.submit(queue_5m_symbol, sf) for sf in sym_folders]):
-                  tasks.extend(fut.result())
-
-          # 4. Queue missing FNO symbols (+3 overlap symbols for resampling verification) from olo_minute_archive
-          min_rel = "production_data/nse_official/intraday_seed/olo_minute_archive/symbols"
-          min_id = descend(min_rel)
-          if min_id:
-              overlap_check = sorted(eq_names & fno_union)[:3]
-              target_1m = (fno_union - eq_names) | set(overlap_check)
-              min_folders = [
-                  x for x in children(min_id)
-                  if x["mimeType"] == FOLDER and x["name"].startswith("symbol=")
-                  and x["name"].split("=", 1)[1].strip().upper() in target_1m
-              ]
-              def queue_1m_symbol(sf):
-                  items = children(sf["id"])
-                  sym = sf["name"].split("=", 1)[1]
-                  exact = f"{sym}.parquet"
-                  hits = [x for x in items if x["name"] == exact] or [x for x in items if x["name"].endswith(".parquet")][:1]
-                  return [(h["id"], drive_root / min_rel / sf["name"] / h["name"]) for h in hits]
-
-              with ThreadPoolExecutor(max_workers=12) as pool:
-                  for fut in as_completed([pool.submit(queue_1m_symbol, sf) for sf in min_folders]):
-                      tasks.extend(fut.result())
-
-          print(f"Downloading {len(tasks)} files from Drive...", flush=True)
-          with ThreadPoolExecutor(max_workers=12) as pool:
-              futs = [pool.submit(download_file, fid, dest) for fid, dest in tasks]
-              done = 0
-              for fut in as_completed(futs):
-                  fut.result()
-                  done += 1
-                  if done % 100 == 0 or done == len(tasks):
-                      print(f"  downloaded {done}/{len(tasks)}", flush=True)
-          PY
-
+      - name: Run discovery or audit
+        env:
+          RUN_ID: ${{ steps.run.outputs.run_id }}
+        run: |
           if [ "$MODE" = "phase0_audit" ]; then
-            python -u scripts/audit_sip_orb_inventory.py \
-              --drive-root "$DRIVE_ROOT" \
-              --output-dir "$OUT_DIR"
+            python -u scripts/audit_sip_orb_inventory.py --drive-root "$WORK/adjusted" --output-dir "$OUT_DIR"
           else
-            python -u scripts/intraday_sip_orb_discovery.py \
-              --drive-root "$DRIVE_ROOT" \
-              --output-dir "$OUT_DIR" \
-              --run-id "$RUN_ID"
+            python -u scripts/intraday_sip_orb_discovery.py --drive-root "$WORK/adjusted" \
+              --output-dir "$OUT_DIR" --run-id "$RUN_ID"
           fi
 
-          if [ "${UPLOAD_TO_DRIVE:-true}" = "true" ]; then
-            python - <<'PY' "$OUT_DIR" "$RUN_ID"
-          import json
-          import os
-          import sys
-          from pathlib import Path
-
-          from google.auth.transport.requests import Request
-          from google.oauth2.credentials import Credentials
-          from googleapiclient.discovery import build
-          from googleapiclient.http import MediaFileUpload
-
-          out_dir = Path(sys.argv[1])
-          run_id = sys.argv[2]
-          creds = Credentials.from_authorized_user_info(
-              json.loads(os.environ["GOOGLE_OAUTH_TOKEN_JSON"]),
-              scopes=["https://www.googleapis.com/auth/drive"],
-          )
-          if not creds.valid:
-              creds.refresh(Request())
-          svc = build("drive", "v3", credentials=creds, cache_discovery=False)
-          FOLDER = "application/vnd.google-apps.folder"
-          cur = os.environ["GOOGLE_DRIVE_ROOT_ID"]
-
-          for seg in ("models", "intraday_liquid_mis", "sip_orb_discovery", run_id):
-              r = svc.files().list(
-                  q=f"'{cur}' in parents and name = '{seg}' and mimeType = '{FOLDER}' and trashed = false",
-                  pageSize=10,
-                  fields="files(id,name)",
-                  supportsAllDrives=True,
-                  includeItemsFromAllDrives=True,
-              ).execute()
-              hits = r.get("files", [])
-              if hits:
-                  cur = hits[0]["id"]
-              else:
-                  created = svc.files().create(
-                      body={"name": seg, "mimeType": FOLDER, "parents": [cur]},
-                      fields="id",
-                      supportsAllDrives=True,
-                  ).execute()
-                  cur = created["id"]
-
-          for p in sorted(out_dir.iterdir()):
-              if p.is_file():
-                  mime = (
-                      "application/json" if p.suffix == ".json"
-                      else ("text/csv" if p.suffix == ".csv"
-                      else ("application/vnd.apache.parquet" if p.suffix == ".parquet" else "text/markdown"))
-                  )
-                  media = MediaFileUpload(str(p), mimetype=mime, resumable=False)
-                  existing = svc.files().list(
-                      q=f"'{cur}' in parents and name = '{p.name}' and trashed = false",
-                      pageSize=5,
-                      fields="files(id)",
-                      supportsAllDrives=True,
-                      includeItemsFromAllDrives=True,
-                  ).execute().get("files", [])
-                  if existing:
-                      svc.files().update(fileId=existing[0]["id"], media_body=media, supportsAllDrives=True).execute()
-                  else:
-                      svc.files().create(
-                          body={"name": p.name, "parents": [cur]},
-                          media_body=media,
-                          fields="id",
-                          supportsAllDrives=True,
-                      ).execute()
-                  print(f"UPLOADED_TO_DRIVE models/intraday_liquid_mis/sip_orb_discovery/{run_id}/{p.name}", flush=True)
-          PY
-          fi
+      - name: Upload outputs to Drive
+        if: ${{ always() && steps.run.outputs.run_id != '' && github.event.inputs.upload_to_drive != 'false' }}
+        run: python -u scripts/sip_orb_frozen_data.py upload --out-dir "$OUT_DIR" --run-id "${{ steps.run.outputs.run_id }}"
 
       - name: Upload discovery artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: intraday-sip-orb-${{ github.event.inputs.mode || 'discover' }}-${{ steps.run.outputs.run_id }}
+          name: intraday-sip-orb-${{ env.MODE }}-${{ steps.run.outputs.run_id }}
           path: /tmp/sip_orb_outputs
           retention-days: 30
