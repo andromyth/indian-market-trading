@@ -58,3 +58,43 @@ def policy_actions(p, r, buy, sell, min_return):
         raise ValueError("Delivery thresholds outside serving bounds")
     return np.where((p >= buy) & (r > min_return), "BUY",
                     np.where((p <= sell) & (r < -min_return), "SELL", "HOLD"))
+CNC_ROUND_TRIP_COST_BPS = 30.0  # ~20 bps STT + ~10 bps brokerage/stamp/DP/slippage
+NEXT_SESSION_COST_AWARE_MIN_RETURN = 0.0045  # 45 bps
+SWING_MIN_EXPECTED_RETURN = 0.015  # 150 bps net-of-cost floor for 5-10d delivery swings
+SWING_DEFAULT = {
+    "buy_probability_threshold": 0.55,
+    "sell_probability_threshold": 0.42,
+    "min_expected_return": SWING_MIN_EXPECTED_RETURN,
+    "round_trip_cost_bps": CNC_ROUND_TRIP_COST_BPS,
+    "entry_top_quantile": 0.10,
+    "exit_top_quantile": 0.30,
+    "allow_fno_short": False,
+}
+
+
+def swing_policy_actions(
+    p,
+    r,
+    buy: float = SWING_DEFAULT["buy_probability_threshold"],
+    sell: float = SWING_DEFAULT["sell_probability_threshold"],
+    min_return: float = SWING_DEFAULT["min_expected_return"],
+    *,
+    is_fno=None,
+    allow_fno_short: bool = False,
+):
+    """Asymmetric Indian CNC cash-delivery signal mapping.
+
+    Non-F&O bearish rows emit EXIT_OR_AVOID instead of SELL because overnight
+    shorting is unavailable in Indian cash delivery (CNC).
+    """
+    if not valid_thresholds(buy, sell, min_return):
+        raise ValueError("Delivery swing thresholds outside serving bounds")
+    p_arr = np.asarray(p, dtype=float)
+    r_arr = np.asarray(r, dtype=float)
+    if is_fno is None:
+        fno_mask = np.zeros_like(p_arr, dtype=bool)
+    else:
+        fno_mask = np.asarray(is_fno, dtype=float) >= 1.0
+    bearish = (p_arr <= sell) & (r_arr < -min_return)
+    bear_label = np.where(bearish & allow_fno_short & fno_mask, "SELL", "EXIT_OR_AVOID")
+    return np.where((p_arr >= buy) & (r_arr > min_return), "BUY", np.where(bearish, bear_label, "HOLD"))

@@ -1443,7 +1443,7 @@ def predict_symbol(
                 "locked 59-feature model contract."
             )
 
-        p_up = float(
+        p_up_raw = float(
             np.clip(
                 clf.predict_proba(
                     feature_frame
@@ -1452,6 +1452,15 @@ def predict_symbol(
                 1.0,
             )
         )
+        cal_spec = (
+            manifest.get("probability_calibration")
+            or (_signal_policy().get("probability_calibration") if isinstance(_signal_policy(), dict) else None)
+        )
+        if cal_spec:
+            from probability_calibration import apply_probability_calibration
+            p_up = float(np.clip(apply_probability_calibration([p_up_raw], cal_spec)[0], 0.0, 1.0))
+        else:
+            p_up = p_up_raw
 
         expected_return = float(
             reg.predict(
@@ -1579,6 +1588,19 @@ def predict_symbol(
             "predicted_price_next_session": predicted_price_next_session,
             "predicted_price_change_next_session": predicted_price_change_next_session,
             "signal": signal,
+            "cash_delivery_action": ("EXIT_OR_AVOID" if signal == "SELL" else signal),
+            "probability_up_raw": p_up_raw,
+            "probability_calibrated": bool(cal_spec),
+            "is_circuit_locked": bool(
+                np.isfinite(reference_open)
+                and np.isfinite(reference_high)
+                and np.isfinite(reference_low)
+                and np.isfinite(reference_close)
+                and (
+                    reference_high <= reference_low
+                    or (reference_open == reference_high == reference_low == reference_close)
+                )
+            ),
             "confidence": (
                 "HIGH"
                 if abs(p_up - 0.5) >= 0.25

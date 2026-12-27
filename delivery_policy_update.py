@@ -202,3 +202,74 @@ def main():
     g.upload_or_update(LOCAL_POLICY,REMOTE_POLICY,mime_type="application/json")
     print(json.dumps(chosen,indent=2,default=str))
 if __name__=="__main__": main()
+def optimize_cost_aware_policy(
+    tune: pd.DataFrame,
+    hold: pd.DataFrame,
+    *,
+    round_trip_cost_bps: float = 30.0,
+    min_expected_return: float = 0.0045,
+    min_tuning_actions: int = MIN_TUNING_ACTIONS,
+    min_holdout_actions: int = MIN_HOLDOUT_ACTIONS,
+    ret_col: str = "actual_d1_return",
+) -> dict:
+    """Optimize thresholds on net-of-cost expectancy & Sharpe instead of an 80% 1d hit-rate gate."""
+    cost = float(round_trip_cost_bps) / 10000.0
+
+    def _eval_net(df: pd.DataFrame, buy: float, sell: float, min_ret: float) -> dict:
+        p = pd.to_numeric(df["probability_up_next_session"], errors="coerce").to_numpy(dtype=float)
+        r = pd.to_numeric(df["predicted_return_next_session"], errors="coerce").to_numpy(dtype=float)
+        actual = pd.to_numeric(df[ret_col], errors="coerce").to_numpy(dtype=float)
+        sig = policy_actions(p, r, buy, sell, min_ret)
+        buys = sig == "BUY"
+        valid = buys & np.isfinite(actual)
+        n_act = int(valid.sum())
+        if n_act == 0:
+            return {"actions": 0, "coverage": 0.0, "mean_net_return": np.nan, "sharpe": np.nan, "hit_rate": np.nan}
+        net = actual[valid] - cost
+        mean_net = float(np.mean(net))
+        std_net = float(np.std(net, ddof=1)) if n_act > 1 else np.nan
+        sharpe = float(mean_net / max(std_net, 1e-9) * np.sqrt(252.0)) if np.isfinite(std_net) else np.nan
+        return {
+            "actions": n_act,
+            "coverage": float(valid.mean()),
+            "mean_net_return": mean_net,
+            "sharpe": sharpe,
+            "hit_rate": float((net > 0.0).mean()),
+        }
+
+    candidates = []
+    for buy in np.arange(0.52, 0.781, 0.02):
+        for sell in np.arange(0.22, 0.461, 0.02):
+            if not valid_thresholds(buy, sell, min_expected_return):
+                continue
+            t = _eval_net(tune, round(float(buy), 2), round(float(sell), 2), min_expected_return)
+            if t["actions"] < min_tuning_actions or not np.isfinite(t["mean_net_return"]):
+                continue
+            score = t["sharpe"] if np.isfinite(t["sharpe"]) else t["mean_net_return"] * 100.0
+            candidates.append((score, t["mean_net_return"], round(float(buy), 2), round(float(sell), 2), t))
+
+    if not candidates:
+        return {
+            "status": "UNCHANGED_NO_COST_AWARE_CANDIDATE",
+            "round_trip_cost_bps": float(round_trip_cost_bps),
+            "min_expected_return": float(min_expected_return),
+            "method": "date-blocked-cost-aware-expectancy-tuning",
+        }
+
+    _, _, best_buy, best_sell, tuned = max(candidates, key=lambda z: (z[0], z[1]))
+    held = _eval_net(hold, best_buy, best_sell, min_expected_return)
+    approved = (
+        held["actions"] >= min_holdout_actions
+        and np.isfinite(held["mean_net_return"])
+        and held["mean_net_return"] > 0.0
+    )
+    return {
+        "status": "ADAPTIVE_COST_AWARE" if approved else "UNCHANGED_NEGATIVE_NET_EXPECTANCY",
+        "buy_probability_threshold": best_buy,
+        "sell_probability_threshold": best_sell,
+        "min_expected_return": float(min_expected_return),
+        "round_trip_cost_bps": float(round_trip_cost_bps),
+        "method": "date-blocked-cost-aware-expectancy-tuning",
+        "tuning_metrics": tuned,
+        "holdout_metrics": held,
+    }

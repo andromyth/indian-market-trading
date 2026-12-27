@@ -1706,6 +1706,73 @@ def fit_models(frame, horizon):
         "training_feature_coverage_minimum_rows_floor": coverage["minimum_observations_required_floor"],
     }
 
+def fit_swing_models(
+    frame: pd.DataFrame,
+    horizon: str = "swing_5d",
+    *,
+    steps: int = 5,
+    round_trip_cost_bps: float = 30.0,
+    use_triple_barrier: bool = False,
+    n_folds: int = 5,
+    filter_illiquid: bool = True,
+):
+    """Train dual-head calibrated swing ensemble on open-to-open multi-day targets with purged CV."""
+    from delivery_swing_engine import (
+        CalibratedStackedSwingEnsemble,
+        augment_swing_features,
+        build_swing_targets,
+        run_purged_walkforward_cv,
+    )
+    from multifactor_data_layer_v2 import FEATURES_SWING_EXTENDED
+
+    augmented = augment_swing_features(frame)
+    if filter_illiquid and "is_tradable_swing" in augmented.columns:
+        tradable = augmented[augmented["is_tradable_swing"]].copy()
+        if len(tradable) >= 100:
+            augmented = tradable
+
+    labeled = build_swing_targets(
+        augmented,
+        horizon=steps,
+        name=horizon,
+        round_trip_cost_bps=round_trip_cost_bps,
+        use_triple_barrier=use_triple_barrier,
+    )
+    use_features = [c for c in FEATURES_SWING_EXTENDED if c in labeled.columns]
+    if not use_features:
+        raise RuntimeError(f"{horizon}: no swing features available after augmentation")
+
+    cv_report = run_purged_walkforward_cv(
+        labeled,
+        use_features,
+        horizon=steps,
+        target_tag=horizon,
+        n_folds=n_folds,
+        round_trip_cost_bps=round_trip_cost_bps,
+    )
+
+    date_col = "date" if "date" in labeled.columns else "decision_timestamp"
+    final_ensemble = CalibratedStackedSwingEnsemble(horizon=steps, oof_folds=3, random_state=42)
+    final_ensemble.fit(
+        labeled[use_features],
+        labeled[f"target_up_{horizon}"].to_numpy(dtype=int),
+        labeled[f"target_z_return_{horizon}"].to_numpy(dtype=float),
+        dates=labeled[date_col],
+    )
+    metrics = {
+        "horizon": horizon,
+        "steps": int(steps),
+        "feature_count": len(use_features),
+        "features": use_features,
+        "transaction_costs_included": True,
+        "round_trip_cost_bps": float(round_trip_cost_bps),
+        "use_triple_barrier": bool(use_triple_barrier),
+        "z_shrinkage": float(final_ensemble.z_shrinkage_),
+        "platt_calibrated": final_ensemble.platt_spec_ is not None,
+        "walkforward_cv": cv_report,
+    }
+    return final_ensemble, metrics
+
 def _candidate_input_signature(cash_master,bulk,trainable,fund_report):
     optional=[
         BASE/"processed/pit_replay/NEWS_ENRICHED_PIT_REPLAY_2026.parquet",
@@ -2546,6 +2613,8 @@ def main():
         "train-3d":("3d",3),
         "train-5d":("5d",5),
         "train-7d":("7d",7),
+        "train-swing-5d":("swing_5d",5),
+        "train-swing-10d":("swing_10d",10),
     }
     if args.stage not in stage_to_horizon:
         raise RuntimeError(f"Unexpected stage: {args.stage}")

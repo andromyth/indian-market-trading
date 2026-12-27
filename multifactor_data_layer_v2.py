@@ -352,3 +352,41 @@ def load_optional_layer(path: Path) -> pd.DataFrame:
         return pd.DataFrame()
     x=pd.read_parquet(path)
     return normalize_timestamp(x) if not x.empty else pd.DataFrame()
+SWING_AUGMENTED_FEATURES = [
+    "atr14_pct",
+    "sigma_daily",
+    "delivery_pct_ema5",
+    "delivery_pct_ema10",
+    "delivery_pct_ema5_z20",
+    "delivery_pullback_score",
+    "fno_delivery_interaction",
+    "log_adv20",
+    "market_breadth_above_ma20",
+    "market_breadth_above_ma50",
+    "cs_rank_ret_6",
+    "cs_rank_ret_24",
+    "cs_rank_ret_48",
+    "cs_rank_atr14_pct",
+    "cs_rank_delivery_pct_ema5",
+    "cs_rank_volume_ratio",
+    "cs_rank_log_adv20",
+]
+
+# Scale-free & cross-sectional swing contract: drops binary-only news_available and
+# raw rupee atr14 in favor of atr14_pct + smoothed delivery + per-date ranks.
+FEATURES_SWING_EXTENDED = [
+    c for c in FEATURES_59 if c not in {"news_available", "atr14"}
+] + SWING_AUGMENTED_FEATURES
+
+
+def build_swing_feature_matrix(
+    frame: pd.DataFrame,
+    features: Iterable[str] = FEATURES_SWING_EXTENDED,
+) -> pd.DataFrame:
+    """Build the extended swing-trading feature matrix, auto-augmenting derived columns."""
+    from delivery_swing_engine import augment_swing_features
+
+    feature_order = list(features)
+    if any(c not in frame.columns for c in SWING_AUGMENTED_FEATURES if c in feature_order):
+        frame = augment_swing_features(frame)
+    return build_feature_matrix(frame, features=feature_order)

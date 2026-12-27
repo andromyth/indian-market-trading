@@ -1034,3 +1034,39 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+def run_swing_walkforward_regime_audit(
+    panel: pd.DataFrame,
+    *,
+    horizon: int = 5,
+    n_folds: int = 5,
+    round_trip_cost_bps: float = 30.0,
+    use_triple_barrier: bool = False,
+) -> dict[str, Any]:
+    """Run multi-fold purged walk-forward audit with regime breakdown & Newey-West Rank IC."""
+    from delivery_swing_engine import (
+        augment_swing_features,
+        build_swing_targets,
+        run_purged_walkforward_cv,
+    )
+    from multifactor_data_layer_v2 import FEATURES_SWING_EXTENDED
+
+    aug = augment_swing_features(panel)
+    if "is_tradable_swing" in aug.columns and int(aug["is_tradable_swing"].sum()) >= 100:
+        aug = aug[aug["is_tradable_swing"]].copy()
+    tag = f"swing_{horizon}d"
+    labeled = build_swing_targets(
+        aug,
+        horizon=horizon,
+        name=tag,
+        round_trip_cost_bps=round_trip_cost_bps,
+        use_triple_barrier=use_triple_barrier,
+    )
+    use_features = [c for c in FEATURES_SWING_EXTENDED if c in labeled.columns]
+    return run_purged_walkforward_cv(
+        labeled,
+        use_features,
+        horizon=horizon,
+        target_tag=tag,
+        n_folds=n_folds,
+        round_trip_cost_bps=round_trip_cost_bps,
+    )
