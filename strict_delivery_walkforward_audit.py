@@ -1041,6 +1041,7 @@ def run_swing_walkforward_regime_audit(
     n_folds: int = 5,
     round_trip_cost_bps: float = 30.0,
     use_triple_barrier: bool = False,
+    tree_backend: str = "auto",
 ) -> dict[str, Any]:
     """Run multi-fold purged walk-forward audit with regime breakdown & Newey-West Rank IC."""
     from delivery_swing_engine import (
@@ -1069,4 +1070,5 @@ def run_swing_walkforward_regime_audit(
         target_tag=tag,
         n_folds=n_folds,
         round_trip_cost_bps=round_trip_cost_bps,
+        tree_backend=tree_backend,
     )

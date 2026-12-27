@@ -1715,6 +1715,7 @@ def fit_swing_models(
     use_triple_barrier: bool = False,
     n_folds: int = 5,
     filter_illiquid: bool = True,
+    tree_backend: str = "auto",
 ):
     """Train dual-head calibrated swing ensemble on open-to-open multi-day targets with purged CV."""
     from delivery_swing_engine import (
@@ -1749,10 +1750,13 @@ def fit_swing_models(
         target_tag=horizon,
         n_folds=n_folds,
         round_trip_cost_bps=round_trip_cost_bps,
+        tree_backend=tree_backend,
     )
 
     date_col = "date" if "date" in labeled.columns else "decision_timestamp"
-    final_ensemble = CalibratedStackedSwingEnsemble(horizon=steps, oof_folds=3, random_state=42)
+    final_ensemble = CalibratedStackedSwingEnsemble(
+        horizon=steps, oof_folds=3, random_state=42, tree_backend=tree_backend
+    )
     final_ensemble.fit(
         labeled[use_features],
         labeled[f"target_up_{horizon}"].to_numpy(dtype=int),
@@ -1769,6 +1773,7 @@ def fit_swing_models(
         "use_triple_barrier": bool(use_triple_barrier),
         "z_shrinkage": float(final_ensemble.z_shrinkage_),
         "platt_calibrated": final_ensemble.platt_spec_ is not None,
+        "tree_backend": final_ensemble.active_tree_backend_,
         "walkforward_cv": cv_report,
     }
     return final_ensemble, metrics

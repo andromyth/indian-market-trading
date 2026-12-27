@@ -19,6 +19,9 @@ Implements P0/P1/P2 upgrades for Indian cash-equity delivery swing trading:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+import shutil
+import subprocess
 from typing import Any, Iterable, Mapping
 
 import numpy as np
@@ -435,12 +438,93 @@ def _hgb_safe_matrix(X_df: pd.DataFrame, fill_medians: pd.Series) -> pd.DataFram
     return filled
 
 
-class DualHeadSwingClassifier(BaseEstimator, ClassifierMixin):
-    """Blends HistGradientBoostingClassifier + Robust-scaled LogisticRegression."""
+@lru_cache(maxsize=1)
+def _cuda_available() -> bool:
+    """Return True when an NVIDIA CUDA GPU is accessible on this host."""
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return False
+    try:
+        res = subprocess.run(
+            [nvidia_smi, "-L"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
 
-    def __init__(self, hgb_weight: float = 0.60, random_state: int = 42):
+
+def _xgboost_available() -> bool:
+    try:
+        import xgboost  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_tree_backend(tree_backend: str = "auto") -> str:
+    """Resolve requested tree backend ('auto', 'xgb_gpu', 'xgb_cpu', 'hgb') with safe fallback."""
+    mode = str(tree_backend or "auto").strip().lower()
+    if mode not in {"auto", "xgb_gpu", "xgb_cpu", "hgb"}:
+        raise ValueError(f"Unsupported tree_backend={tree_backend!r}; expected one of auto, xgb_gpu, xgb_cpu, hgb.")
+    if mode == "hgb":
+        return "hgb"
+    has_xgb = _xgboost_available()
+    has_cuda = _cuda_available() if has_xgb else False
+    if mode == "auto":
+        return "xgb_gpu" if (has_xgb and has_cuda) else "hgb"
+    if mode == "xgb_gpu":
+        if has_xgb and has_cuda:
+            return "xgb_gpu"
+        return "xgb_cpu" if has_xgb else "hgb"
+    return "xgb_cpu" if has_xgb else "hgb"
+
+
+def _build_xgb_tree(task: str, *, n_rows: int, device: str, random_state: int):
+    import xgboost as xgb
+
+    common = dict(
+        tree_method="hist",
+        device=device,
+        max_bin=256,
+        n_estimators=220 if n_rows >= 2000 else 120,
+        learning_rate=0.035,
+        max_depth=5,
+        max_leaves=15,
+        grow_policy="lossguide",
+        min_child_weight=max(10, min(150, n_rows // 60)),
+        subsample=0.8,
+        colsample_bytree=0.8,
+        reg_lambda=6.0,
+        random_state=random_state,
+        verbosity=0,
+    )
+    if task == "cls":
+        return xgb.XGBClassifier(objective="binary:logistic", eval_metric="logloss", **common)
+    return xgb.XGBRegressor(objective="reg:squarederror", **common)
+
+
+class DualHeadSwingClassifier(BaseEstimator, ClassifierMixin):
+    """Blends GBDT (XGBoost GPU/CPU or HistGradientBoosting) + scaled LogisticRegression."""
+
+    def __init__(self, hgb_weight: float = 0.60, random_state: int = 42, tree_backend: str = "auto"):
         self.hgb_weight = float(hgb_weight)
         self.random_state = int(random_state)
+        self.tree_backend = str(tree_backend)
+
+    def _make_hgb(self, n: int) -> HistGradientBoostingClassifier:
+        return HistGradientBoostingClassifier(
+            learning_rate=0.035,
+            max_iter=140 if n >= 2000 else 90,
+            max_leaf_nodes=15,
+            min_samples_leaf=max(10, min(150, n // 60)),
+            l2_regularization=6.0,
+            early_stopping=False,
+            random_state=self.random_state,
+        )
 
     def fit(self, X: pd.DataFrame | np.ndarray, y: Iterable[int], sample_weight: np.ndarray | None = None):
         X_df = _sanitize_feature_frame(X)
@@ -451,36 +535,52 @@ class DualHeadSwingClassifier(BaseEstimator, ClassifierMixin):
         self.medians_ = X_df.median(numeric_only=True).fillna(0.0)
 
         n = len(X_df)
-        self.hgb_ = HistGradientBoostingClassifier(
-            learning_rate=0.035,
-            max_iter=140 if n >= 2000 else 90,
-            max_leaf_nodes=15,
-            min_samples_leaf=max(10, min(150, n // 60)),
-            l2_regularization=6.0,
-            early_stopping=False,
-            random_state=self.random_state,
-        )
+        sw = np.asarray(sample_weight, dtype=float).reshape(-1) if sample_weight is not None else None
+        resolved = _resolve_tree_backend(self.tree_backend)
+
         self.linear_ = Pipeline([
             ("imputer", SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)),
             ("scale", StandardScaler()),
             ("clip", FunctionTransformer(_clip_5)),
             ("model", LogisticRegression(C=0.3, solver="lbfgs", max_iter=2000, random_state=self.random_state)),
         ])
-
-        X_hgb = _hgb_safe_matrix(X_df, self.medians_)
-        if sample_weight is not None:
-            sw = np.asarray(sample_weight, dtype=float).reshape(-1)
-            self.hgb_.fit(X_hgb, y_arr, sample_weight=sw)
+        if sw is not None:
             self.linear_.fit(X_df, y_arr, model__sample_weight=sw)
         else:
-            self.hgb_.fit(X_hgb, y_arr)
             self.linear_.fit(X_df, y_arr)
+
+        fitted_tree = False
+        if resolved in {"xgb_gpu", "xgb_cpu"}:
+            try:
+                device = "cuda" if resolved == "xgb_gpu" else "cpu"
+                self.hgb_ = _build_xgb_tree("cls", n_rows=n, device=device, random_state=self.random_state)
+                X_xgb = X_df.to_numpy(dtype=np.float32, copy=False)
+                if sw is not None:
+                    self.hgb_.fit(X_xgb, y_arr, sample_weight=sw)
+                else:
+                    self.hgb_.fit(X_xgb, y_arr)
+                self.active_tree_backend_ = resolved
+                fitted_tree = True
+            except Exception:
+                fitted_tree = False
+
+        if not fitted_tree:
+            self.hgb_ = self._make_hgb(n)
+            X_hgb = _hgb_safe_matrix(X_df, self.medians_)
+            if sw is not None:
+                self.hgb_.fit(X_hgb, y_arr, sample_weight=sw)
+            else:
+                self.hgb_.fit(X_hgb, y_arr)
+            self.active_tree_backend_ = "hgb"
         return self
 
     def predict_proba(self, X: pd.DataFrame | np.ndarray) -> np.ndarray:
         X_df = _sanitize_feature_frame(X, columns=list(self.feature_names_in_))
-        X_hgb = _hgb_safe_matrix(X_df, self.medians_)
-        p_hgb = self.hgb_.predict_proba(X_hgb)[:, 1]
+        if getattr(self, "active_tree_backend_", "hgb").startswith("xgb"):
+            p_hgb = self.hgb_.predict_proba(X_df.to_numpy(dtype=np.float32, copy=False))[:, 1]
+        else:
+            X_hgb = _hgb_safe_matrix(X_df, self.medians_)
+            p_hgb = self.hgb_.predict_proba(X_hgb)[:, 1]
         p_lin = self.linear_.predict_proba(X_df)[:, 1]
         p = np.clip(self.hgb_weight * p_hgb + (1.0 - self.hgb_weight) * p_lin, 1e-6, 1.0 - 1e-6)
         return np.column_stack([1.0 - p, p])
@@ -490,21 +590,15 @@ class DualHeadSwingClassifier(BaseEstimator, ClassifierMixin):
 
 
 class DualHeadSwingRegressor(BaseEstimator, RegressorMixin):
-    """Blends HistGradientBoostingRegressor + Robust-scaled Ridge on volatility-scaled returns."""
+    """Blends GBDT (XGBoost GPU/CPU or HistGradientBoosting) + scaled Ridge on volatility-scaled returns."""
 
-    def __init__(self, hgb_weight: float = 0.60, random_state: int = 42):
+    def __init__(self, hgb_weight: float = 0.60, random_state: int = 42, tree_backend: str = "auto"):
         self.hgb_weight = float(hgb_weight)
         self.random_state = int(random_state)
+        self.tree_backend = str(tree_backend)
 
-    def fit(self, X: pd.DataFrame | np.ndarray, y: Iterable[float], sample_weight: np.ndarray | None = None):
-        X_df = _sanitize_feature_frame(X)
-        y_arr = np.asarray(list(y), dtype=float).reshape(-1)
-        self.feature_names_in_ = np.asarray(list(X_df.columns), dtype=object)
-        self.n_features_in_ = int(X_df.shape[1])
-        self.medians_ = X_df.median(numeric_only=True).fillna(0.0)
-
-        n = len(X_df)
-        self.hgb_ = HistGradientBoostingRegressor(
+    def _make_hgb(self, n: int) -> HistGradientBoostingRegressor:
+        return HistGradientBoostingRegressor(
             loss="squared_error",
             learning_rate=0.035,
             max_iter=150 if n >= 2000 else 90,
@@ -514,27 +608,62 @@ class DualHeadSwingRegressor(BaseEstimator, RegressorMixin):
             early_stopping=False,
             random_state=self.random_state,
         )
+
+    def fit(self, X: pd.DataFrame | np.ndarray, y: Iterable[float], sample_weight: np.ndarray | None = None):
+        X_df = _sanitize_feature_frame(X)
+        y_arr = np.asarray(list(y), dtype=float).reshape(-1)
+        self.feature_names_in_ = np.asarray(list(X_df.columns), dtype=object)
+        self.n_features_in_ = int(X_df.shape[1])
+        self.medians_ = X_df.median(numeric_only=True).fillna(0.0)
+
+        n = len(X_df)
+        sw = np.asarray(sample_weight, dtype=float).reshape(-1) if sample_weight is not None else None
+        resolved = _resolve_tree_backend(self.tree_backend)
+
         self.linear_ = Pipeline([
             ("imputer", SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)),
             ("scale", StandardScaler()),
             ("clip", FunctionTransformer(_clip_5)),
             ("model", Ridge(alpha=50.0, solver="svd")),
         ])
-
-        X_hgb = _hgb_safe_matrix(X_df, self.medians_)
-        if sample_weight is not None:
-            sw = np.asarray(sample_weight, dtype=float).reshape(-1)
-            self.hgb_.fit(X_hgb, y_arr, sample_weight=sw)
+        if sw is not None:
             self.linear_.fit(X_df, y_arr, model__sample_weight=sw)
         else:
-            self.hgb_.fit(X_hgb, y_arr)
             self.linear_.fit(X_df, y_arr)
+
+        fitted_tree = False
+        if resolved in {"xgb_gpu", "xgb_cpu"}:
+            try:
+                device = "cuda" if resolved == "xgb_gpu" else "cpu"
+                self.hgb_ = _build_xgb_tree("reg", n_rows=n, device=device, random_state=self.random_state)
+                X_xgb = X_df.to_numpy(dtype=np.float32, copy=False)
+                if sw is not None:
+                    self.hgb_.fit(X_xgb, y_arr, sample_weight=sw)
+                else:
+                    self.hgb_.fit(X_xgb, y_arr)
+                self.active_tree_backend_ = resolved
+                fitted_tree = True
+            except Exception:
+                fitted_tree = False
+
+        if not fitted_tree:
+            self.hgb_ = self._make_hgb(n)
+            X_hgb = _hgb_safe_matrix(X_df, self.medians_)
+            if sw is not None:
+                self.hgb_.fit(X_hgb, y_arr, sample_weight=sw)
+            else:
+                self.hgb_.fit(X_hgb, y_arr)
+            self.active_tree_backend_ = "hgb"
         return self
 
     def predict(self, X: pd.DataFrame | np.ndarray) -> np.ndarray:
         X_df = _sanitize_feature_frame(X, columns=list(self.feature_names_in_))
-        X_hgb = _hgb_safe_matrix(X_df, self.medians_)
-        return self.hgb_weight * self.hgb_.predict(X_hgb) + (1.0 - self.hgb_weight) * self.linear_.predict(X_df)
+        if getattr(self, "active_tree_backend_", "hgb").startswith("xgb"):
+            pred_tree = self.hgb_.predict(X_df.to_numpy(dtype=np.float32, copy=False))
+        else:
+            X_hgb = _hgb_safe_matrix(X_df, self.medians_)
+            pred_tree = self.hgb_.predict(X_hgb)
+        return self.hgb_weight * pred_tree + (1.0 - self.hgb_weight) * self.linear_.predict(X_df)
 
 
 class CalibratedStackedSwingEnsemble(BaseEstimator):
@@ -547,11 +676,13 @@ class CalibratedStackedSwingEnsemble(BaseEstimator):
         hgb_weight: float = 0.60,
         oof_folds: int = 3,
         random_state: int = 42,
+        tree_backend: str = "auto",
     ):
         self.horizon = int(horizon)
         self.hgb_weight = float(hgb_weight)
         self.oof_folds = int(oof_folds)
         self.random_state = int(random_state)
+        self.tree_backend = str(tree_backend)
 
     def fit(
         self,
@@ -594,8 +725,12 @@ class CalibratedStackedSwingEnsemble(BaseEstimator):
                 if tr_mask.sum() < 40 or va_mask.sum() < 10 or np.unique(y_cls[tr_mask]).size < 2:
                     continue
                 sw_tr = _compute_move_weights(y_reg[tr_mask], int(tr_mask.sum()))
-                c_fold = DualHeadSwingClassifier(hgb_weight=self.hgb_weight, random_state=self.random_state + fold)
-                r_fold = DualHeadSwingRegressor(hgb_weight=self.hgb_weight, random_state=self.random_state + fold)
+                c_fold = DualHeadSwingClassifier(
+                    hgb_weight=self.hgb_weight, random_state=self.random_state + fold, tree_backend=self.tree_backend
+                )
+                r_fold = DualHeadSwingRegressor(
+                    hgb_weight=self.hgb_weight, random_state=self.random_state + fold, tree_backend=self.tree_backend
+                )
                 c_fold.fit(X_df.iloc[tr_mask], y_cls[tr_mask], sample_weight=sw_tr)
                 r_fold.fit(X_df.iloc[tr_mask], y_reg[tr_mask])
                 oof_p.append(c_fold.predict_proba(X_df.iloc[va_mask])[:, 1])
@@ -644,10 +779,15 @@ class CalibratedStackedSwingEnsemble(BaseEstimator):
 
         # Final fit on full training set
         sw_full = _compute_move_weights(y_reg, len(X_df))
-        self.classifier_ = DualHeadSwingClassifier(hgb_weight=self.hgb_weight, random_state=self.random_state)
-        self.regressor_ = DualHeadSwingRegressor(hgb_weight=self.hgb_weight, random_state=self.random_state)
+        self.classifier_ = DualHeadSwingClassifier(
+            hgb_weight=self.hgb_weight, random_state=self.random_state, tree_backend=self.tree_backend
+        )
+        self.regressor_ = DualHeadSwingRegressor(
+            hgb_weight=self.hgb_weight, random_state=self.random_state, tree_backend=self.tree_backend
+        )
         self.classifier_.fit(X_df, y_cls, sample_weight=sw_full)
         self.regressor_.fit(X_df, y_reg)
+        self.active_tree_backend_ = self.classifier_.active_tree_backend_
         return self
 
     def predict_z(self, X: pd.DataFrame | np.ndarray) -> np.ndarray:
@@ -825,6 +965,7 @@ def run_purged_walkforward_cv(
     exit_top_quantile: float = 0.35,
     min_train_dates: int | None = None,
     random_state: int = 42,
+    tree_backend: str = "auto",
 ) -> dict[str, Any]:
     """Run expanding purged & embargoed walk-forward CV with regime breakdown & net-of-cost Top-K."""
     tag = target_tag or f"swing_{horizon}d"
@@ -877,6 +1018,7 @@ def run_purged_walkforward_cv(
             horizon=horizon,
             oof_folds=2,
             random_state=random_state + fold,
+            tree_backend=tree_backend,
         )
         model.fit(
             tr[features],
@@ -931,6 +1073,7 @@ def run_purged_walkforward_cv(
             "ic_nw_tstat": newey_west_tstat(ic_series, max_lag=horizon),
             "z_shrinkage": float(model.z_shrinkage_),
             "platt_calibrated": model.platt_spec_ is not None,
+            "tree_backend": model.active_tree_backend_,
         })
 
     if not oos_frames:
@@ -1002,6 +1145,7 @@ def run_purged_walkforward_cv(
 
     return {
         "horizon_sessions": int(horizon),
+        "tree_backend": fold_reports[-1]["tree_backend"],
         "embargo_sessions": embargo,
         "round_trip_cost_bps": float(round_trip_cost_bps),
         "folds_completed": len(fold_reports),

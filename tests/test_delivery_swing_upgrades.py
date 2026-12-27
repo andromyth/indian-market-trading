@@ -261,3 +261,38 @@ def test_v2_scale_free_linear_head_excess_target_and_no_linalg_warning():
     linalg_warns = [w for w in caught if issubclass(w.category, LinAlgWarning)]
     assert len(linalg_warns) == 0
     assert report["folds_completed"] >= 3
+def test_v3_tree_backend_resolution_fallback_and_reporting(monkeypatch):
+    import delivery_swing_engine as dse
+
+    # Explicit hgb always resolves to hgb; invalid value raises
+    assert dse._resolve_tree_backend("hgb") == "hgb"
+    try:
+        dse._resolve_tree_backend("invalid_backend")
+        assert False, "Expected ValueError for unsupported tree_backend"
+    except ValueError:
+        pass
+
+    # Auto selects xgb_gpu only when both xgboost and CUDA are available
+    monkeypatch.setattr(dse, "_xgboost_available", lambda: True)
+    monkeypatch.setattr(dse, "_cuda_available", lambda: True)
+    assert dse._resolve_tree_backend("auto") == "xgb_gpu"
+    assert dse._resolve_tree_backend("xgb_gpu") == "xgb_gpu"
+
+    # Without CUDA, auto stays on hgb and xgb_gpu degrades to xgb_cpu
+    monkeypatch.setattr(dse, "_cuda_available", lambda: False)
+    assert dse._resolve_tree_backend("auto") == "hgb"
+    assert dse._resolve_tree_backend("xgb_gpu") == "xgb_cpu"
+
+    # Without xgboost, all modes safely fall back to hgb
+    monkeypatch.setattr(dse, "_xgboost_available", lambda: False)
+    assert dse._resolve_tree_backend("auto") == "hgb"
+    assert dse._resolve_tree_backend("xgb_gpu") == "hgb"
+    assert dse._resolve_tree_backend("xgb_cpu") == "hgb"
+
+    # End-to-end audit reports active tree_backend at top level and per fold
+    panel = _synthetic_nse_panel(n_symbols=10, n_days=95, seed=88)
+    report = run_swing_walkforward_regime_audit(
+        panel, horizon=5, n_folds=3, round_trip_cost_bps=30.0, tree_backend="hgb"
+    )
+    assert report["tree_backend"] == "hgb"
+    assert all(f["tree_backend"] == "hgb" for f in report["folds"])
