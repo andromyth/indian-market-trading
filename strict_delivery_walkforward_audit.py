@@ -1055,6 +1055,8 @@ def run_swing_walkforward_regime_audit(
     if "is_tradable_swing" in aug.columns and int(aug["is_tradable_swing"].sum()) >= 100:
         aug = aug[aug["is_tradable_swing"]].copy()
     tag = f"swing_{horizon}d"
+    import gc
+
     labeled = build_swing_targets(
         aug,
         horizon=horizon,
@@ -1062,6 +1064,8 @@ def run_swing_walkforward_regime_audit(
         round_trip_cost_bps=round_trip_cost_bps,
         use_triple_barrier=use_triple_barrier,
     )
+    del aug
+    gc.collect()
     use_features = [c for c in FEATURES_SWING_EXTENDED if c in labeled.columns]
     return run_purged_walkforward_cv(
         labeled,

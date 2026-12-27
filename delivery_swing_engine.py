@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import gc
 import shutil
 import subprocess
 from typing import Any, Iterable, Mapping
@@ -400,16 +401,18 @@ def build_swing_targets(
 
 def _sanitize_feature_frame(X: pd.DataFrame | np.ndarray, columns: list[str] | None = None) -> pd.DataFrame:
     if isinstance(X, pd.DataFrame):
-        df = X.copy()
-        if columns is not None:
-            df = df.reindex(columns=columns)
+        df = X.reindex(columns=columns) if columns is not None else X.copy()
     else:
-        arr = np.asarray(X, dtype=float)
+        arr = np.asarray(X, dtype=np.float32)
         cols = columns if columns is not None else [f"f_{i}" for i in range(arr.shape[1])]
         df = pd.DataFrame(arr, columns=cols)
+    out_cols: dict[str, np.ndarray] = {}
     for c in df.columns:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
-    return df.replace([np.inf, -np.inf], np.nan).astype("float64")
+        s = pd.to_numeric(df[c], errors="coerce").to_numpy(dtype=np.float32, copy=False)
+        if not np.isfinite(s).all():
+            s = np.where(np.isfinite(s), s, np.nan).astype(np.float32, copy=False)
+        out_cols[c] = s
+    return pd.DataFrame(out_cols, index=df.index)
 
 
 def _compute_move_weights(z_returns: np.ndarray | None, n_rows: int) -> np.ndarray:
@@ -425,7 +428,7 @@ def _compute_move_weights(z_returns: np.ndarray | None, n_rows: int) -> np.ndarr
 
 
 def _clip_5(X: np.ndarray) -> np.ndarray:
-    return np.clip(np.asarray(X, dtype=float), -5.0, 5.0)
+    return np.clip(np.asarray(X, dtype=np.float32), -5.0, 5.0)
 
 
 def _hgb_safe_matrix(X_df: pd.DataFrame, fill_medians: pd.Series) -> pd.DataFrame:
@@ -539,7 +542,7 @@ class DualHeadSwingClassifier(BaseEstimator, ClassifierMixin):
         resolved = _resolve_tree_backend(self.tree_backend)
 
         self.linear_ = Pipeline([
-            ("imputer", SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)),
+            ("imputer", SimpleImputer(strategy="median", add_indicator=False, keep_empty_features=True)),
             ("scale", StandardScaler()),
             ("clip", FunctionTransformer(_clip_5)),
             ("model", LogisticRegression(C=0.3, solver="lbfgs", max_iter=2000, random_state=self.random_state)),
@@ -621,10 +624,10 @@ class DualHeadSwingRegressor(BaseEstimator, RegressorMixin):
         resolved = _resolve_tree_backend(self.tree_backend)
 
         self.linear_ = Pipeline([
-            ("imputer", SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)),
+            ("imputer", SimpleImputer(strategy="median", add_indicator=False, keep_empty_features=True)),
             ("scale", StandardScaler()),
             ("clip", FunctionTransformer(_clip_5)),
-            ("model", Ridge(alpha=50.0, solver="svd")),
+            ("model", Ridge(alpha=50.0, solver="lsqr")),
         ])
         if sw is not None:
             self.linear_.fit(X_df, y_arr, model__sample_weight=sw)
@@ -737,6 +740,8 @@ class CalibratedStackedSwingEnsemble(BaseEstimator):
                 oof_z.append(r_fold.predict(X_df.iloc[va_mask]))
                 oof_y.append(y_cls[va_mask])
                 oof_zt.append(y_reg[va_mask])
+                del c_fold, r_fold
+                gc.collect()
 
         self.z_shrinkage_ = 1.0
         self.stacker_: dict[str, float] | None = None
@@ -974,7 +979,14 @@ def run_purged_walkforward_cv(
     z_col = f"target_z_return_{tag}"
     up_col = f"target_up_{tag}"
 
-    work = panel.copy()
+    keep_cols = list(dict.fromkeys([
+        c for c in (
+            list(features)
+            + ["symbol", "date", "decision_timestamp", "sigma_daily", "market_stress_proxy", "market_ret_6", ret_col, net_col, z_col, up_col]
+        )
+        if c in panel.columns
+    ]))
+    work = panel[keep_cols].copy()
     work["_wf_date"] = _date_key(work)
     work = work.dropna(subset=["_wf_date", ret_col, up_col]).sort_values(["_wf_date", "symbol"] if "symbol" in work.columns else ["_wf_date"]).reset_index(drop=True)
     if z_col not in work.columns:
@@ -1075,6 +1087,8 @@ def run_purged_walkforward_cv(
             "platt_calibrated": model.platt_spec_ is not None,
             "tree_backend": model.active_tree_backend_,
         })
+        del tr, va, model
+        gc.collect()
 
     if not oos_frames:
         raise RuntimeError("No valid walk-forward folds completed.")
