@@ -29,7 +29,7 @@ from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import balanced_accuracy_score, brier_score_loss, roc_auc_score
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import RobustScaler
+from sklearn.preprocessing import FunctionTransformer, StandardScaler
 
 from probability_calibration import apply_probability_calibration, fit_platt, logit, sigmoid
 
@@ -87,7 +87,7 @@ def apply_liquidity_and_circuit_filter(
     else:
         traded_val = c * v
         if "symbol" in out.columns:
-            adv20 = traded_val.groupby(out["symbol"], sort=False).transform(
+            adv20 = traded_val.groupby(out["symbol"], sort=False, observed=True).transform(
                 lambda s: s.rolling(20, min_periods=5).mean()
             )
         else:
@@ -100,7 +100,7 @@ def apply_liquidity_and_circuit_filter(
         & ((h <= l) | ((o == h) & (h == l) & (l == c)))
     )
     if max_zero_range_streak > 1 and "symbol" in out.columns:
-        streak = flat_bar.astype(int).groupby(out["symbol"], sort=False).transform(
+        streak = flat_bar.astype(int).groupby(out["symbol"], sort=False, observed=True).transform(
             lambda s: s.rolling(max_zero_range_streak, min_periods=1).sum()
         )
         circuit_locked = streak >= max_zero_range_streak
@@ -181,8 +181,8 @@ def augment_swing_features(panel: pd.DataFrame) -> pd.DataFrame:
     # Volatility estimate sigma_daily (20d realized vol blended with ATR proxy, floored)
     if "sigma_daily" not in out.columns:
         if "symbol" in out.columns:
-            r1 = close.groupby(out["symbol"], sort=False).pct_change()
-            rv20 = r1.groupby(out["symbol"], sort=False).transform(
+            r1 = close.groupby(out["symbol"], sort=False, observed=True).pct_change()
+            rv20 = r1.groupby(out["symbol"], sort=False, observed=True).transform(
                 lambda s: s.rolling(20, min_periods=5).std()
             )
         else:
@@ -196,10 +196,10 @@ def augment_swing_features(panel: pd.DataFrame) -> pd.DataFrame:
     # Trailing-smoothed delivery % (EMA5, EMA10) and z-score
     deliv = _safe_numeric(out["delivery_pct"]) if "delivery_pct" in out.columns else pd.Series(np.nan, index=out.index)
     if "symbol" in out.columns:
-        ema5 = deliv.groupby(out["symbol"], sort=False).transform(lambda s: s.ewm(span=5, min_periods=2, adjust=False).mean())
-        ema10 = deliv.groupby(out["symbol"], sort=False).transform(lambda s: s.ewm(span=10, min_periods=3, adjust=False).mean())
-        dp_mean20 = deliv.groupby(out["symbol"], sort=False).transform(lambda s: s.rolling(20, min_periods=5).mean())
-        dp_std20 = deliv.groupby(out["symbol"], sort=False).transform(lambda s: s.rolling(20, min_periods=5).std())
+        ema5 = deliv.groupby(out["symbol"], sort=False, observed=True).transform(lambda s: s.ewm(span=5, min_periods=2, adjust=False).mean())
+        ema10 = deliv.groupby(out["symbol"], sort=False, observed=True).transform(lambda s: s.ewm(span=10, min_periods=3, adjust=False).mean())
+        dp_mean20 = deliv.groupby(out["symbol"], sort=False, observed=True).transform(lambda s: s.rolling(20, min_periods=5).mean())
+        dp_std20 = deliv.groupby(out["symbol"], sort=False, observed=True).transform(lambda s: s.rolling(20, min_periods=5).std())
     else:
         ema5 = deliv.ewm(span=5, min_periods=2, adjust=False).mean()
         ema10 = deliv.ewm(span=10, min_periods=3, adjust=False).mean()
@@ -271,6 +271,7 @@ def build_swing_targets(
     name: str | None = None,
     round_trip_cost_bps: float = DEFAULT_CNC_ROUND_TRIP_COST_BPS,
     use_triple_barrier: bool = False,
+    cross_sectional_excess: bool = True,
     pt_atr_mult: float = 2.0,
     sl_atr_mult: float = 1.5,
     max_gap_days: int = 21,
@@ -301,7 +302,7 @@ def build_swing_targets(
     target_ts = pd.Series(pd.NaT, index=out.index, dtype="datetime64[ns, UTC]")
     tb_label = np.full(n, np.nan, dtype=float)
 
-    groups = out.groupby("symbol", sort=False).indices if "symbol" in out.columns else {"_all": np.arange(n)}
+    groups = out.groupby("symbol", sort=False, observed=True).indices if "symbol" in out.columns else {"_all": np.arange(n)}
     has_ts = "decision_timestamp" in out.columns
     ts_all = pd.to_datetime(out["decision_timestamp"], errors="coerce", utc=True) if has_ts else None
 
@@ -366,11 +367,23 @@ def build_swing_targets(
         sigma = _safe_numeric(out["sigma_daily"]).clip(lower=SIGMA_DAILY_FLOOR).fillna(0.02).to_numpy(dtype=float)
     else:
         sigma = np.full(n, 0.02, dtype=float)
-    out[f"target_z_return_{tag}"] = np.clip(fwd_net / (sigma * np.sqrt(float(horizon))), -5.0, 5.0)
+
+    # Cross-sectional excess return isolates stock-selection alpha from broad market beta
+    use_cs = bool(cross_sectional_excess) and ("symbol" in out.columns) and (out["symbol"].nunique() >= 3)
+    if use_cs:
+        cs_med = out.groupby("_swing_date")[f"target_return_{tag}"].transform("median").to_numpy(dtype=float)
+        excess = np.where(np.isfinite(fwd_o2o) & np.isfinite(cs_med), fwd_o2o - cs_med, np.nan)
+        out[f"target_excess_return_{tag}"] = excess
+        model_ret = excess
+    else:
+        out[f"target_excess_return_{tag}"] = fwd_net
+        model_ret = fwd_net
+
+    out[f"target_z_return_{tag}"] = np.clip(model_ret / (sigma * np.sqrt(float(horizon))), -5.0, 5.0)
     if use_triple_barrier:
         out[f"target_up_{tag}"] = np.where(np.isfinite(tb_label), tb_label, np.nan)
     else:
-        out[f"target_up_{tag}"] = np.where(np.isfinite(fwd_net), (fwd_net > 0.0).astype(float), np.nan)
+        out[f"target_up_{tag}"] = np.where(np.isfinite(model_ret), (model_ret > 0.0).astype(float), np.nan)
     if has_ts:
         out["_target_timestamp"] = target_ts
 
@@ -406,6 +419,10 @@ def _compute_move_weights(z_returns: np.ndarray | None, n_rows: int) -> np.ndarr
     med = max(float(np.median(finite)), 1e-4)
     w = np.clip(z_abs / med, 0.25, 4.0)
     return np.where(np.isfinite(w), w, 1.0)
+
+
+def _clip_5(X: np.ndarray) -> np.ndarray:
+    return np.clip(np.asarray(X, dtype=float), -5.0, 5.0)
 
 
 def _hgb_safe_matrix(X_df: pd.DataFrame, fill_medians: pd.Series) -> pd.DataFrame:
@@ -445,8 +462,9 @@ class DualHeadSwingClassifier(BaseEstimator, ClassifierMixin):
         )
         self.linear_ = Pipeline([
             ("imputer", SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)),
-            ("scale", RobustScaler()),
-            ("model", LogisticRegression(C=0.5, solver="lbfgs", max_iter=2000, random_state=self.random_state)),
+            ("scale", StandardScaler()),
+            ("clip", FunctionTransformer(_clip_5)),
+            ("model", LogisticRegression(C=0.3, solver="lbfgs", max_iter=2000, random_state=self.random_state)),
         ])
 
         X_hgb = _hgb_safe_matrix(X_df, self.medians_)
@@ -498,8 +516,9 @@ class DualHeadSwingRegressor(BaseEstimator, RegressorMixin):
         )
         self.linear_ = Pipeline([
             ("imputer", SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)),
-            ("scale", RobustScaler()),
-            ("model", Ridge(alpha=20.0)),
+            ("scale", StandardScaler()),
+            ("clip", FunctionTransformer(_clip_5)),
+            ("model", Ridge(alpha=50.0, solver="svd")),
         ])
 
         X_hgb = _hgb_safe_matrix(X_df, self.medians_)
@@ -804,7 +823,7 @@ def run_purged_walkforward_cv(
     round_trip_cost_bps: float = DEFAULT_CNC_ROUND_TRIP_COST_BPS,
     entry_top_quantile: float = 0.15,
     exit_top_quantile: float = 0.35,
-    min_train_dates: int = 25,
+    min_train_dates: int | None = None,
     random_state: int = 42,
 ) -> dict[str, Any]:
     """Run expanding purged & embargoed walk-forward CV with regime breakdown & net-of-cost Top-K."""
@@ -825,6 +844,8 @@ def run_purged_walkforward_cv(
 
     dates = np.sort(work["_wf_date"].dropna().unique())
     embargo = int(horizon) + 1
+    if min_train_dates is None:
+        min_train_dates = min(250, max(25, int(len(dates) * 0.30)))
     if len(dates) < min_train_dates + embargo + max(5, n_folds * 3):
         raise ValueError(
             f"Insufficient unique dates ({len(dates)}) for {n_folds}-fold purged CV with embargo={embargo}."

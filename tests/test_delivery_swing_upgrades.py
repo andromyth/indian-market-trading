@@ -235,3 +235,29 @@ def test_p2_multifold_purged_walkforward_cv_and_regime_audit():
     for fold in report["folds"]:
         assert fold["train_max_date"] < fold["val_min_date"]
         assert fold["embargo_sessions"] == 6
+def test_v2_scale_free_linear_head_excess_target_and_no_linalg_warning():
+    import warnings
+    from scipy.linalg import LinAlgWarning
+
+    panel = _synthetic_nse_panel(n_symbols=10, n_days=95, seed=77)
+    # Inject extreme raw rupee columns to confirm they are excluded from FEATURES_SWING_EXTENDED
+    panel["fundamental_revenue"] = 1e11
+    panel["fundamental_total_debt"] = 5e10
+    panel["fno_fut_oi"] = 1e8
+    assert "fundamental_revenue" not in FEATURES_SWING_EXTENDED
+    assert "fno_fut_oi" not in FEATURES_SWING_EXTENDED
+    assert "fund_revenue_growth" in FEATURES_SWING_EXTENDED
+
+    aug = augment_swing_features(panel)
+    labeled = build_swing_targets(aug, horizon=5, name="swing_5d", round_trip_cost_bps=30.0, cross_sectional_excess=True)
+    assert "target_excess_return_swing_5d" in labeled.columns
+    # Cross-sectional median of excess return per date should be ~0
+    per_date_med = labeled.groupby("date")["target_excess_return_swing_5d"].median().abs().max()
+    assert per_date_med < 1e-12
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", LinAlgWarning)
+        report = run_swing_walkforward_regime_audit(panel, horizon=5, n_folds=4, round_trip_cost_bps=30.0)
+    linalg_warns = [w for w in caught if issubclass(w.category, LinAlgWarning)]
+    assert len(linalg_warns) == 0
+    assert report["folds_completed"] >= 3

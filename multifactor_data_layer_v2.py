@@ -374,8 +374,23 @@ SWING_AUGMENTED_FEATURES = [
 
 # Scale-free & cross-sectional swing contract: drops binary-only news_available and
 # raw rupee atr14 in favor of atr14_pct + smoothed delivery + per-date ranks.
+_RAW_LEVEL_DROP_FOR_SWING = {
+    "news_available",
+    "atr14",
+    "fno_fut_close",
+    "fno_fut_oi",
+    "fundamental_revenue",
+    "fundamental_pat",
+    "fundamental_eps",
+    "fundamental_ebitda",
+    "fundamental_finance_cost",
+    "fundamental_total_equity",
+    "fundamental_total_debt",
+    "fundamental_cash",
+}
+
 FEATURES_SWING_EXTENDED = [
-    c for c in FEATURES_59 if c not in {"news_available", "atr14"}
+    c for c in FEATURES_59 if c not in _RAW_LEVEL_DROP_FOR_SWING
 ] + SWING_AUGMENTED_FEATURES
 
 
