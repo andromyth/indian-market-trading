@@ -1651,6 +1651,7 @@ def predict_symbol(
             "minimum_history_sessions": int(
                 manifest.get("minimum_history_sessions", 60)
             ),
+            "swing_v3_1": _safe_swing_v3_symbol(root),
         }
 
     # Fallback: build the current feature row from official NSE history when
@@ -2004,3 +2005,282 @@ def predict_symbol(
             )
         ),
     }
+# ---------------------------------------------------------------------------
+# v3.1 Swing Ensemble (5D & 10D Dual-Head XGBoost) Live Serving Layer
+# ---------------------------------------------------------------------------
+SWING_V3_1_DRIVE_DIR = f"{DRIVE_MODEL_ROOT}/swing_v3_1_gpu"
+SWING_V3_1_5D_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/swing_5d_v3_1_xgb_gpu.joblib"
+SWING_V3_1_10D_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/swing_10d_v3_1_xgb_gpu.joblib"
+SWING_V3_1_MANIFEST_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/SWING_V3_1_MANIFEST.json"
+
+_SWING_V3_MODEL_CACHE: dict[str, Any] = {}
+_SWING_V3_UNIVERSE_CACHE: dict[str, Any] = {}
+
+
+def _patch_xgb_cpu_inference(obj: Any) -> Any:
+    """Force CPU inference on GPU-trained XGBoost estimators so Streamlit Cloud CPU serves cleanly."""
+    if obj is None:
+        return obj
+    cls_name = type(obj).__name__
+    if cls_name.startswith("XGB") and hasattr(obj, "set_params"):
+        try:
+            obj.set_params(device="cpu")
+        except Exception:
+            pass
+    for attr in ("classifier_", "regressor_", "hgb_", "linear_"):
+        sub = getattr(obj, attr, None)
+        if sub is not None and sub is not obj:
+            _patch_xgb_cpu_inference(sub)
+            try:
+                _patch_sklearn_compat(sub)
+            except Exception:
+                pass
+    return obj
+
+
+def _load_swing_v3_models() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Download (once) and load v3.1 5D & 10D swing ensemble bundles from Google Drive."""
+    if _SWING_V3_MODEL_CACHE.get("ready"):
+        return (
+            _SWING_V3_MODEL_CACHE["b5"],
+            _SWING_V3_MODEL_CACHE["b10"],
+            _SWING_V3_MODEL_CACHE["manifest"],
+        )
+
+    local_dir = CACHE_ROOT / "swing_v3_1_gpu"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    p5 = local_dir / "swing_5d_v3_1_xgb_gpu.joblib"
+    p10 = local_dir / "swing_10d_v3_1_xgb_gpu.joblib"
+    p_man = local_dir / "SWING_V3_1_MANIFEST.json"
+
+    if not p5.exists() or p5.stat().st_size == 0:
+        _drive_download(SWING_V3_1_5D_REMOTE, p5)
+    if not p10.exists() or p10.stat().st_size == 0:
+        _drive_download(SWING_V3_1_10D_REMOTE, p10)
+    manifest: dict[str, Any] = {}
+    try:
+        if not p_man.exists() or p_man.stat().st_size == 0:
+            _drive_download(SWING_V3_1_MANIFEST_REMOTE, p_man)
+        manifest = json.loads(p_man.read_text(encoding="utf-8"))
+    except Exception:
+        manifest = {"version": "v3.1_xgb_gpu"}
+
+    b5 = joblib.load(p5)
+    b10 = joblib.load(p10)
+    if isinstance(b5, dict) and "model" in b5:
+        _patch_xgb_cpu_inference(b5["model"])
+    if isinstance(b10, dict) and "model" in b10:
+        _patch_xgb_cpu_inference(b10["model"])
+
+    _SWING_V3_MODEL_CACHE.update({"ready": True, "b5": b5, "b10": b10, "manifest": manifest})
+    return b5, b10, manifest
+
+
+def _recent_drive_pit_snapshots(as_of_date: date, n_days: int = 30) -> tuple[pd.DataFrame, str | None]:
+    """Download and concatenate the most recent n_days DELIVERY_PIT_FEATURES_*.parquet files."""
+    cache_dir = CACHE_ROOT / "pit"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        from persistent_store import GoogleDriveStore
+        from googleapiclient.http import MediaIoBaseDownload
+
+        store = GoogleDriveStore()
+        features_folder = store._find_child(store.root_id, "features", "application/vnd.google-apps.folder")
+        if not features_folder:
+            return pd.DataFrame(), None
+        daily_folder = store._find_child(features_folder["id"], "daily", "application/vnd.google-apps.folder")
+        if not daily_folder:
+            return pd.DataFrame(), None
+
+        resp = store.service.files().list(
+            q=f"'{daily_folder['id']}' in parents and name contains 'DELIVERY_PIT_FEATURES_' and trashed = false",
+            spaces="drive",
+            fields="files(id,name)",
+            pageSize=200,
+            includeItemsFromAllDrives=True,
+            supportsAllDrives=True,
+        ).execute()
+
+        candidates = []
+        for item in resp.get("files", []):
+            name = str(item.get("name", ""))
+            m = re.search(r"DELIVERY_PIT_FEATURES_(20\d{2}-\d{2}-\d{2})\.parquet$", name)
+            if not m:
+                continue
+            try:
+                d = pd.Timestamp(m.group(1)).date()
+            except Exception:
+                continue
+            if d <= as_of_date:
+                candidates.append((d, item["id"], name))
+
+        if not candidates:
+            return pd.DataFrame(), None
+
+        selected = sorted(candidates, key=lambda x: x[0])[-max(1, int(n_days)):]
+        frames = []
+        for d, file_id, name in selected:
+            local = cache_dir / name
+            if not local.exists() or local.stat().st_size == 0:
+                request = store.service.files().get_media(fileId=file_id)
+                temp = local.with_suffix(".tmp")
+                with open(temp, "wb") as fh:
+                    downloader = MediaIoBaseDownload(fh, request)
+                    done = False
+                    while not done:
+                        _, done = downloader.next_chunk()
+                temp.replace(local)
+            frames.append(pd.read_parquet(local))
+        return pd.concat(frames, ignore_index=True), selected[-1][0].isoformat()
+    except Exception:
+        return pd.DataFrame(), None
+
+
+def _score_swing_v3_frame(
+    recent_pit: pd.DataFrame,
+    b5: dict[str, Any],
+    b10: dict[str, Any],
+    *,
+    top_n: int = 20,
+    require_delivery_pct: bool = True,
+) -> tuple[pd.DataFrame, str | None]:
+    """Score the latest session in a multi-day PIT frame using v3.1 5D & 10D bundles."""
+    from delivery_swing_engine import SIGMA_DAILY_FLOOR, augment_swing_features
+    from probability_calibration import logit
+
+    if recent_pit.empty:
+        return pd.DataFrame(), None
+
+    aug = augment_swing_features(recent_pit)
+    dcol = "date" if "date" in aug.columns else "decision_timestamp"
+    aug["_dt"] = pd.to_datetime(aug[dcol], errors="coerce").dt.normalize()
+    latest_dt = aug["_dt"].max()
+    if pd.isna(latest_dt):
+        return pd.DataFrame(), None
+
+    today = aug[(aug["_dt"] == latest_dt) & (aug["is_tradable_swing"])].copy().reset_index(drop=True)
+    if today.empty:
+        return pd.DataFrame(), str(latest_dt.date())
+
+    sig = (
+        pd.to_numeric(today["sigma_daily"], errors="coerce")
+        .clip(lower=SIGMA_DAILY_FLOOR, upper=0.15)
+        .fillna(0.02)
+        .to_numpy(dtype=float)
+    )
+    X5 = today.reindex(columns=b5["features"])
+    X10 = today.reindex(columns=b10["features"])
+
+    p5 = b5["model"].predict_proba(X5)[:, 1]
+    z5 = b5["model"].predict_z(X5)
+    r5 = b5["model"].predict_return(X5, sigma_daily=sig)
+
+    p10 = b10["model"].predict_proba(X10)[:, 1]
+    z10 = b10["model"].predict_z(X10)
+    r10 = b10["model"].predict_return(X10, sigma_daily=sig)
+
+    today["symbol"] = today["symbol"].astype(str).str.strip().str.upper()
+    today["prob_up_5d"] = np.round(p5, 4)
+    today["pred_ret_5d_pct"] = np.round(r5 * 100.0, 2)
+    today["score_5d"] = 0.5 * logit(p5) + 0.5 * np.clip(z5, -4.0, 4.0)
+    today["prob_up_10d"] = np.round(p10, 4)
+    today["pred_ret_10d_pct"] = np.round(r10 * 100.0, 2)
+    today["score_10d"] = 0.5 * logit(p10) + 0.5 * np.clip(z10, -4.0, 4.0)
+    today["blend_score"] = np.round(0.60 * today["score_5d"] + 0.40 * today["score_10d"], 4)
+    today["sigma_daily_pct"] = np.round(sig * 100.0, 2)
+    today["has_delivery_pct"] = (
+        pd.to_numeric(today["delivery_pct"], errors="coerce").notna()
+        if "delivery_pct" in today.columns
+        else True
+    )
+
+    today = today.sort_values("blend_score", ascending=False).reset_index(drop=True)
+    today["rank"] = np.arange(1, len(today) + 1)
+    today["rank_pct"] = today["rank"] / float(max(1, len(today)))
+
+    eligible_buy = today["has_delivery_pct"] if require_delivery_pct else pd.Series(True, index=today.index)
+    top_buy_idx = today[eligible_buy].head(max(1, int(top_n))).index
+    signals = np.full(len(today), "HOLD", dtype=object)
+    signals[today["rank_pct"].to_numpy() >= 0.75] = "EXIT_OR_AVOID"
+    signals[top_buy_idx] = np.where(today.loc[top_buy_idx, "prob_up_5d"].to_numpy() >= 0.51, "BUY", "HOLD")
+    today["swing_signal"] = signals
+
+    # Inverse-vol weights normalized across the Top-N BUY candidates
+    today["inv_vol_weight_pct"] = np.nan
+    if len(top_buy_idx) > 0:
+        inv_w = 1.0 / np.clip(today.loc[top_buy_idx, "sigma_daily_pct"].to_numpy(dtype=float) / 100.0, SIGMA_DAILY_FLOOR, 0.15)
+        today.loc[top_buy_idx, "inv_vol_weight_pct"] = np.round(inv_w / inv_w.sum() * 100.0, 2)
+
+    return today, str(latest_dt.date())
+
+
+def predict_swing_v3_universe(
+    as_of_date: date | None = None,
+    *,
+    top_n: int = 20,
+    require_delivery_pct: bool = True,
+) -> dict[str, Any]:
+    """Return full scored v3.1 swing universe + Top-N inverse-vol picks (cached per session)."""
+    ref_date = as_of_date or pd.Timestamp.now(tz="Asia/Kolkata").date()
+    cache_key = f"{ref_date.isoformat()}:{int(top_n)}:{bool(require_delivery_pct)}"
+    cached = _SWING_V3_UNIVERSE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        b5, b10, manifest = _load_swing_v3_models()
+        recent_pit, latest_iso = _recent_drive_pit_snapshots(ref_date, n_days=30)
+        scored, scored_date = _score_swing_v3_frame(
+            recent_pit, b5, b10, top_n=top_n, require_delivery_pct=require_delivery_pct
+        )
+        if scored.empty:
+            return {"status": "UNAVAILABLE", "reason": "no_tradable_pit_rows"}
+        top_df = scored[scored["inv_vol_weight_pct"].notna()].head(int(top_n)).copy()
+        out = {
+            "status": "READY",
+            "version": manifest.get("version", "v3.1_xgb_gpu"),
+            "commit": manifest.get("commit", "64a4efb"),
+            "session_date": scored_date or latest_iso,
+            "tradable_count": int(len(scored)),
+            "universe": scored,
+            "top_picks": top_df,
+            "by_symbol": {
+                row["symbol"]: {
+                    "version": manifest.get("version", "v3.1_xgb_gpu"),
+                    "session_date": scored_date or latest_iso,
+                    "rank": int(row["rank"]),
+                    "tradable_count": int(len(scored)),
+                    "swing_signal": str(row["swing_signal"]),
+                    "blend_score": float(row["blend_score"]),
+                    "prob_up_5d": float(row["prob_up_5d"]),
+                    "pred_ret_5d_pct": float(row["pred_ret_5d_pct"]),
+                    "prob_up_10d": float(row["prob_up_10d"]),
+                    "pred_ret_10d_pct": float(row["pred_ret_10d_pct"]),
+                    "sigma_daily_pct": float(row["sigma_daily_pct"]),
+                    "inv_vol_weight_pct": (
+                        float(row["inv_vol_weight_pct"]) if pd.notna(row["inv_vol_weight_pct"]) else None
+                    ),
+                }
+                for _, row in scored.iterrows()
+            },
+        }
+        _SWING_V3_UNIVERSE_CACHE[cache_key] = out
+        return out
+    except Exception as exc:
+        return {"status": "UNAVAILABLE", "reason": f"{type(exc).__name__}: {exc}"}
+
+
+def predict_swing_v3_symbol(symbol: str, as_of_date: date | None = None) -> dict[str, Any] | None:
+    """Return v3.1 5D & 10D swing prediction for a single NSE symbol."""
+    root = _normalize_symbol(symbol)
+    res = predict_swing_v3_universe(as_of_date=as_of_date)
+    if res.get("status") != "READY":
+        return None
+    return res.get("by_symbol", {}).get(root)
+
+
+def _safe_swing_v3_symbol(root: str) -> dict[str, Any] | None:
+    try:
+        return predict_swing_v3_symbol(root)
+    except Exception:
+        return None

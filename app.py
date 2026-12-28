@@ -2118,6 +2118,59 @@ def _cached_beta_status() -> dict:
     return beta_status()
 
 
+@st.cache_data(ttl=900, show_spinner=False)
+def _cached_swing_v3_1_universe(refresh_rev: int, require_delivery_pct: bool = True) -> dict[str, Any]:
+    """Load and cache v3.1 5D/10D XGBoost swing predictions across tradable NSE stocks."""
+    _ = refresh_rev
+    from all_nse_delivery_model import predict_swing_v3_universe
+    return predict_swing_v3_universe(top_n=20, require_delivery_pct=require_delivery_pct)
+
+
+def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
+    """Render v3.1 5D/10D Dual-Head Swing Ensemble card + Top 20 inverse-vol picks."""
+    try:
+        require_deliv = st.checkbox(
+            "Exclude NaN delivery_pct (T2T/BE) from Top 20 BUY list",
+            value=True,
+            key=f"swing_v3_1_req_deliv_{selected_root}",
+        )
+        res = _cached_swing_v3_1_universe(refresh_rev, require_delivery_pct=require_deliv)
+    except Exception as exc:
+        st.caption(f"v3.1 Swing Ensemble unavailable: {type(exc).__name__}")
+        return
+
+    if res.get("status") != "READY":
+        return
+
+    sym_key = str(selected_root).strip().upper().replace(".NS", "")
+    sym_pred = (res.get("by_symbol") or {}).get(sym_key)
+    session_dt = res.get("session_date") or "—"
+    tradable_n = int(res.get("tradable_count") or 0)
+
+    st.markdown(f"#### v3.1 Swing Ensemble (5D & 10D · XGBoost Dual-Head · As of {session_dt})")
+    if sym_pred:
+        s1, s2, s3, s4, s5 = st.columns(5)
+        s1.metric("Swing Signal", sym_pred["swing_signal"])
+        s2.metric("5D P(up) / Move", f"{sym_pred['prob_up_5d']:.1%}", f"{sym_pred['pred_ret_5d_pct']:+.2f}%")
+        s3.metric("10D P(up) / Move", f"{sym_pred['prob_up_10d']:.1%}", f"{sym_pred['pred_ret_10d_pct']:+.2f}%")
+        s4.metric("NSE Rank", f"#{sym_pred['rank']:,} / {tradable_n:,}")
+        s5.metric("Blend Score", f"{sym_pred['blend_score']:+.4f}")
+    else:
+        st.caption(f"{sym_key} is outside the tradable swing universe for {session_dt} (filtered by liquidity/circuit gate).")
+
+    top_df = res.get("top_picks")
+    if isinstance(top_df, pd.DataFrame) and not top_df.empty:
+        disp_cols = [
+            c for c in [
+                "rank", "symbol", "close", "swing_signal", "inv_vol_weight_pct",
+                "blend_score", "prob_up_5d", "pred_ret_5d_pct",
+                "prob_up_10d", "pred_ret_10d_pct", "sigma_daily_pct", "delivery_pct",
+            ] if c in top_df.columns
+        ]
+        with st.expander(f"Today's Top 20 Inverse-Vol Swing Picks (v3.1 · {session_dt})", expanded=True):
+            st.dataframe(top_df[disp_cols], width="stretch", hide_index=True)
+
+
 @st.cache_data(ttl=180, show_spinner=False)
 def _cached_watch_delivery_prediction(symbol: str, refresh_revision: int) -> dict:
     """Delivery result for one internet-sourced stock; cache briefly between dashboard ticks."""
@@ -3214,6 +3267,8 @@ if interface_mode == "Live Test":
                 delta=f"{d7_delta_pct:+.2f}%" if d7_delta_pct is not None else None,
             )
             m4.metric("Holdout MAE Skill", f"{float(overall_skill):+.1%}" if pd.notna(overall_skill) else "—")
+
+            _render_swing_v3_1_panel(selected_root, refresh_revision)
 
             if ohlc_forecast.get("active_session_target_omitted"):
                 st.caption(f"Live session ({ohlc_forecast['active_session_target_omitted']}) omitted; showing remaining forward sessions.")
@@ -4470,6 +4525,13 @@ for rec in live_records:
             d3.metric("Expected move", f"{dlv['predicted_return_next_session']:+.2%}")
             d4.metric("Confidence", dlv["confidence"])
             d5.metric("Model inputs", f"{dlv['feature_count']}")
+            sw = dlv.get("swing_v3_1") if isinstance(dlv, dict) else None
+            if isinstance(sw, dict):
+                sw1, sw2, sw3, sw4 = st.columns(4)
+                sw1.metric("v3.1 Swing Signal", sw.get("swing_signal", "HOLD"))
+                sw2.metric("5D P(up) / Move", f"{sw['prob_up_5d']:.1%}", f"{sw['pred_ret_5d_pct']:+.2f}%")
+                sw3.metric("10D P(up) / Move", f"{sw['prob_up_10d']:.1%}", f"{sw['pred_ret_10d_pct']:+.2f}%")
+                sw4.metric("v3.1 NSE Rank", f"#{sw['rank']:,} / {sw['tradable_count']:,}")
             st.caption(
                 "LIVE ALL-NSE Delivery candidate · 59-feature point-in-time NSE contract · "
                 f"{int(dlv.get('trainable_symbol_count', 0)):,} trainable stocks from the "
