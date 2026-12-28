@@ -47,7 +47,7 @@ def _synthetic_pit_panel(n_symbols: int = 8, n_days: int = 55, seed: int = 12) -
     return pd.DataFrame(rows)
 
 
-def test_v3_1_score_frame_excludes_nan_delivery_and_computes_inv_vol_weights():
+def test_v3_1_rank_forecasts_excludes_nan_delivery():
     panel = _synthetic_pit_panel(n_symbols=8, n_days=55, seed=12)
     aug = augment_swing_features(panel)
     lab5 = build_swing_targets(aug, horizon=5, name="swing_5d")
@@ -57,23 +57,22 @@ def test_v3_1_score_frame_excludes_nan_delivery_and_computes_inv_vol_weights():
     m5.fit(lab5[feats], lab5["target_up_swing_5d"].to_numpy(dtype=int), lab5["target_z_return_swing_5d"].to_numpy(dtype=float), dates=lab5["date"])
 
     b5 = {"model": m5, "features": feats, "horizon": 5}
-    scored, dt_str = adm._score_swing_v3_frame(panel, b5, b5, top_n=3, require_delivery_pct=True)
+    raw, dt_str = adm._score_swing_v3_frame(panel, b5, b5)
+    scored = adm._rank_swing_predictions(raw)
 
     assert dt_str == str(panel["date"].max().date())
     assert len(scored) == 8
-    # SYM0 has delivery_pct=NaN, so it must NOT receive an inverse-vol BUY allocation
-    sym0 = scored[scored["symbol"] == "SYM0"].iloc[0]
-    assert pd.isna(sym0["inv_vol_weight_pct"])
-    assert sym0["swing_signal"] != "BUY"
-    # Remaining top 3 weights sum to ~100%
-    w_sum = scored["inv_vol_weight_pct"].dropna().sum()
-    assert abs(w_sum - 100.0) < 0.1
+    assert pd.isna(scored.loc[scored.symbol == "SYM0", "eligible_rank"].iloc[0])
+    assert scored.blend_score.is_monotonic_decreasing
+    assert not {"swing_signal", "inv_vol_weight_pct", "v4_action"}.intersection(scored)
 
 
 def test_app_and_delivery_model_compile_cleanly():
     root = Path(__file__).resolve().parent.parent
     py_compile.compile(str(root / "all_nse_delivery_model.py"), doraise=True)
     py_compile.compile(str(root / "app.py"), doraise=True)
+
+
 def test_precomputed_selection_toggle_and_workflow_syntax():
     root = Path(__file__).resolve().parent.parent
     py_compile.compile(str(root / "swing_v3_1_preopen_scoring.py"), doraise=True)
@@ -92,13 +91,12 @@ def test_precomputed_selection_toggle_and_workflow_syntax():
         "sigma_daily_pct": [2.0, 1.5, 3.0, 2.5],
         "delivery_pct": [np.nan, 60.0, 55.0, 50.0],
     })
-    s_excl = adm._apply_swing_topk_selection(sample, top_n=2, require_delivery_pct=True)
-    assert pd.isna(s_excl.loc[s_excl["symbol"] == "AAA", "inv_vol_weight_pct"].iloc[0])
-    assert abs(s_excl["inv_vol_weight_pct"].dropna().sum() - 100.0) < 0.1
+    s_excl = adm._rank_swing_predictions(sample, require_delivery_pct=True)
+    assert s_excl.loc[s_excl.eligible_rank.notna(), "symbol"].tolist() == ["BBB", "CCC", "DDD"]
+    s_incl = adm._rank_swing_predictions(sample, require_delivery_pct=False)
+    assert s_incl.eligible_rank.tolist() == [1, 2, 3, 4]
 
-    s_incl = adm._apply_swing_topk_selection(sample, top_n=2, require_delivery_pct=False)
-    assert pd.notna(s_incl.loc[s_incl["symbol"] == "AAA", "inv_vol_weight_pct"].iloc[0])
-    assert abs(s_incl["inv_vol_weight_pct"].dropna().sum() - 100.0) < 0.1
+
 def test_v4_stateful_hysteresis_keeps_in_band_and_exits_below_cap():
     sample = pd.DataFrame({
         "symbol": ["S1", "S2", "S3", "S4", "S5"],
@@ -127,7 +125,7 @@ def test_v4_stateful_hysteresis_keeps_in_band_and_exits_below_cap():
     assert abs(out["inv_vol_weight_pct"].dropna().sum() - 100.0) < 0.1
 
 
-def test_precomputed_v4_preserves_published_actions_and_exits(monkeypatch):
+def test_precomputed_v4_reranks_without_legacy_actions_or_weights(monkeypatch):
     from datetime import date
 
     pre_df = pd.DataFrame({
@@ -138,77 +136,47 @@ def test_precomputed_v4_preserves_published_actions_and_exits(monkeypatch):
         "v4_action": ["NEW BUY", "HOLD (KEEP)", "WATCH", "EXIT"],
         "swing_signal": ["BUY", "HOLD", "HOLD", "EXIT_OR_AVOID"],
         "inv_vol_weight_pct": [55.0, 45.0, np.nan, np.nan],
-        "blend_score": [0.40, 0.30, 0.10, 0.01],
+        # Previously unheld S3 leads even below the old 51% entry threshold.
+        # S4 outranks it on score but is blocked for corporate action review.
+        "blend_score": [0.40, 0.30, 0.50, 0.60],
+        "is_tradable_swing": [True] * 4,
+        "ca_review": [False, False, False, True],
         "prob_up_5d": [0.56, 0.54, 0.50, 0.44],
         "pred_ret_5d_pct": [1.5, 1.2, 0.4, -0.5],
         "prob_up_10d": [0.55, 0.53, 0.49, 0.43],
         "pred_ret_10d_pct": [2.0, 1.6, 0.5, -0.8],
         "sigma_daily_pct": [2.0, 2.5, 2.0, 3.0],
-        "delivery_pct": [60.0, 58.0, 52.0, 45.0],
+        "delivery_pct": [60.0, np.nan, 52.0, 45.0],
     })
     status_meta = {
         "status": "READY",
         "version": "v3.1_xgb_gpu",
         "session_date": "2026-12-24",
-        "selection_version": adm.SWING_SELECTION_VERSION,
+        "selection_version": "v4-eligible-actions-1",
         "top_n": 2,
         "exits": ["S4", "OLD1"],
     }
 
-    adm._SWING_V3_UNIVERSE_CACHE.clear()
-    monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (pre_df.copy(), dict(status_meta)))
-    monkeypatch.setattr(adm, "_load_v4_holdings_from_drive", lambda _session: ["S1", "S2"])
+    monkeypatch.setattr(adm, "_SWING_V3_UNIVERSE_CACHE", {})
+    monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (pre_df, status_meta))
 
-    def _fail_if_called(*args, **kwargs):
-        raise AssertionError("apply_v4_stateful_hysteresis should not run on matching precomputed v4 snapshot")
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Rankings must be independent of holdings")
 
-    monkeypatch.setattr(adm, "apply_v4_stateful_hysteresis", _fail_if_called)
-
-    res = adm.predict_swing_v3_universe(
-        as_of_date=date(2026, 12, 28),
-        top_n=2,
-        require_delivery_pct=True,
-        prefer_precomputed=True,
-    )
+    monkeypatch.setattr(adm, "_drive_download", forbidden)
+    monkeypatch.setattr(adm, "apply_v4_stateful_hysteresis", forbidden)
+    day = date(2026, 12, 28)
+    res = adm.predict_swing_v3_universe(day, top_n=2)
     assert res["status"] == "READY"
-    assert res["by_symbol"]["S1"]["v4_action"] == "NEW BUY"
-    assert res["by_symbol"]["S2"]["v4_action"] == "HOLD (KEEP)"
-    assert res["by_symbol"]["S4"]["v4_action"] == "EXIT"
-    assert res["by_symbol"]["S1"]["inv_vol_weight_pct"] == 55.0
-    assert res["by_symbol"]["S2"]["inv_vol_weight_pct"] == 45.0
-    assert res["exits"] == ["S4", "OLD1"]
-    assert res["next_holdings"] == ["S1", "S2"]
-
-    # Toggling require_delivery_pct=False or requesting a different top_n must fall back to hysteresis
-    calls = []
-    monkeypatch.undo()
-    adm._SWING_V3_UNIVERSE_CACHE.clear()
-    real_hysteresis = adm.apply_v4_stateful_hysteresis
-    monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (pre_df.copy(), dict(status_meta)))
-    monkeypatch.setattr(adm, "_load_v4_holdings_from_drive", lambda _session: ["S1", "S2"])
-
-    def _spy_hysteresis(*args, **kwargs):
-        calls.append(kwargs)
-        return real_hysteresis(*args, **kwargs)
-
-    monkeypatch.setattr(adm, "apply_v4_stateful_hysteresis", _spy_hysteresis)
-
-    adm.predict_swing_v3_universe(
-        as_of_date=date(2026, 12, 28),
-        top_n=2,
-        require_delivery_pct=False,
-        prefer_precomputed=True,
-    )
-    adm.predict_swing_v3_universe(
-        as_of_date=date(2026, 12, 28),
-        top_n=3,
-        require_delivery_pct=True,
-        prefer_precomputed=True,
-    )
-    assert len(calls) == 2
-    assert calls[0]["require_delivery_pct"] is False
-    assert calls[1]["top_n"] == 3
-    adm._SWING_V3_UNIVERSE_CACHE.clear()
+    assert res["top_picks"].symbol.tolist() == ["S3", "S1"]
+    assert res["top_picks"].eligible_rank.tolist() == [1, 2]
+    assert res["by_symbol"]["S4"]["eligible_rank"] is None
+    assert not {"prior_holdings", "next_holdings", "exits"}.intersection(res)
+    for data in (res["universe"], res["top_picks"], res["by_symbol"]["S1"]):
+        assert not {"v4_action", "inv_vol_weight_pct", "swing_signal"}.intersection(data)
+    assert adm.predict_swing_v3_universe(day, top_n=1)["top_picks"].symbol.tolist() == ["S3"]
+    relaxed = adm.predict_swing_v3_universe(day, top_n=20, require_delivery_pct=False)
+    assert relaxed["top_picks"].symbol.tolist() == ["S3", "S1", "S2"]
 
 
 def test_all_nse_symbols_scored_while_non_tradable_gated_from_top_buy():

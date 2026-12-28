@@ -1,5 +1,4 @@
 """Swing portfolio and corporate action regressions. No Drive or network required."""
-import json
 from datetime import date
 
 import numpy as np
@@ -126,17 +125,40 @@ def test_ambiguous_ratios_block_selection_and_dividend_is_not_a_split():
         ("2026-12-24", "Dividend Rs 10 Per Share"))), x)
 
 
-def test_same_session_retry_uses_original_model_holdings_and_rejects_future(monkeypatch, tmp_path):
-    monkeypatch.setattr(adm, "CACHE_ROOT", tmp_path)
-    state = {"session_date": "2026-12-24", "prior_holdings": ["OLD"], "holdings": ["NEW"]}
-    monkeypatch.setattr(adm, "_drive_download", lambda _, path: path.write_text(json.dumps(state)))
-    assert adm._load_v4_holdings_from_drive("2026-12-24") == ["OLD"]
-    assert adm._load_v4_holdings_from_drive("2026-12-28") == ["NEW"]
-    with pytest.raises(ValueError, match="newer"):
-        adm._load_v4_holdings_from_drive("2026-12-23")
+@pytest.mark.parametrize("blocked", [False, True])
+def test_preopen_publishes_only_ranked_predictions(monkeypatch, tmp_path, blocked):
+    from unittest.mock import MagicMock
+    import swing_v3_1_preopen_scoring as preopen
+
+    raw = _quotes().assign(ca_review=blocked, prob_up_10d=0.57, pred_ret_5d_pct=1.25,
+                           pred_ret_10d_pct=2.0, close=120.0)
+    monkeypatch.setattr(adm, "_load_swing_v3_models", lambda: ({}, {}, {}))
+    monkeypatch.setattr(adm, "_recent_drive_pit_snapshots", lambda *a, **k: (_bars(), "2026-12-24"))
+    monkeypatch.setattr(ca, "fetch_all_nse_corporate_actions", lambda **kw: _actions(("2026-12-24", "Bonus 1:1")))
+    monkeypatch.setattr(adm, "_score_swing_v3_frame", lambda *a, **k: (raw.iloc[::-1], "2026-12-24"))
+    monkeypatch.setattr(adm, "_drive_download", lambda *a: pytest.fail("Unexpected holdings read"))
+    store = MagicMock()
+    monkeypatch.setattr(preopen, "GoogleDriveStore", lambda: store)
+    status = preopen.run_preopen_scoring(as_of_date=date(2026, 12, 28), output_dir=tmp_path)
+    assert status["selection_version"] == adm.SWING_SELECTION_VERSION
+    assert "exits" not in status
+    assert status["top_5_symbols"] == ([] if blocked else ["WEAK", "KEEP", "ENTRY", "TIE"])
+    assert {c.args[0].name for c in store.upload_or_update.call_args_list} == {
+        "LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet", "LIVE_TOP20_SWING_PICKS_LATEST.csv",
+        "LIVE_TOP20_SWING_PICKS_2026-12-24.csv", "LIVE_SWING_V3_1_STATUS.json",
+    }
+    picks = pd.read_csv(tmp_path / "LIVE_TOP20_SWING_PICKS_LATEST.csv")
+    universe = pd.read_parquet(tmp_path / "LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet")
+    assert not {"v4_action", "swing_signal", "inv_vol_weight_pct"}.intersection(picks.columns.union(universe.columns))
+    assert picks.symbol.tolist() == status["top_5_symbols"]
+    if not blocked:
+        assert picks.eligible_rank.tolist() == [1, 2, 3, 4]
+        assert picks.iloc[0].prob_beat_median_5d_pct == 47
+        assert picks.iloc[0].pred_excess_5d_pp == 1.25
+        assert picks.iloc[0].session_date == "2026-12-24"
 
 
-def test_legacy_cache_and_missing_action_feed_cannot_produce_buys(monkeypatch):
+def test_legacy_cache_and_missing_action_feed_cannot_publish_rankings(monkeypatch):
     adm._SWING_V3_UNIVERSE_CACHE.clear()
     monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (
         _quotes(), {"status": "READY", "session_date": "2026-12-24", "top_n": 20}))
