@@ -2120,19 +2120,22 @@ def _cached_beta_status() -> dict:
 
 @st.cache_data(ttl=900, show_spinner=False)
 def _cached_swing_v3_1_universe(refresh_rev: int, require_delivery_pct: bool = True) -> dict[str, Any]:
-    """Load and cache v3.1 5D/10D XGBoost swing predictions across tradable NSE stocks."""
+    """Cache portfolio-independent v4 swing rankings and per-symbol predictions."""
     _ = refresh_rev
     from all_nse_delivery_model import predict_swing_v3_universe
     return predict_swing_v3_universe(top_n=20, require_delivery_pct=require_delivery_pct)
 
 
 def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
-    """Render v3.1 5D/10D Dual-Head Swing Ensemble card + Top 20 inverse-vol picks."""
+    """Show the highest-ranked swing forecasts before the selected symbol's outlook."""
+    from swing_v3_1_preopen_scoring import swing_prediction_table
+
+    st.markdown("#### Top 20 swing delivery predictions")
     try:
         require_deliv = st.checkbox(
-            "Require delivery data for new and retained swing positions",
+            "Require delivery data for the ranking",
             value=True,
-            key=f"swing_v3_1_req_deliv_{selected_root}",
+            key="swing_v3_1_req_deliv",
         )
         res = _cached_swing_v3_1_universe(refresh_rev, require_delivery_pct=require_deliv)
     except Exception as exc:
@@ -2148,43 +2151,54 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     session_dt = res.get("session_date") or "—"
     eligible_n = int(res.get("eligible_count") or 0)
 
-    st.markdown(f"#### v4 Live Swing Portfolio (v3.1 XGBoost · Top-20 Inverse-Vol · As of {session_dt})")
-    st.caption("Model portfolio only. Actions compare with the prior model list. "
-               "Probabilities and moves refer to performance relative to the stock median.")
+    st.caption(
+        f"Data through {session_dt} · {eligible_n:,} eligible stocks · "
+        "Ranked by the v4 score (60% five-session score, 40% ten-session score). "
+        "Probabilities estimate the chance of beating the median stock return. "
+        "Excess is the forecast difference from that median in percentage points (pp). "
+        "A stock can beat the median and still lose value."
+    )
+    top_df = res.get("top_picks")
+    if isinstance(top_df, pd.DataFrame) and not top_df.empty:
+        table = swing_prediction_table(top_df, session_dt)
+        number = st.column_config.NumberColumn
+        st.dataframe(
+            table.drop(columns=["session_date", "fno_available"]),
+            width="stretch", hide_index=True, height=42 + 35 * len(table),
+            column_config={
+                "eligible_rank": number("Rank", width="small", pinned=True),
+                "symbol": st.column_config.TextColumn("Symbol", pinned=True),
+                "blend_score": number("Score", format="%.4f"),
+                "close": number("Close", format="₹%.2f"),
+                "prob_beat_median_5d_pct": number("5D beat median", format="%.2f%%"),
+                "pred_excess_5d_pp": number("5D excess (pp)", format="%+.2f"),
+                "prob_beat_median_10d_pct": number("10D beat median", format="%.2f%%"),
+                "pred_excess_10d_pp": number("10D excess (pp)", format="%+.2f"),
+                "sigma_daily_pct": number("Daily volatility", format="%.2f%%"),
+                "delivery_pct": number("Delivery", format="%.2f%%"),
+                "ca_last_ex_date": "Last adjustment",
+            },
+        )
+        st.download_button(
+            "Download swing predictions", table.to_csv(index=False).encode("utf-8"),
+            file_name=f"Swing_predictions_{session_dt}.csv", mime="text/csv",
+        )
+    else:
+        st.info("No stocks meet the eligibility filters for this session.")
+
     if sym_pred:
-        s1, s2, s3, s4, s5 = st.columns(5)
-        s1.metric("v4 Action", sym_pred.get("v4_action", sym_pred["swing_signal"]))
-        s2.metric("5D P(beat median) / Excess", f"{sym_pred['prob_up_5d']:.1%}", f"{sym_pred['pred_ret_5d_pct']:+.2f}%")
-        s3.metric("10D P(beat median) / Excess", f"{sym_pred['prob_up_10d']:.1%}", f"{sym_pred['pred_ret_10d_pct']:+.2f}%")
-        eligible_rank = sym_pred.get("eligible_rank")
-        s4.metric("Eligible rank", f"#{eligible_rank:,} / {eligible_n:,}" if eligible_rank else "Excluded")
-        s5.metric("Blend Score", f"{sym_pred['blend_score']:+.4f}")
+        s1, s2, s3, s4 = st.columns(4)
+        rank = sym_pred.get("eligible_rank")
+        s1.metric(f"{sym_key} · Eligible rank", f"#{rank:,} / {eligible_n:,}" if rank else "Excluded")
+        s2.metric("Blend score", f"{sym_pred['blend_score']:+.4f}")
+        s3.metric("5D P(beat median) / Excess", f"{sym_pred['prob_up_5d']:.2%}", f"{sym_pred['pred_ret_5d_pct']:+.2f} pp")
+        s4.metric("10D P(beat median) / Excess", f"{sym_pred['prob_up_10d']:.2%}", f"{sym_pred['pred_ret_10d_pct']:+.2f} pp")
         if sym_pred.get("ca_review"):
             st.warning("Excluded pending review of an unresolved corporate action.")
         elif sym_pred.get("ca_last_ex_date"):
             st.caption(f"Price and volume history adjusted for share changes through {sym_pred['ca_last_ex_date']}.")
-    else:
-        st.caption(f"{sym_key} is outside the tradable swing universe for {session_dt} (filtered by liquidity/circuit gate).")
-
-    top_df = res.get("top_picks")
-    if isinstance(top_df, pd.DataFrame) and not top_df.empty:
-        disp_cols = [
-            c for c in [
-                "eligible_rank", "symbol", "close", "v4_action", "inv_vol_weight_pct", "ca_last_ex_date",
-                "blend_score", "prob_up_5d", "pred_ret_5d_pct",
-                "prob_up_10d", "pred_ret_10d_pct", "sigma_daily_pct", "delivery_pct",
-            ] if c in top_df.columns
-        ]
-        with st.expander(f"Today's v4 Top-20 Inverse-Vol Active Book ({session_dt})", expanded=True):
-            st.dataframe(top_df[disp_cols].rename(columns={
-                "prob_up_5d": "5D P(beat median)", "prob_up_10d": "10D P(beat median)",
-                "pred_ret_5d_pct": "5D excess %", "pred_ret_10d_pct": "10D excess %",
-            }), width="stretch", hide_index=True)
-    else:
-        st.info("No eligible swing positions selected.")
-    exits = res.get("exits") or []
-    if exits:
-        st.warning(f"Model exits after eligibility, rank and probability checks — {', '.join(exits)}")
+    elif sym_key:
+        st.caption(f"No swing prediction for {sym_key} in the {session_dt} snapshot.")
 
 
 @st.cache_data(ttl=180, show_spinner=False)
@@ -3193,8 +3207,9 @@ if interface_mode == "Live Test":
     elif workspace == "Delivery · 7 sessions":
         @st.fragment(run_every=_live_refresh_every(300, poll_active), key="desk_delivery_7day")
         def _render_delivery_7day_panel():
+            _render_swing_v3_1_panel(selected_root, refresh_revision)
             if not selected_symbol:
-                st.stop()
+                return
 
             with st.spinner(f"Loading 7-session outlook for {selected_root}..."):
                 try:
@@ -3237,14 +3252,11 @@ if interface_mode == "Live Test":
                 for value in (ohlc_forecast.get("target_sessions", []) or [])
             ]
 
-            direction_signal = str(
-                delivery.get("prior_close_forecast_signal")
-                or delivery.get("signal")
-                or delivery.get("prediction_status")
-                or "UNAVAILABLE"
-            ).upper()
+            delivery_status = str(delivery.get("prediction_status") or "UNAVAILABLE").upper()
             p_up = pd.to_numeric(delivery.get("prior_close_probability_up", delivery.get("p")), errors="coerce")
             predicted_delivery_close = pd.to_numeric(delivery.get("predicted_price"), errors="coerce")
+            if delivery_status not in {"PASS", "IN_PROGRESS"}:
+                p_up = predicted_delivery_close = None
             overall_skill = pd.to_numeric(ohlc_forecast.get("overall_mean_mae_skill_vs_median"), errors="coerce")
             validation_status = str(ohlc_forecast.get("validation_status") or "NOT_EVALUATED")
 
@@ -3268,11 +3280,11 @@ if interface_mode == "Live Test":
 
             st.markdown(
                 f"""
-                <div class="terminal-card {'terminal-card-pos' if direction_signal == 'BUY' else ('terminal-card-neg' if direction_signal == 'SELL' else 'terminal-card-info')}" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.75rem;">
+                <div class="terminal-card terminal-card-info" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.75rem;">
                   <div>
                     <div class="terminal-label">{html.escape(selected_root)} · Delivery 7-Session Outlook</div>
                     <div style="display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;">
-                      {signal_pill_html(direction_signal)}
+                      <span class="pill pill-closed">Prior-close forecast · {html.escape(delivery_status.replace('_', ' ').title())}</span>
                       <span class="pill pill-closed">As of {html.escape(str(as_of or '—'))}</span>
                       <span class="terminal-sub">{html.escape(validation_status.replace('_', ' ').title())}</span>
                     </div>
@@ -3294,8 +3306,6 @@ if interface_mode == "Live Test":
                 delta=f"{d7_delta_pct:+.2f}%" if d7_delta_pct is not None else None,
             )
             m4.metric("Holdout MAE Skill", f"{float(overall_skill):+.1%}" if pd.notna(overall_skill) else "—")
-
-            _render_swing_v3_1_panel(selected_root, refresh_revision)
 
             if ohlc_forecast.get("active_session_target_omitted"):
                 st.caption(f"Live session ({ohlc_forecast['active_session_target_omitted']}) omitted; showing remaining forward sessions.")
@@ -4555,9 +4565,9 @@ for rec in live_records:
             sw = dlv.get("swing_v3_1") if isinstance(dlv, dict) else None
             if isinstance(sw, dict):
                 sw1, sw2, sw3, sw4 = st.columns(4)
-                sw1.metric("v3.1 Swing Signal", sw.get("swing_signal", "HOLD"))
-                sw2.metric("5D P(beat median) / Excess", f"{sw['prob_up_5d']:.1%}", f"{sw['pred_ret_5d_pct']:+.2f}%")
-                sw3.metric("10D P(beat median) / Excess", f"{sw['prob_up_10d']:.1%}", f"{sw['pred_ret_10d_pct']:+.2f}%")
+                sw1.metric("Swing blend score", f"{sw['blend_score']:+.4f}")
+                sw2.metric("5D P(beat median) / Excess", f"{sw['prob_up_5d']:.1%}", f"{sw['pred_ret_5d_pct']:+.2f} pp")
+                sw3.metric("10D P(beat median) / Excess", f"{sw['prob_up_10d']:.1%}", f"{sw['pred_ret_10d_pct']:+.2f} pp")
                 rank = sw.get("eligible_rank")
                 sw4.metric("Eligible rank", f"#{rank:,} / {sw['eligible_count']:,}" if rank else "Excluded")
             st.caption(

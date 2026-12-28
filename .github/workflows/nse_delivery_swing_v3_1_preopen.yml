@@ -11,7 +11,7 @@ on:
         required: false
         default: ""
       top_n:
-        description: "Top-K inverse-vol picks count"
+        description: "Maximum number of eligible swing predictions"
         required: false
         default: "20"
 

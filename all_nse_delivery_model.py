@@ -2014,8 +2014,7 @@ SWING_V3_1_10D_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/swing_10d_v3_1_xgb_gpu.joblib"
 SWING_V3_1_MANIFEST_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/SWING_V3_1_MANIFEST.json"
 SWING_V3_1_PRECOMPUTED_UNIVERSE_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet"
 SWING_V3_1_PRECOMPUTED_STATUS_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V3_1_STATUS.json"
-SWING_SELECTION_VERSION = "v4-eligible-actions-1"
-SWING_V4_HOLDINGS_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V4_HOLDINGS.json"
+SWING_SELECTION_VERSION = "v4-predictions-1"
 
 _SWING_V3_MODEL_CACHE: dict[str, Any] = {}
 _SWING_V3_UNIVERSE_CACHE: dict[str, Any] = {}
@@ -2142,8 +2141,6 @@ def _score_swing_v3_frame(
     b10: dict[str, Any],
     *,
     corporate_actions: pd.DataFrame | None = None,
-    top_n: int = 20,
-    require_delivery_pct: bool = True,
 ) -> tuple[pd.DataFrame, str | None]:
     """Score the latest session in a multi-day PIT frame using v3.1 5D & 10D bundles."""
     from delivery_swing_engine import SIGMA_DAILY_FLOOR, augment_swing_features
@@ -2188,6 +2185,9 @@ def _score_swing_v3_frame(
     r10 = b10["model"].predict_return(X10, sigma_daily=sig)
 
     today["symbol"] = today["symbol"].astype(str).str.strip().str.upper()
+    if corporate_actions is not None and "ca_review" not in today:
+        # A successful feed with no matching events leaves the input unchanged.
+        today["ca_review"] = False
     today["prob_up_5d"] = np.round(p5, 4)
     today["pred_ret_5d_pct"] = np.round(r5 * 100.0, 2)
     today["score_5d"] = 0.5 * logit(p5) + 0.5 * np.clip(z5, -4.0, 4.0)
@@ -2196,49 +2196,14 @@ def _score_swing_v3_frame(
     today["score_10d"] = 0.5 * logit(p10) + 0.5 * np.clip(z10, -4.0, 4.0)
     today["blend_score"] = np.round(0.60 * today["score_5d"] + 0.40 * today["score_10d"], 4)
     today["sigma_daily_pct"] = np.round(sig * 100.0, 2)
-    return _apply_swing_topk_selection(
-        today, top_n=top_n, require_delivery_pct=require_delivery_pct
-    ), str(latest_dt.date())
+    return today, str(latest_dt.date())
 
 
-def _load_v4_holdings_from_drive(session_date: str) -> list[str]:
-    """Use the same starting model portfolio on every retry of a session."""
-    local_dir = CACHE_ROOT / "swing_v3_1_gpu"
-    local_dir.mkdir(parents=True, exist_ok=True)
-    h_local = local_dir / "LIVE_SWING_V4_HOLDINGS.json"
-    try:
-        _drive_download(SWING_V4_HOLDINGS_REMOTE, h_local)
-    except FileNotFoundError:
-        return []
-    payload = json.loads(h_local.read_text(encoding="utf-8"))
-    saved = date.fromisoformat(payload["session_date"])
-    session = date.fromisoformat(session_date)
-    if saved > session:
-        raise ValueError("Swing portfolio is newer than the scoring session")
-    key = "prior_holdings" if saved == session and "prior_holdings" in payload else "holdings"
-    raw = payload[key]
-    if not isinstance(raw, list) or not all(isinstance(s, str) and s.strip() for s in raw):
-        raise ValueError("Invalid saved swing portfolio")
-    return [s.strip().upper() for s in raw]
-
-
-def apply_v4_stateful_hysteresis(
-    scored: pd.DataFrame,
-    *,
-    current_holdings: list[str] | tuple[str, ...] = (),
-    top_n: int = 20,
-    exit_rank_cap: int = 60,
-    require_delivery_pct: bool = True,
-) -> tuple[pd.DataFrame, list[str], list[str]]:
-    """Rank the eligible universe for both entry and retention. Keep NSE rank for display."""
-    from delivery_swing_engine import SIGMA_DAILY_FLOOR
-
-    if top_n < 1:
-        raise ValueError("top_n must be positive")
-    df = scored.copy()
-    held = {str(s).strip().upper() for s in current_holdings if str(s).strip()}
-    if df.empty:
-        return df, [], sorted(held)
+def _rank_swing_predictions(scored: pd.DataFrame, *, require_delivery_pct: bool = True) -> pd.DataFrame:
+    """Rank eligible forecasts by the 60/40 blend, independent of any portfolio."""
+    # Also accept the corporate-action-adjusted universe published before the
+    # switch to predictions. Its portfolio columns must never reach live users.
+    df = scored.drop(columns=["v4_action", "swing_signal", "inv_vol_weight_pct"], errors="ignore")
     df["symbol"] = df["symbol"].fillna("").astype(str).str.strip().str.upper()
     if df["symbol"].eq("").any() or df["symbol"].duplicated().any():
         raise ValueError("Each swing symbol must be nonempty and unique")
@@ -2246,7 +2211,6 @@ def apply_v4_stateful_hysteresis(
     df["rank"] = np.arange(1, len(df) + 1)
     df["rank_pct"] = df["rank"] / len(df)
 
-    # Do not let excluded names consume the Top-60 retention band.
     if "delivery_pct" in df:
         df["has_delivery_pct"] = np.isfinite(pd.to_numeric(df["delivery_pct"], errors="coerce"))
     elif "has_delivery_pct" not in df:
@@ -2254,6 +2218,11 @@ def apply_v4_stateful_hysteresis(
     prob = pd.to_numeric(df["prob_up_5d"], errors="coerce")
     sigma = pd.to_numeric(df["sigma_daily_pct"], errors="coerce")
     eligible = np.isfinite(df["blend_score"]) & prob.between(0, 1) & np.isfinite(sigma) & sigma.gt(0)
+    if "prob_up_10d" in df:
+        eligible &= pd.to_numeric(df["prob_up_10d"], errors="coerce").between(0, 1)
+    for col in ("pred_ret_5d_pct", "pred_ret_10d_pct"):
+        if col in df:
+            eligible &= np.isfinite(pd.to_numeric(df[col], errors="coerce"))
     if "is_tradable_swing" in df:
         eligible &= df["is_tradable_swing"].eq(True)
     if "adv20_inr" in df:
@@ -2264,6 +2233,29 @@ def apply_v4_stateful_hysteresis(
         eligible &= df["has_delivery_pct"].eq(True)
     eligible = eligible.fillna(False)
     df["eligible_rank"] = eligible.cumsum().where(eligible).astype("Int64")
+    return df
+
+
+def apply_v4_stateful_hysteresis(
+    scored: pd.DataFrame,
+    *,
+    current_holdings: list[str] | tuple[str, ...] = (),
+    top_n: int = 20,
+    exit_rank_cap: int = 60,
+    require_delivery_pct: bool = True,
+) -> tuple[pd.DataFrame, list[str], list[str]]:
+    """Simulate a portfolio for research only. Live predictions do not use this policy."""
+    from delivery_swing_engine import SIGMA_DAILY_FLOOR
+
+    if top_n < 1:
+        raise ValueError("top_n must be positive")
+    held = {str(s).strip().upper() for s in current_holdings if str(s).strip()}
+    if scored.empty:
+        return scored.copy(), [], sorted(held)
+    df = _rank_swing_predictions(scored, require_delivery_pct=require_delivery_pct)
+    eligible = df["eligible_rank"].notna()
+    prob = pd.to_numeric(df["prob_up_5d"], errors="coerce")
+    sigma = pd.to_numeric(df["sigma_daily_pct"], errors="coerce")
     within_band = df["eligible_rank"].le(max(top_n, exit_rank_cap)).fillna(False)
     prior = df["symbol"].isin(held)
     kept = df.index[prior & within_band & prob.ge(0.48)][:top_n]
@@ -2292,23 +2284,6 @@ def apply_v4_stateful_hysteresis(
     return df, df.loc[active, "symbol"].tolist(), exits
 
 
-def _apply_swing_topk_selection(
-    scored: pd.DataFrame,
-    *,
-    top_n: int = 20,
-    require_delivery_pct: bool = True,
-    current_holdings: list[str] | tuple[str, ...] = (),
-) -> pd.DataFrame:
-    df, _, _ = apply_v4_stateful_hysteresis(
-        scored,
-        current_holdings=current_holdings,
-        top_n=top_n,
-        exit_rank_cap=max(int(top_n) * 3, 60),
-        require_delivery_pct=require_delivery_pct,
-    )
-    return df
-
-
 def _load_precomputed_swing_v3_universe() -> tuple[pd.DataFrame, dict[str, Any]]:
     """Fast path: download pre-computed daily universe parquet published by the pre-open workflow."""
     local_dir = CACHE_ROOT / "swing_v3_1_gpu"
@@ -2332,7 +2307,7 @@ def predict_swing_v3_universe(
     require_delivery_pct: bool = True,
     prefer_precomputed: bool = True,
 ) -> dict[str, Any]:
-    """Return full scored v3.1 swing universe + Top-N inverse-vol picks (cached per session)."""
+    """Return all swing forecasts and the highest-ranked eligible predictions."""
     from market_session_guard import latest_completed_nse_session
     from nse_trading_calendar import previous_trading_day
     from nse_corporate_actions_layer import fetch_all_nse_corporate_actions
@@ -2341,7 +2316,9 @@ def predict_swing_v3_universe(
         previous_trading_day(as_of_date) if as_of_date is not None
         else latest_completed_nse_session(pd.Timestamp.now(tz="Asia/Kolkata").to_pydatetime())
     )
-    cache_key = f"{expected}:{int(top_n)}:{bool(require_delivery_pct)}"
+    if top_n < 1:
+        return {"status": "UNAVAILABLE", "reason": "top_n must be positive"}
+    cache_key = f"{SWING_SELECTION_VERSION}:{expected}:{int(top_n)}:{bool(require_delivery_pct)}"
     if prefer_precomputed and cache_key in _SWING_V3_UNIVERSE_CACHE:
         return _SWING_V3_UNIVERSE_CACHE[cache_key]
 
@@ -2350,31 +2327,17 @@ def predict_swing_v3_universe(
         scored_date = None
         latest_iso = None
         manifest: dict[str, Any] = {}
-        preserve_precomputed_v4 = False
-        prior_holdings = []
 
         if prefer_precomputed:
             try:
                 pre_df, status_meta = _load_precomputed_swing_v3_universe()
-                if (not pre_df.empty and "blend_score" in pre_df.columns
-                        and status_meta.get("status") == "READY"
+                if (not pre_df.empty and status_meta.get("status") == "READY"
                         and status_meta.get("session_date") == expected.isoformat()
-                        and status_meta.get("selection_version") == SWING_SELECTION_VERSION
-                        and "eligible_rank" in pre_df):
+                        and status_meta.get("selection_version") in (SWING_SELECTION_VERSION, "v4-eligible-actions-1")
+                        and {"blend_score", "is_tradable_swing", "ca_review"}.issubset(pre_df.columns)):
                     scored = pre_df
-                    scored_date = status_meta.get("session_date")
+                    scored_date = status_meta["session_date"]
                     manifest = status_meta
-                    status_top_n = status_meta.get("top_n")
-                    try:
-                        matching_top_n = status_top_n is not None and int(status_top_n) == int(top_n)
-                    except (TypeError, ValueError):
-                        matching_top_n = False
-                    required_cols = {"v4_action", "inv_vol_weight_pct", "rank", "swing_signal"}
-                    preserve_precomputed_v4 = bool(
-                        require_delivery_pct
-                        and matching_top_n
-                        and required_cols.issubset(scored.columns)
-                    )
             except Exception:
                 scored = pd.DataFrame()
 
@@ -2389,38 +2352,12 @@ def predict_swing_v3_universe(
             actions = fetch_all_nse_corporate_actions(start=dates.min().date(), end=expected)
             if actions.empty:
                 return {"status": "UNAVAILABLE", "reason": "Empty NSE corporate actions response"}
-            scored, scored_date = _score_swing_v3_frame(
-                recent_pit, b5, b10, top_n=top_n, require_delivery_pct=require_delivery_pct,
-                corporate_actions=actions,
-            )
-            preserve_precomputed_v4 = False
+            scored, scored_date = _score_swing_v3_frame(recent_pit, b5, b10, corporate_actions=actions)
         if scored.empty:
             return {"status": "UNAVAILABLE", "reason": "no_tradable_pit_rows"}
 
-        if preserve_precomputed_v4:
-            # Preserve the pre-open workflow's published actions, weights, and exits
-            # instead of re-running hysteresis against the already-updated holdings file.
-            scored = scored.sort_values("rank", ascending=True).reset_index(drop=True).copy()
-            scored["symbol"] = scored["symbol"].astype(str).str.strip().str.upper()
-            exit_syms = [
-                str(s).strip().upper()
-                for s in (manifest.get("exits") or [])
-                if str(s).strip()
-            ]
-            next_holdings = scored.loc[scored["inv_vol_weight_pct"].notna(), "symbol"].tolist()
-        else:
-            prior_holdings = _load_v4_holdings_from_drive(scored_date)
-            scored, next_holdings, exit_syms = apply_v4_stateful_hysteresis(
-                scored,
-                current_holdings=prior_holdings,
-                top_n=top_n,
-                exit_rank_cap=max(int(top_n) * 3, 60),
-                require_delivery_pct=require_delivery_pct,
-            )
-        top_df = scored[scored["inv_vol_weight_pct"].notna()].copy()
-        if (set(exit_syms) & set(next_holdings) or len(next_holdings) > top_n
-                or not top_df.v4_action.isin(["HOLD (KEEP)", "NEW BUY"]).all()):
-            raise ValueError("Inconsistent swing portfolio")
+        scored = _rank_swing_predictions(scored, require_delivery_pct=require_delivery_pct)
+        top_df = scored.loc[scored["eligible_rank"].notna()].head(top_n).copy()
         eligible_count = int(scored["eligible_rank"].notna().sum())
         tradable_count = int(scored["is_tradable_swing"].sum()) if "is_tradable_swing" in scored else eligible_count
         out = {
@@ -2432,11 +2369,8 @@ def predict_swing_v3_universe(
             "universe_count": len(scored),
             "eligible_count": eligible_count,
             "selection_version": SWING_SELECTION_VERSION,
-            "prior_holdings": prior_holdings,
             "universe": scored,
             "top_picks": top_df,
-            "next_holdings": next_holdings,
-            "exits": exit_syms,
             "by_symbol": {
                 row["symbol"]: {
                     "version": manifest.get("version", "v3.1_xgb_gpu"),
@@ -2447,17 +2381,12 @@ def predict_swing_v3_universe(
                     "ca_last_ex_date": str(row["ca_last_ex_date"])[:10] if pd.notna(row.get("ca_last_ex_date")) else None,
                     "ca_review": bool(row.get("ca_review", False)),
                     "tradable_count": tradable_count,
-                    "swing_signal": str(row["swing_signal"]),
-                    "v4_action": str(row.get("v4_action", "WATCH")),
                     "blend_score": float(row["blend_score"]),
                     "prob_up_5d": float(row["prob_up_5d"]),
                     "pred_ret_5d_pct": float(row["pred_ret_5d_pct"]),
                     "prob_up_10d": float(row["prob_up_10d"]),
                     "pred_ret_10d_pct": float(row["pred_ret_10d_pct"]),
                     "sigma_daily_pct": float(row["sigma_daily_pct"]),
-                    "inv_vol_weight_pct": (
-                        float(row["inv_vol_weight_pct"]) if pd.notna(row["inv_vol_weight_pct"]) else None
-                    ),
                 }
                 for _, row in scored.iterrows()
             },
