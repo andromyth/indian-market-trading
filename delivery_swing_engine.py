@@ -172,7 +172,9 @@ SWING_V5_DERIVED_FEATURES: list[str] = [
 ]
 
 
-def augment_swing_features(panel: pd.DataFrame) -> pd.DataFrame:
+def augment_swing_features(
+    panel: pd.DataFrame, *, corporate_actions: pd.DataFrame | None = None,
+) -> pd.DataFrame:
     """Add strictly causal, scale-free, smoothed-delivery & cross-sectional swing features."""
     if panel.empty:
         out = panel.copy()
@@ -180,6 +182,9 @@ def augment_swing_features(panel: pd.DataFrame) -> pd.DataFrame:
             out[col] = pd.Series(dtype=float)
         return out
 
+    if corporate_actions is not None:
+        from nse_corporate_actions_layer import adjust_swing_history
+        panel = adjust_swing_history(panel, corporate_actions)
     out = panel.copy()
     out["_swing_date"] = _date_key(out)
     sort_cols = ["symbol", "_swing_date"] if "symbol" in out.columns else ["_swing_date"]
@@ -192,6 +197,11 @@ def augment_swing_features(panel: pd.DataFrame) -> pd.DataFrame:
         out["atr14_pct"] = (atr14 / close.replace(0, np.nan)).replace([np.inf, -np.inf], np.nan)
     else:
         out["atr14_pct"] = _safe_numeric(out["atr14_pct"])
+
+    # Volatility and drawdown use a continuous series. The price/liquidity
+    # filters below still use the original quotes and traded value.
+    if "adj_close" in out:
+        close = _safe_numeric(out["adj_close"])
 
     # Volatility estimate sigma_daily (20d realized vol blended with ATR proxy, floored)
     if "sigma_daily" not in out.columns:
@@ -237,6 +247,9 @@ def augment_swing_features(panel: pd.DataFrame) -> pd.DataFrame:
 
     # Log 20-day ADV
     out = apply_liquidity_and_circuit_filter(out)
+    if "ca_review" in out:
+        out.loc[out.ca_review, "is_tradable_swing"] = False
+        out.loc[out.ca_review, "swing_filter_reason"] = "CORPORATE_ACTION_REVIEW"
     out["log_adv20"] = np.log(out["adv20_inr"].clip(lower=1.0))
 
     # Cross-sectional market breadth (% of universe above 20DMA / 50DMA per date)
@@ -365,6 +378,8 @@ def build_swing_targets(
     fwd_net = np.full(n, np.nan, dtype=float)
     target_ts = pd.Series(pd.NaT, index=out.index, dtype="datetime64[ns, UTC]")
     tb_label = np.full(n, np.nan, dtype=float)
+    session_number = pd.factorize(out["_swing_date"], sort=True)[0]
+    review = out["ca_review"].to_numpy(dtype=bool) if "ca_review" in out else None
 
     groups = out.groupby("symbol", sort=False, observed=True).indices if "symbol" in out.columns else {"_all": np.arange(n)}
     has_ts = "decision_timestamp" in out.columns
@@ -391,6 +406,12 @@ def build_swing_targets(
         for i in range(0, m - horizon - 1):
             entry_idx = i + 1
             exit_idx = i + 1 + horizon
+            # Missing symbol rows must not extend a five-session label, and an
+            # unresolved share change cannot count as a realized price move.
+            if session_number[idxs[exit_idx]] - session_number[idxs[i]] != horizon + 1:
+                continue
+            if review is not None and review[idxs[i:exit_idx + 1]].any():
+                continue
             if np.any(day_gaps[i:exit_idx] > max_gap_days):
                 continue
             entry_px = opens[entry_idx]

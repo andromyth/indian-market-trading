@@ -1038,6 +1038,7 @@ def run_swing_walkforward_regime_audit(
     panel: pd.DataFrame,
     *,
     horizon: int = 5,
+    corporate_actions: pd.DataFrame | None = None,
     n_folds: int = 5,
     round_trip_cost_bps: float = 30.0,
     use_triple_barrier: bool = False,
@@ -1066,9 +1067,9 @@ def run_swing_walkforward_regime_audit(
     eff_ranker = is_v5 if use_ranker is None else bool(use_ranker)
     eff_half_life = (365.0 if is_v5 else None) if recency_half_life_days is None else recency_half_life_days
 
-    aug = augment_swing_features(panel)
-    if "is_tradable_swing" in aug.columns and int(aug["is_tradable_swing"].sum()) >= 100:
-        aug = aug[aug["is_tradable_swing"]].copy()
+    aug = augment_swing_features(panel, corporate_actions=corporate_actions)
+    # Excluding future bars before labeling changes the entry and exit dates.
+    filter_decisions = int(aug["is_tradable_swing"].sum()) >= 100
     tag = f"swing_{horizon}d"
     import gc
 
@@ -1079,6 +1080,8 @@ def run_swing_walkforward_regime_audit(
         round_trip_cost_bps=round_trip_cost_bps,
         use_triple_barrier=use_triple_barrier,
     )
+    if filter_decisions:
+        labeled = labeled[labeled["is_tradable_swing"]].copy()
     del aug
     gc.collect()
     feat_pool = list(FEATURES_SWING_EXTENDED) + (list(SWING_V5_DERIVED_FEATURES) if eff_v5_feats else [])

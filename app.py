@@ -2130,7 +2130,7 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     """Render v3.1 5D/10D Dual-Head Swing Ensemble card + Top 20 inverse-vol picks."""
     try:
         require_deliv = st.checkbox(
-            "Exclude NaN delivery_pct (T2T/BE) from Top 20 BUY list",
+            "Require delivery data for new and retained swing positions",
             value=True,
             key=f"swing_v3_1_req_deliv_{selected_root}",
         )
@@ -2146,16 +2146,23 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     sym_key = str(selected_root).strip().upper().replace(".NS", "")
     sym_pred = (res.get("by_symbol") or {}).get(sym_key)
     session_dt = res.get("session_date") or "—"
-    tradable_n = int(res.get("tradable_count") or 0)
+    eligible_n = int(res.get("eligible_count") or 0)
 
     st.markdown(f"#### v4 Live Swing Portfolio (v3.1 XGBoost · Top-20 Inverse-Vol · As of {session_dt})")
+    st.caption("Model portfolio only. Actions compare with the prior model list. "
+               "Probabilities and moves refer to performance relative to the stock median.")
     if sym_pred:
         s1, s2, s3, s4, s5 = st.columns(5)
         s1.metric("v4 Action", sym_pred.get("v4_action", sym_pred["swing_signal"]))
-        s2.metric("5D P(up) / Move", f"{sym_pred['prob_up_5d']:.1%}", f"{sym_pred['pred_ret_5d_pct']:+.2f}%")
-        s3.metric("10D P(up) / Move", f"{sym_pred['prob_up_10d']:.1%}", f"{sym_pred['pred_ret_10d_pct']:+.2f}%")
-        s4.metric("NSE Rank", f"#{sym_pred['rank']:,} / {tradable_n:,}")
+        s2.metric("5D P(beat median) / Excess", f"{sym_pred['prob_up_5d']:.1%}", f"{sym_pred['pred_ret_5d_pct']:+.2f}%")
+        s3.metric("10D P(beat median) / Excess", f"{sym_pred['prob_up_10d']:.1%}", f"{sym_pred['pred_ret_10d_pct']:+.2f}%")
+        eligible_rank = sym_pred.get("eligible_rank")
+        s4.metric("Eligible rank", f"#{eligible_rank:,} / {eligible_n:,}" if eligible_rank else "Excluded")
         s5.metric("Blend Score", f"{sym_pred['blend_score']:+.4f}")
+        if sym_pred.get("ca_review"):
+            st.warning("Excluded pending review of an unresolved corporate action.")
+        elif sym_pred.get("ca_last_ex_date"):
+            st.caption(f"Price and volume history adjusted for share changes through {sym_pred['ca_last_ex_date']}.")
     else:
         st.caption(f"{sym_key} is outside the tradable swing universe for {session_dt} (filtered by liquidity/circuit gate).")
 
@@ -2163,16 +2170,21 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     if isinstance(top_df, pd.DataFrame) and not top_df.empty:
         disp_cols = [
             c for c in [
-                "rank", "symbol", "close", "v4_action", "inv_vol_weight_pct",
+                "eligible_rank", "symbol", "close", "v4_action", "inv_vol_weight_pct", "ca_last_ex_date",
                 "blend_score", "prob_up_5d", "pred_ret_5d_pct",
                 "prob_up_10d", "pred_ret_10d_pct", "sigma_daily_pct", "delivery_pct",
             ] if c in top_df.columns
         ]
         with st.expander(f"Today's v4 Top-20 Inverse-Vol Active Book ({session_dt})", expanded=True):
-            st.dataframe(top_df[disp_cols], width="stretch", hide_index=True)
-            exits = res.get("exits") or []
-            if exits:
-                st.warning(f"Rebalance Exits (dropped outside Top 60): {', '.join(exits)}")
+            st.dataframe(top_df[disp_cols].rename(columns={
+                "prob_up_5d": "5D P(beat median)", "prob_up_10d": "10D P(beat median)",
+                "pred_ret_5d_pct": "5D excess %", "pred_ret_10d_pct": "10D excess %",
+            }), width="stretch", hide_index=True)
+    else:
+        st.info("No eligible swing positions selected.")
+    exits = res.get("exits") or []
+    if exits:
+        st.warning(f"Model exits after eligibility, rank and probability checks — {', '.join(exits)}")
 
 
 @st.cache_data(ttl=180, show_spinner=False)
@@ -4544,9 +4556,10 @@ for rec in live_records:
             if isinstance(sw, dict):
                 sw1, sw2, sw3, sw4 = st.columns(4)
                 sw1.metric("v3.1 Swing Signal", sw.get("swing_signal", "HOLD"))
-                sw2.metric("5D P(up) / Move", f"{sw['prob_up_5d']:.1%}", f"{sw['pred_ret_5d_pct']:+.2f}%")
-                sw3.metric("10D P(up) / Move", f"{sw['prob_up_10d']:.1%}", f"{sw['pred_ret_10d_pct']:+.2f}%")
-                sw4.metric("v3.1 NSE Rank", f"#{sw['rank']:,} / {sw['tradable_count']:,}")
+                sw2.metric("5D P(beat median) / Excess", f"{sw['prob_up_5d']:.1%}", f"{sw['pred_ret_5d_pct']:+.2f}%")
+                sw3.metric("10D P(beat median) / Excess", f"{sw['prob_up_10d']:.1%}", f"{sw['pred_ret_10d_pct']:+.2f}%")
+                rank = sw.get("eligible_rank")
+                sw4.metric("Eligible rank", f"#{rank:,} / {sw['eligible_count']:,}" if rank else "Excluded")
             st.caption(
                 "LIVE ALL-NSE Delivery candidate · 59-feature point-in-time NSE contract · "
                 f"{int(dlv.get('trainable_symbol_count', 0)):,} trainable stocks from the "
