@@ -958,6 +958,109 @@ def _classify_market_regime(frame: pd.DataFrame) -> pd.Series:
     return pd.Series(regime, index=frame.index, dtype=object)
 
 
+def simulate_topk_hysteresis_portfolio(
+    oos: pd.DataFrame,
+    *,
+    ret_col: str,
+    horizon: int,
+    round_trip_cost_bps: float = DEFAULT_CNC_ROUND_TRIP_COST_BPS,
+    entry_top_quantile: float = 0.05,
+    exit_top_quantile: float = 0.25,
+    max_positions: int | None = None,
+    weighting: str = "inv_vol",
+    date_col: str = "_wf_date",
+    score_col: str = "swing_score",
+) -> dict[str, Any]:
+    """Simulate a non-overlapping Top-K hysteresis portfolio with optional cap & inverse-vol weighting."""
+    cost_rate = float(round_trip_cost_bps) / 10000.0
+    reb_dates = np.sort(oos[date_col].unique())[::max(1, int(horizon))]
+    held: set[str] = set()
+    period_net_returns: list[float] = []
+    period_alpha_returns: list[float] = []
+    turnovers: list[float] = []
+    pos_counts: list[int] = []
+
+    use_inv_vol = str(weighting).strip().lower() == "inv_vol" and ("sigma_daily" in oos.columns)
+
+    for dt in reb_dates:
+        day = oos[oos[date_col] == dt]
+        if day.empty or "symbol" not in day.columns:
+            continue
+        day = day.sort_values(score_col, ascending=False).reset_index(drop=True)
+        n_day = len(day)
+        k_enter = max(1, int(np.ceil(n_day * float(entry_top_quantile))))
+        if max_positions is not None:
+            k_enter = min(k_enter, max(1, int(max_positions)))
+        k_exit = max(k_enter, int(np.ceil(n_day * float(exit_top_quantile))))
+        if max_positions is not None:
+            k_exit = min(k_exit, max(k_enter, int(max_positions) * 3))
+
+        syms = day["symbol"].astype(str).tolist()
+        top_exit_syms = set(syms[:k_exit])
+        kept = [s for s in held if s in top_exit_syms]
+        new_book = list(kept)
+        for s in syms:
+            if len(new_book) >= k_enter:
+                break
+            if s not in new_book:
+                new_book.append(s)
+        new_set = set(new_book)
+        if not new_set:
+            continue
+
+        turnover = 1.0 if not held else float(len(new_set - held)) / max(1, len(new_set))
+        sub = day[day["symbol"].astype(str).isin(new_set)]
+        rets = sub[ret_col].to_numpy(dtype=float)
+        if use_inv_vol:
+            sig = np.clip(sub["sigma_daily"].to_numpy(dtype=float), SIGMA_DAILY_FLOOR, 0.15)
+            w = 1.0 / np.where(np.isfinite(sig) & (sig > 0), sig, 0.02)
+            w = w / np.sum(w)
+            gross = float(np.dot(w, rets))
+        else:
+            gross = float(np.mean(rets))
+
+        univ_ret = float(day[ret_col].mean())
+        net = gross - turnover * cost_rate
+        period_net_returns.append(net)
+        period_alpha_returns.append(net - univ_ret)
+        turnovers.append(turnover)
+        pos_counts.append(len(new_set))
+        held = new_set
+
+    ann_factor = 252.0 / float(max(1, int(horizon)))
+    if len(period_net_returns) >= 2:
+        pr_arr = np.asarray(period_net_returns, dtype=float)
+        al_arr = np.asarray(period_alpha_returns, dtype=float)
+        sharpe = float(np.mean(pr_arr) / max(float(np.std(pr_arr, ddof=1)), 1e-9) * np.sqrt(ann_factor))
+        alpha_sharpe = float(np.mean(al_arr) / max(float(np.std(al_arr, ddof=1)), 1e-9) * np.sqrt(ann_factor))
+        mean_net = float(np.mean(pr_arr))
+        mean_alpha = float(np.mean(al_arr))
+        eq = np.cumprod(1.0 + np.clip(pr_arr, -0.95, 5.0))
+        peak = np.maximum.accumulate(eq)
+        max_dd = float(np.min(eq / np.maximum(peak, 1e-12) - 1.0))
+        win_rate = float(np.mean(pr_arr > 0.0))
+    else:
+        sharpe = None
+        alpha_sharpe = None
+        mean_net = float(period_net_returns[0]) if period_net_returns else None
+        mean_alpha = float(period_alpha_returns[0]) if period_alpha_returns else None
+        max_dd = None
+        win_rate = float(period_net_returns[0] > 0.0) if period_net_returns else None
+
+    return {
+        "periods": len(period_net_returns),
+        "mean_positions": float(np.mean(pos_counts)) if pos_counts else None,
+        "weighting": "inv_vol" if use_inv_vol else "equal",
+        "mean_net_return_pct": mean_net * 100.0 if mean_net is not None else None,
+        "annualized_sharpe": sharpe,
+        "mean_alpha_net_return_pct": mean_alpha * 100.0 if mean_alpha is not None else None,
+        "alpha_annualized_sharpe": alpha_sharpe,
+        "max_drawdown_pct": max_dd * 100.0 if max_dd is not None else None,
+        "win_rate": win_rate,
+        "mean_turnover": float(np.mean(turnovers)) if turnovers else None,
+    }
+
+
 def run_purged_walkforward_cv(
     panel: pd.DataFrame,
     features: list[str],
@@ -966,8 +1069,10 @@ def run_purged_walkforward_cv(
     target_tag: str | None = None,
     n_folds: int = 5,
     round_trip_cost_bps: float = DEFAULT_CNC_ROUND_TRIP_COST_BPS,
-    entry_top_quantile: float = 0.15,
-    exit_top_quantile: float = 0.35,
+    entry_top_quantile: float = 0.05,
+    exit_top_quantile: float = 0.25,
+    max_positions: int | None = 30,
+    portfolio_weighting: str = "inv_vol",
     min_train_dates: int | None = None,
     random_state: int = 42,
     tree_backend: str = "auto",
@@ -1008,7 +1113,6 @@ def run_purged_walkforward_cv(
     fold_span = max(3, eval_pool // int(n_folds))
     fold_reports: list[dict[str, Any]] = []
     oos_frames: list[pd.DataFrame] = []
-    cost_rate = float(round_trip_cost_bps) / 10000.0
 
     for fold in range(int(n_folds)):
         val_start = min_train_dates + embargo + fold * fold_span
@@ -1054,6 +1158,7 @@ def run_purged_walkforward_cv(
         va_eval["prob_up"] = p_va
         va_eval["pred_return"] = r_hat
         va_eval["pred_z"] = z_hat
+        va_eval["sigma_daily"] = sig_va
         va_eval["swing_score"] = 0.5 * logit(p_va) + 0.5 * np.clip(z_hat, -4.0, 4.0)
         va_eval["regime"] = _classify_market_regime(va).values
         va_eval["fold"] = fold + 1
@@ -1102,46 +1207,35 @@ def run_purged_walkforward_cv(
     bss_all = float(1.0 - brier_all / brier_clim_all) if brier_clim_all > 1e-12 else 0.0
     ic_all = _daily_spearman_ic(oos, "swing_score", ret_col)
 
-    # Simulate non-overlapping Top-K hysteresis portfolio on OOS rebalance dates
-    reb_dates = np.sort(oos["_wf_date"].unique())[::horizon]
-    held: set[str] = set()
-    period_net_returns: list[float] = []
-    turnovers: list[float] = []
-    for dt in reb_dates:
-        day = oos[oos["_wf_date"] == dt].copy()
-        if day.empty or "symbol" not in day.columns:
-            continue
-        day = day.sort_values("swing_score", ascending=False).reset_index(drop=True)
-        n_day = len(day)
-        k_enter = max(1, int(np.ceil(n_day * entry_top_quantile)))
-        k_exit = max(k_enter, int(np.ceil(n_day * exit_top_quantile)))
-        top_exit_syms = set(day.iloc[:k_exit]["symbol"].astype(str))
-        kept = [s for s in held if s in top_exit_syms]
-        new_book = list(kept)
-        for s in day["symbol"].astype(str):
-            if len(new_book) >= k_enter:
-                break
-            if s not in new_book:
-                new_book.append(s)
-        new_set = set(new_book)
-        if not new_set:
-            continue
-        turnover = 1.0 if not held else float(len(new_set - held)) / max(1, len(new_set))
-        gross = float(day[day["symbol"].astype(str).isin(new_set)][ret_col].mean())
-        # Cost applies to turnover fraction of round-trip
-        net = gross - turnover * cost_rate
-        period_net_returns.append(net)
-        turnovers.append(turnover)
-        held = new_set
-
-    ann_factor = 252.0 / float(horizon)
-    if len(period_net_returns) >= 2:
-        pr_arr = np.asarray(period_net_returns, dtype=float)
-        sharpe = float(np.mean(pr_arr) / max(float(np.std(pr_arr, ddof=1)), 1e-9) * np.sqrt(ann_factor))
-        mean_net = float(np.mean(pr_arr))
-    else:
-        sharpe = None
-        mean_net = float(period_net_returns[0]) if period_net_returns else None
+    # Simulate primary Top-K hysteresis portfolio + standard concentration tiers on OOS predictions
+    primary_port = simulate_topk_hysteresis_portfolio(
+        oos,
+        ret_col=ret_col,
+        horizon=horizon,
+        round_trip_cost_bps=round_trip_cost_bps,
+        entry_top_quantile=entry_top_quantile,
+        exit_top_quantile=exit_top_quantile,
+        max_positions=max_positions,
+        weighting=portfolio_weighting,
+    )
+    portfolio_tiers = {
+        "top_20_inv_vol": simulate_topk_hysteresis_portfolio(
+            oos, ret_col=ret_col, horizon=horizon, round_trip_cost_bps=round_trip_cost_bps,
+            entry_top_quantile=0.05, exit_top_quantile=0.20, max_positions=20, weighting="inv_vol",
+        ),
+        "top_30_inv_vol": simulate_topk_hysteresis_portfolio(
+            oos, ret_col=ret_col, horizon=horizon, round_trip_cost_bps=round_trip_cost_bps,
+            entry_top_quantile=0.05, exit_top_quantile=0.25, max_positions=30, weighting="inv_vol",
+        ),
+        "top_5pct_inv_vol": simulate_topk_hysteresis_portfolio(
+            oos, ret_col=ret_col, horizon=horizon, round_trip_cost_bps=round_trip_cost_bps,
+            entry_top_quantile=0.05, exit_top_quantile=0.25, max_positions=None, weighting="inv_vol",
+        ),
+        "top_15pct_equal": simulate_topk_hysteresis_portfolio(
+            oos, ret_col=ret_col, horizon=horizon, round_trip_cost_bps=round_trip_cost_bps,
+            entry_top_quantile=0.15, exit_top_quantile=0.35, max_positions=None, weighting="equal",
+        ),
+    }
 
     # Regime breakdown
     regime_summary: dict[str, dict[str, Any]] = {}
@@ -1169,10 +1263,17 @@ def run_purged_walkforward_cv(
         "oos_brier_skill_score": bss_all,
         "oos_mean_spearman_ic": float(ic_all.mean()) if len(ic_all) else None,
         "oos_ic_nw_tstat": newey_west_tstat(ic_all, max_lag=horizon),
-        "topk_hysteresis_periods": len(period_net_returns),
-        "topk_hysteresis_mean_net_return_pct": mean_net * 100.0 if mean_net is not None else None,
-        "topk_hysteresis_annualized_sharpe": sharpe,
-        "topk_hysteresis_mean_turnover": float(np.mean(turnovers)) if turnovers else None,
+        "topk_hysteresis_periods": primary_port["periods"],
+        "topk_hysteresis_mean_positions": primary_port["mean_positions"],
+        "topk_hysteresis_weighting": primary_port["weighting"],
+        "topk_hysteresis_mean_net_return_pct": primary_port["mean_net_return_pct"],
+        "topk_hysteresis_annualized_sharpe": primary_port["annualized_sharpe"],
+        "topk_hysteresis_mean_alpha_net_return_pct": primary_port["mean_alpha_net_return_pct"],
+        "topk_hysteresis_alpha_annualized_sharpe": primary_port["alpha_annualized_sharpe"],
+        "topk_hysteresis_max_drawdown_pct": primary_port["max_drawdown_pct"],
+        "topk_hysteresis_win_rate": primary_port["win_rate"],
+        "topk_hysteresis_mean_turnover": primary_port["mean_turnover"],
+        "portfolio_tiers": portfolio_tiers,
         "regime_breakdown": regime_summary,
         "folds": fold_reports,
     }

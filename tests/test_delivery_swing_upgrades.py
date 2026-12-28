@@ -296,3 +296,25 @@ def test_v3_tree_backend_resolution_fallback_and_reporting(monkeypatch):
     )
     assert report["tree_backend"] == "hgb"
     assert all(f["tree_backend"] == "hgb" for f in report["folds"])
+def test_v4_concentrated_portfolio_tiers_inv_vol_and_alpha_sharpe():
+    panel = _synthetic_nse_panel(n_symbols=12, n_days=95, seed=99)
+    report = run_swing_walkforward_regime_audit(
+        panel,
+        horizon=5,
+        n_folds=3,
+        round_trip_cost_bps=30.0,
+        tree_backend="hgb",
+        entry_top_quantile=0.25,
+        exit_top_quantile=0.50,
+        max_positions=4,
+        portfolio_weighting="inv_vol",
+    )
+    assert report["topk_hysteresis_weighting"] == "inv_vol"
+    assert report["topk_hysteresis_mean_positions"] <= 4.0
+    assert "topk_hysteresis_alpha_annualized_sharpe" in report
+    assert "topk_hysteresis_max_drawdown_pct" in report
+    tiers = report["portfolio_tiers"]
+    for key in ("top_20_inv_vol", "top_30_inv_vol", "top_5pct_inv_vol", "top_15pct_equal"):
+        assert key in tiers
+        assert tiers[key]["periods"] >= 1
+        assert tiers[key]["mean_net_return_pct"] is not None
