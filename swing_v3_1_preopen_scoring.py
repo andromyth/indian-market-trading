@@ -31,6 +31,7 @@ UNIVERSE_COLUMNS = [
     "rank_pct",
     "symbol",
     "close",
+    "v4_action",
     "swing_signal",
     "inv_vol_weight_pct",
     "blend_score",
@@ -50,6 +51,7 @@ TOP_CSV_COLUMNS = [
     "rank",
     "symbol",
     "close",
+    "v4_action",
     "swing_signal",
     "inv_vol_weight_pct",
     "blend_score",
@@ -107,7 +109,18 @@ def run_preopen_scoring(
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "top_5_symbols": top_picks["symbol"].head(5).astype(str).tolist(),
     }
+    status["exits"] = res.get("exits", [])
     status_path.write_text(json.dumps(status, indent=2), encoding="utf-8")
+
+    holdings_path = output_dir / "LIVE_SWING_V4_HOLDINGS.json"
+    holdings_payload = {
+        "session_date": session_date,
+        "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "top_n": int(top_n),
+        "holdings": res.get("next_holdings", top_picks["symbol"].astype(str).tolist()),
+        "exits": res.get("exits", []),
+    }
+    holdings_path.write_text(json.dumps(holdings_payload, indent=2), encoding="utf-8")
 
     if upload:
         store = GoogleDriveStore()
@@ -116,6 +129,7 @@ def run_preopen_scoring(
             (top_latest_path, f"{SWING_V3_1_DRIVE_DIR}/{top_latest_path.name}", "text/csv"),
             (top_dated_path, f"{SWING_V3_1_DRIVE_DIR}/{top_dated_path.name}", "text/csv"),
             (status_path, f"{SWING_V3_1_DRIVE_DIR}/{status_path.name}", "application/json"),
+            (holdings_path, f"{SWING_V3_1_DRIVE_DIR}/{holdings_path.name}", "application/json"),
         ]
         for local_p, remote_p, mime in uploads:
             store.upload_or_update(local_p, remote_p, mime_type=mime)

@@ -99,3 +99,29 @@ def test_precomputed_selection_toggle_and_workflow_syntax():
     s_incl = adm._apply_swing_topk_selection(sample, top_n=2, require_delivery_pct=False)
     assert pd.notna(s_incl.loc[s_incl["symbol"] == "AAA", "inv_vol_weight_pct"].iloc[0])
     assert abs(s_incl["inv_vol_weight_pct"].dropna().sum() - 100.0) < 0.1
+def test_v4_stateful_hysteresis_keeps_in_band_and_exits_below_cap():
+    sample = pd.DataFrame({
+        "symbol": ["S1", "S2", "S3", "S4", "S5"],
+        "close": [100.0, 200.0, 300.0, 400.0, 500.0],
+        "blend_score": [0.40, 0.30, 0.20, 0.10, 0.01],
+        "prob_up_5d": [0.56, 0.54, 0.51, 0.50, 0.44],
+        "pred_ret_5d_pct": [1.5, 1.2, 0.8, 0.4, -0.5],
+        "prob_up_10d": [0.55, 0.53, 0.52, 0.49, 0.43],
+        "pred_ret_10d_pct": [2.0, 1.6, 1.1, 0.5, -0.8],
+        "sigma_daily_pct": [2.0, 1.5, 2.5, 2.0, 3.0],
+        "delivery_pct": [np.nan, 60.0, 55.0, 50.0, 45.0],
+    })
+    # S3 is held and inside exit_rank_cap=3 -> stays HOLD (KEEP)
+    # S5 is held and outside exit_rank_cap=3 -> EXIT
+    # S1 has delivery_pct=NaN -> skipped; S2 fills open slot as NEW BUY
+    out, next_h, exits = adm.apply_v4_stateful_hysteresis(
+        sample, current_holdings=["S3", "S5"], top_n=2, exit_rank_cap=3, require_delivery_pct=True
+    )
+    act = dict(zip(out["symbol"], out["v4_action"]))
+    assert act["S3"] == "HOLD (KEEP)"
+    assert act["S5"] == "EXIT"
+    assert act["S2"] == "NEW BUY"
+    assert act["S1"] != "NEW BUY"
+    assert set(next_h) == {"S2", "S3"}
+    assert exits == ["S5"]
+    assert abs(out["inv_vol_weight_pct"].dropna().sum() - 100.0) < 0.1

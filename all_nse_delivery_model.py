@@ -2014,6 +2014,7 @@ SWING_V3_1_10D_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/swing_10d_v3_1_xgb_gpu.joblib"
 SWING_V3_1_MANIFEST_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/SWING_V3_1_MANIFEST.json"
 SWING_V3_1_PRECOMPUTED_UNIVERSE_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet"
 SWING_V3_1_PRECOMPUTED_STATUS_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V3_1_STATUS.json"
+SWING_V4_HOLDINGS_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V4_HOLDINGS.json"
 
 _SWING_V3_MODEL_CACHE: dict[str, Any] = {}
 _SWING_V3_UNIVERSE_CACHE: dict[str, Any] = {}
@@ -2216,16 +2217,38 @@ def _score_swing_v3_frame(
     return today, str(latest_dt.date())
 
 
-def _apply_swing_topk_selection(
+def _load_v4_holdings_from_drive() -> list[str]:
+    """Load persisted v4 active holdings list from Google Drive (empty list if first run)."""
+    try:
+        local_dir = CACHE_ROOT / "swing_v3_1_gpu"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        h_local = local_dir / "LIVE_SWING_V4_HOLDINGS.json"
+        _drive_download(SWING_V4_HOLDINGS_REMOTE, h_local)
+        payload = json.loads(h_local.read_text(encoding="utf-8"))
+        raw = payload.get("holdings", []) if isinstance(payload, dict) else []
+        return [str(s).strip().upper() for s in raw if str(s).strip()]
+    except Exception:
+        return []
+
+
+def apply_v4_stateful_hysteresis(
     scored: pd.DataFrame,
     *,
+    current_holdings: list[str] | tuple[str, ...] = (),
     top_n: int = 20,
+    exit_rank_cap: int = 60,
     require_delivery_pct: bool = True,
-) -> pd.DataFrame:
-    """Apply Top-N inverse-vol weighting & BUY/HOLD/EXIT_OR_AVOID signals to a scored universe."""
+) -> tuple[pd.DataFrame, list[str], list[str]]:
+    """Apply v4 Top-N inverse-vol weighting + stateful holdings hysteresis.
+
+    - Held symbols with rank <= exit_rank_cap and prob_up_5d >= 0.48 stay 'HOLD (KEEP)'.
+    - Held symbols dropping outside the exit band are flagged 'EXIT'.
+    - Remaining slots up to top_n are filled by highest-ranked eligible names as 'NEW BUY'.
+    """
     from delivery_swing_engine import SIGMA_DAILY_FLOOR
 
     df = scored.sort_values("blend_score", ascending=False).reset_index(drop=True).copy()
+    df["symbol"] = df["symbol"].astype(str).str.strip().str.upper()
     df["rank"] = np.arange(1, len(df) + 1)
     df["rank_pct"] = df["rank"] / float(max(1, len(df)))
     if "has_delivery_pct" not in df.columns:
@@ -2234,20 +2257,92 @@ def _apply_swing_topk_selection(
             if "delivery_pct" in df.columns
             else True
         )
-    eligible_buy = df["has_delivery_pct"].astype(bool) if require_delivery_pct else pd.Series(True, index=df.index)
-    top_buy_idx = df[eligible_buy].head(max(1, int(top_n))).index
-    signals = np.full(len(df), "HOLD", dtype=object)
-    signals[df["rank_pct"].to_numpy() >= 0.75] = "EXIT_OR_AVOID"
-    signals[top_buy_idx] = np.where(df.loc[top_buy_idx, "prob_up_5d"].to_numpy() >= 0.51, "BUY", "HOLD")
-    df["swing_signal"] = signals
+
+    held_set = {str(s).strip().upper() for s in current_holdings if str(s).strip()}
+    exit_cap = max(int(top_n), int(exit_rank_cap))
+    eligible_mask = df["has_delivery_pct"].astype(bool) if require_delivery_pct else pd.Series(True, index=df.index)
+
+    kept_syms: list[str] = []
+    exit_syms: list[str] = []
+    for _, row in df.iterrows():
+        sym = row["symbol"]
+        if sym in held_set:
+            if int(row["rank"]) <= exit_cap and float(row["prob_up_5d"]) >= 0.48:
+                kept_syms.append(sym)
+            else:
+                exit_syms.append(sym)
+    # Any previously held symbol no longer in the tradable universe is also an EXIT
+    present_syms = set(df["symbol"].tolist())
+    for sym in sorted(held_set - present_syms):
+        exit_syms.append(sym)
+
+    new_buys: list[str] = []
+    active_set = set(kept_syms)
+    for idx, row in df.iterrows():
+        if len(active_set) >= int(top_n):
+            break
+        sym = row["symbol"]
+        if sym in active_set:
+            continue
+        if bool(eligible_mask.iloc[idx]):
+            new_buys.append(sym)
+            active_set.add(sym)
+
+    kept_set = set(kept_syms)
+    new_buy_set = set(new_buys)
+    exit_set = set(exit_syms)
+
+    v4_actions = []
+    swing_signals = []
+    for _, row in df.iterrows():
+        sym = row["symbol"]
+        if sym in new_buy_set:
+            v4_actions.append("NEW BUY")
+            swing_signals.append("BUY")
+        elif sym in kept_set:
+            v4_actions.append("HOLD (KEEP)")
+            swing_signals.append("HOLD")
+        elif sym in exit_set:
+            v4_actions.append("EXIT")
+            swing_signals.append("EXIT_OR_AVOID")
+        elif float(row["rank_pct"]) >= 0.75:
+            v4_actions.append("AVOID")
+            swing_signals.append("EXIT_OR_AVOID")
+        else:
+            v4_actions.append("WATCH")
+            swing_signals.append("HOLD")
+
+    df["v4_action"] = v4_actions
+    df["swing_signal"] = swing_signals
     df["inv_vol_weight_pct"] = np.nan
-    if len(top_buy_idx) > 0:
+
+    active_mask = df["symbol"].isin(active_set)
+    if active_mask.any():
         inv_w = 1.0 / np.clip(
-            pd.to_numeric(df.loc[top_buy_idx, "sigma_daily_pct"], errors="coerce").fillna(2.0).to_numpy(dtype=float) / 100.0,
+            pd.to_numeric(df.loc[active_mask, "sigma_daily_pct"], errors="coerce").fillna(2.0).to_numpy(dtype=float) / 100.0,
             SIGMA_DAILY_FLOOR,
             0.15,
         )
-        df.loc[top_buy_idx, "inv_vol_weight_pct"] = np.round(inv_w / inv_w.sum() * 100.0, 2)
+        df.loc[active_mask, "inv_vol_weight_pct"] = np.round(inv_w / inv_w.sum() * 100.0, 2)
+
+    next_holdings = df.loc[active_mask, "symbol"].tolist()
+    return df, next_holdings, exit_syms
+
+
+def _apply_swing_topk_selection(
+    scored: pd.DataFrame,
+    *,
+    top_n: int = 20,
+    require_delivery_pct: bool = True,
+    current_holdings: list[str] | tuple[str, ...] = (),
+) -> pd.DataFrame:
+    df, _, _ = apply_v4_stateful_hysteresis(
+        scored,
+        current_holdings=current_holdings,
+        top_n=top_n,
+        exit_rank_cap=max(int(top_n) * 3, 60),
+        require_delivery_pct=require_delivery_pct,
+    )
     return df
 
 
@@ -2287,13 +2382,12 @@ def predict_swing_v3_universe(
         latest_iso = None
         manifest: dict[str, Any] = {}
 
+        prior_holdings = _load_v4_holdings_from_drive()
         if prefer_precomputed:
             try:
                 pre_df, status_meta = _load_precomputed_swing_v3_universe()
                 if not pre_df.empty and "blend_score" in pre_df.columns:
-                    scored = _apply_swing_topk_selection(
-                        pre_df, top_n=top_n, require_delivery_pct=require_delivery_pct
-                    )
+                    scored = pre_df
                     scored_date = status_meta.get("session_date")
                     manifest = status_meta
             except Exception:
@@ -2307,6 +2401,14 @@ def predict_swing_v3_universe(
             )
         if scored.empty:
             return {"status": "UNAVAILABLE", "reason": "no_tradable_pit_rows"}
+
+        scored, next_holdings, exit_syms = apply_v4_stateful_hysteresis(
+            scored,
+            current_holdings=prior_holdings,
+            top_n=top_n,
+            exit_rank_cap=max(int(top_n) * 3, 60),
+            require_delivery_pct=require_delivery_pct,
+        )
         top_df = scored[scored["inv_vol_weight_pct"].notna()].head(int(top_n)).copy()
         out = {
             "status": "READY",
@@ -2316,6 +2418,8 @@ def predict_swing_v3_universe(
             "tradable_count": int(len(scored)),
             "universe": scored,
             "top_picks": top_df,
+            "next_holdings": next_holdings,
+            "exits": exit_syms,
             "by_symbol": {
                 row["symbol"]: {
                     "version": manifest.get("version", "v3.1_xgb_gpu"),
@@ -2323,6 +2427,7 @@ def predict_swing_v3_universe(
                     "rank": int(row["rank"]),
                     "tradable_count": int(len(scored)),
                     "swing_signal": str(row["swing_signal"]),
+                    "v4_action": str(row.get("v4_action", "WATCH")),
                     "blend_score": float(row["blend_score"]),
                     "prob_up_5d": float(row["prob_up_5d"]),
                     "pred_ret_5d_pct": float(row["pred_ret_5d_pct"]),

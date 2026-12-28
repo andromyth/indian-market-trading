@@ -2148,10 +2148,10 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     session_dt = res.get("session_date") or "—"
     tradable_n = int(res.get("tradable_count") or 0)
 
-    st.markdown(f"#### v3.1 Swing Ensemble (5D & 10D · XGBoost Dual-Head · As of {session_dt})")
+    st.markdown(f"#### v4 Live Swing Portfolio (v3.1 XGBoost · Top-20 Inverse-Vol · As of {session_dt})")
     if sym_pred:
         s1, s2, s3, s4, s5 = st.columns(5)
-        s1.metric("Swing Signal", sym_pred["swing_signal"])
+        s1.metric("v4 Action", sym_pred.get("v4_action", sym_pred["swing_signal"]))
         s2.metric("5D P(up) / Move", f"{sym_pred['prob_up_5d']:.1%}", f"{sym_pred['pred_ret_5d_pct']:+.2f}%")
         s3.metric("10D P(up) / Move", f"{sym_pred['prob_up_10d']:.1%}", f"{sym_pred['pred_ret_10d_pct']:+.2f}%")
         s4.metric("NSE Rank", f"#{sym_pred['rank']:,} / {tradable_n:,}")
@@ -2163,13 +2163,16 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     if isinstance(top_df, pd.DataFrame) and not top_df.empty:
         disp_cols = [
             c for c in [
-                "rank", "symbol", "close", "swing_signal", "inv_vol_weight_pct",
+                "rank", "symbol", "close", "v4_action", "inv_vol_weight_pct",
                 "blend_score", "prob_up_5d", "pred_ret_5d_pct",
                 "prob_up_10d", "pred_ret_10d_pct", "sigma_daily_pct", "delivery_pct",
             ] if c in top_df.columns
         ]
-        with st.expander(f"Today's Top 20 Inverse-Vol Swing Picks (v3.1 · {session_dt})", expanded=True):
+        with st.expander(f"Today's v4 Top-20 Inverse-Vol Active Book ({session_dt})", expanded=True):
             st.dataframe(top_df[disp_cols], width="stretch", hide_index=True)
+            exits = res.get("exits") or []
+            if exits:
+                st.warning(f"Rebalance Exits (dropped outside Top 60): {', '.join(exits)}")
 
 
 @st.cache_data(ttl=180, show_spinner=False)
