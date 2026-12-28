@@ -2081,7 +2081,7 @@ def _load_swing_v3_models() -> tuple[dict[str, Any], dict[str, Any], dict[str, A
 
 
 def _recent_drive_pit_snapshots(as_of_date: date, n_days: int = 30) -> tuple[pd.DataFrame, str | None]:
-    """Download and concatenate the most recent n_days DELIVERY_PIT_FEATURES_*.parquet files."""
+    """Load the newest Drive revision for each of the last n_days distinct PIT sessions."""
     cache_dir = CACHE_ROOT / "pit"
     cache_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -2096,39 +2096,31 @@ def _recent_drive_pit_snapshots(as_of_date: date, n_days: int = 30) -> tuple[pd.
         if not daily_folder:
             return pd.DataFrame(), None
 
-        items = []
-        page = None
-        while True:
-            resp = store.service.files().list(
-                q=f"'{daily_folder['id']}' in parents and name contains 'DELIVERY_PIT_FEATURES_' and trashed = false",
-                spaces="drive", fields="nextPageToken,files(id,name)", pageToken=page,
-                pageSize=1000, includeItemsFromAllDrives=True, supportsAllDrives=True,
-            ).execute()
-            items.extend(resp.get("files", []))
-            page = resp.get("nextPageToken")
-            if not page:
-                break
-
-        candidates = []
-        for item in items:
+        # Drive permits multiple files with the same name. Resolve revisions
+        # before slicing so repeats cannot displace a session from the window.
+        candidates: dict[date, tuple[str, str]] = {}
+        for item in store.list_folder(daily_folder["id"]):
             name = str(item.get("name", ""))
-            m = re.search(r"DELIVERY_PIT_FEATURES_(20\d{2}-\d{2}-\d{2})\.parquet$", name)
-            if not m:
+            m = re.fullmatch(r"DELIVERY_PIT_FEATURES_(20\d{2}-\d{2}-\d{2})\.parquet", name)
+            if not m or item.get("size") in (0, "0"):
                 continue
             try:
-                d = pd.Timestamp(m.group(1)).date()
-            except Exception:
+                d = date.fromisoformat(m.group(1))
+            except ValueError:
                 continue
-            if d <= as_of_date:
-                candidates.append((d, item["id"], name))
+            revision = (item.get("modifiedTime") or "", item["id"])
+            if d <= as_of_date and (d not in candidates or revision > candidates[d]):
+                candidates[d] = revision
 
         if not candidates:
             return pd.DataFrame(), None
 
-        selected = sorted(candidates, key=lambda x: x[0])[-max(1, int(n_days)):]
+        selected = sorted(candidates)[-max(1, int(n_days)):]
         frames = []
-        for d, file_id, name in selected:
-            local = cache_dir / name
+        for d in selected:
+            modified, file_id = candidates[d]
+            version = hashlib.sha256(f"{file_id}:{modified}".encode()).hexdigest()[:16]
+            local = cache_dir / f"DELIVERY_PIT_FEATURES_{d}_{version}.parquet"
             if not local.exists() or local.stat().st_size == 0:
                 request = store.service.files().get_media(fileId=file_id)
                 temp = local.with_suffix(".tmp")
@@ -2139,7 +2131,7 @@ def _recent_drive_pit_snapshots(as_of_date: date, n_days: int = 30) -> tuple[pd.
                         _, done = downloader.next_chunk()
                 temp.replace(local)
             frames.append(pd.read_parquet(local))
-        return pd.concat(frames, ignore_index=True), selected[-1][0].isoformat()
+        return pd.concat(frames, ignore_index=True), selected[-1].isoformat()
     except Exception:
         return pd.DataFrame(), None
 
