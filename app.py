@@ -2128,7 +2128,7 @@ def _cached_swing_v3_1_universe(refresh_rev: int, require_delivery_pct: bool = T
 
 def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     """Show the highest-ranked swing forecasts before the selected symbol's outlook."""
-    from swing_v3_1_preopen_scoring import swing_prediction_table
+    from swing_v3_1_preopen_scoring import DEFAULT_TRADE_INR, swing_prediction_table
 
     st.markdown("#### Top 20 swing delivery predictions")
     try:
@@ -2153,23 +2153,35 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
 
     st.caption(
         f"Data through {session_dt} · {eligible_n:,} eligible stocks · "
-        "Ranked by the v4 score (60% five-session score, 40% ten-session score). "
-        "Probabilities estimate the chance of beating the median stock return. "
-        "Excess is the forecast difference from that median in percentage points (pp). "
-        "A stock can beat the median and still lose value."
+        "v4 rank uses 60% of the five-session score and 40% of the ten-session score."
     )
     top_df = res.get("top_picks")
     if isinstance(top_df, pd.DataFrame) and not top_df.empty:
-        table = swing_prediction_table(top_df, session_dt)
+        amount = res.get("dhan_entry_inr") or DEFAULT_TRADE_INR
+        mode = "Relative ranking"
+        if res.get("outlook_status") in {"READY", "PARTIAL"}:
+            view, fees = st.columns([2, 1])
+            mode = view.radio("Forecast", ["5 sessions", "10 sessions", "Relative ranking"],
+                              horizontal=True, key="swing_outlook_view")
+            amount = fees.number_input(
+                "Dhan · Entry value per stock (₹)", min_value=1.0, value=float(amount),
+                step=500.0, format="%.2f", key="swing_dhan_entry",
+                help="Purchase turnover before charges. Changing it leaves all ranks and price estimates unchanged.",
+            )
+        else:
+            st.info("Absolute estimates unavailable. The next successful pre-open history update will refresh them.")
+        table = swing_prediction_table(top_df, session_dt, amount)
         number = st.column_config.NumberColumn
-        st.dataframe(
-            table.drop(columns=["session_date", "fno_available"]),
-            width="stretch", hide_index=True, height=42 + 35 * len(table),
-            column_config={
-                "eligible_rank": number("Rank", width="small", pinned=True),
-                "symbol": st.column_config.TextColumn("Symbol", pinned=True),
+        config = {
+            "eligible_rank": number("Rank", width="small", pinned=True),
+            "symbol": st.column_config.TextColumn("Symbol", pinned=True),
+            "close": number("Close", format="₹%.2f"),
+        }
+        if mode == "Relative ranking":
+            st.caption("Probability of beating the median stock return and forecast excess in "
+                       "percentage points (pp). A stock can beat the median and still lose value.")
+            config.update({
                 "blend_score": number("Score", format="%.4f"),
-                "close": number("Close", format="₹%.2f"),
                 "prob_beat_median_5d_pct": number("5D beat median", format="%.2f%%"),
                 "pred_excess_5d_pp": number("5D excess (pp)", format="%+.2f"),
                 "prob_beat_median_10d_pct": number("10D beat median", format="%.2f%%"),
@@ -2177,10 +2189,54 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
                 "sigma_daily_pct": number("Daily volatility", format="%.2f%%"),
                 "delivery_pct": number("Delivery", format="%.2f%%"),
                 "ca_last_ex_date": "Last adjustment",
-            },
-        )
+            })
+        else:
+            h = 5 if mode == "5 sessions" else 10
+            st.caption(
+                f"Next open to the open {h} sessions later · Dhan delivery on ₹{amount:,.2f} per stock. "
+                "P(profit) is the share of comparable trades profitable after fees. Blank cells mean insufficient data."
+            )
+            if h == 10:
+                st.caption(
+                    "10-session caution · Across NSE stocks on 24 dates in 2026, the average profit "
+                    "estimate at ₹10,000 was 45.6%. Only 41.8% finished positive. "
+                    "This check covered the wider market and cannot establish Top 20 accuracy."
+                )
+            config.update({
+                f"gross_return_{h}d_pct": number("Mean return", format="%+.2f%%"),
+                f"net_return_{h}d_pct": number("Mean net", format="%+.2f%%"),
+                f"prob_net_profit_{h}d_pct": number("P(profit)", format="%.1f%%"),
+                f"net_p10_{h}d_pct": number("Net downside (P10)", format="%+.2f%%"),
+                f"price_p10_{h}d": number("Price P10", format="₹%.2f"),
+                f"price_p50_{h}d": number("Median price", format="₹%.2f"),
+                f"price_p90_{h}d": number("Price P90", format="₹%.2f"),
+                f"mean_fees_inr_{h}d": number("Mean fees", format="₹%.2f"),
+                f"mean_pnl_inr_{h}d": number("Mean net P&L", format="₹%.2f"),
+                f"dates_{h}d": number("Sample dates", format="%d"),
+            })
+            st.caption(
+                "Prices include the overnight gap from the displayed close. P10–P90 spans the middle 80% "
+                "of historical scenarios. One in ten scenarios ended below the P10 net return. "
+                "Losses during the holding period can be larger."
+            )
+        st.dataframe(table[list(config)], column_config=config, width="stretch",
+                     hide_index=True, height=42 + 35 * len(table))
+        if mode != "Relative ranking":
+            with st.expander("How to interpret these estimates"):
+                st.write(
+                    "Each estimate uses 1,000 completed stock windows from the prior three years, "
+                    "matched on volatility, turnover and recent momentum across NSE equities. "
+                    "Windows overlap. These frequencies can overstate future profit chances, "
+                    "especially over ten sessions. They do not determine v4 rank."
+                )
+                st.write(
+                    "[Dhan NSE equity delivery rates](https://dhan.co/pricing/) as of 28 Dec 2026. "
+                    "One purchase and one later sale per stock, zero brokerage, taxes and exchange fees, "
+                    "plus ₹12.50 and GST for one demat debit. Estimates use the entered value without sizing shares. "
+                    "They exclude slippage, dividends and personal income tax. Future splits and bonuses can change price levels."
+                )
         st.download_button(
-            "Download swing predictions", table.to_csv(index=False).encode("utf-8"),
+            "Download both horizons and ranking", table.to_csv(index=False).encode("utf-8"),
             file_name=f"Swing_predictions_{session_dt}.csv", mime="text/csv",
         )
     else:

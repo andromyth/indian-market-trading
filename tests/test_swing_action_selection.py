@@ -139,8 +139,10 @@ def test_preopen_publishes_only_ranked_predictions(monkeypatch, tmp_path, blocke
     monkeypatch.setattr(adm, "_drive_download", lambda *a: pytest.fail("Unexpected holdings read"))
     store = MagicMock()
     monkeypatch.setattr(preopen, "GoogleDriveStore", lambda: store)
+    monkeypatch.setattr(preopen, "load_outlook_history", lambda *args: pd.DataFrame())
     status = preopen.run_preopen_scoring(as_of_date=date(2026, 12, 28), output_dir=tmp_path)
     assert status["selection_version"] == adm.SWING_SELECTION_VERSION
+    assert status["outlook_status"] == "UNAVAILABLE"
     assert "exits" not in status
     assert status["top_5_symbols"] == ([] if blocked else ["WEAK", "KEEP", "ENTRY", "TIE"])
     assert {c.args[0].name for c in store.upload_or_update.call_args_list} == {

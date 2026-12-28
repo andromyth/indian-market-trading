@@ -217,6 +217,9 @@ jobs:
           tests/test_live_accuracy_audit_inputs.py
           tests/test_strict_delivery_walkforward.py
           tests/test_delivery_production_refresh.py
+          tests/test_swing_absolute_forecast.py
+          tests/test_swing_action_selection.py
+          tests/test_delivery_swing_v3_1_serving.py
           tests/test_append_delivery_pit_snapshots_to_research_panel.py
           tests/test_delivery_factor_weightage.py
           tests/test_hf_historical_seed.py

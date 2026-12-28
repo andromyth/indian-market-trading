@@ -2369,6 +2369,8 @@ def predict_swing_v3_universe(
             "universe_count": len(scored),
             "eligible_count": eligible_count,
             "selection_version": SWING_SELECTION_VERSION,
+            "outlook_status": manifest.get("outlook_status", "UNAVAILABLE"),
+            "dhan_entry_inr": manifest.get("dhan_entry_inr"),
             "universe": scored,
             "top_picks": top_df,
             "by_symbol": {
@@ -2391,7 +2393,8 @@ def predict_swing_v3_universe(
                 for _, row in scored.iterrows()
             },
         }
-        if prefer_precomputed:
+        # Let Streamlit retry after the same day's pre-open history job finishes.
+        if prefer_precomputed and out["outlook_status"] == "READY":
             _SWING_V3_UNIVERSE_CACHE[cache_key] = out
         return out
     except Exception as exc:

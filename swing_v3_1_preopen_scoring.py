@@ -4,7 +4,8 @@
 Runs after the morning PIT snapshot refresh and before the 09:15 IST NSE open:
 1. Loads the saved v3.1 5D & 10D dual-head XGBoost bundles from Google Drive.
 2. Adjusts up to 60 sessions for NSE actions, then scores the latest 30 sessions.
-3. Publishes LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet, LIVE_TOP20_SWING_PICKS_LATEST.csv,
+3. Estimates absolute outcomes independently from the cash and corporate action archives.
+4. Publishes LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet, LIVE_TOP20_SWING_PICKS_LATEST.csv,
    dated LIVE_TOP20_SWING_PICKS_<session_date>.csv, and LIVE_SWING_V3_1_STATUS.json
    to Google Drive so Streamlit renders the pre-open rankings.
 """
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -23,6 +25,9 @@ from all_nse_delivery_model import (
     predict_swing_v3_universe,
 )
 from persistent_store import GoogleDriveStore
+from swing_absolute_forecast import (
+    DEFAULT_TRADE_INR, HORIZONS, MODEL_VERSION, attach_outlooks, forecast_columns, load_outlook_history,
+)
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -48,10 +53,13 @@ UNIVERSE_COLUMNS = [
     "ca_review",
     "ca_split_bonus_factor",
     "fno_available",
+    "outlook_date",
+    *[f"{col}_{h}d" for h in HORIZONS for col in ("dates", "price_p10", "price_p50", "price_p90", "returns")],
 ]
 
 
-def swing_prediction_table(top_picks: pd.DataFrame, session_date: str) -> pd.DataFrame:
+def swing_prediction_table(top_picks: pd.DataFrame, session_date: str,
+                           trade_inr: float = DEFAULT_TRADE_INR) -> pd.DataFrame:
     """Use the same rank and units in Streamlit and the published CSV."""
     table = top_picks.reindex(columns=[
         "eligible_rank", "symbol", "blend_score", "close",
@@ -61,6 +69,7 @@ def swing_prediction_table(top_picks: pd.DataFrame, session_date: str) -> pd.Dat
     for col in ("prob_up_5d", "prob_up_10d"):
         table[col] = (table[col] * 100).round(2)
     table["session_date"] = session_date
+    table = pd.concat([table, forecast_columns(top_picks, session_date, trade_inr)], axis=1)
     return table.rename(columns={
         "prob_up_5d": "prob_beat_median_5d_pct", "pred_ret_5d_pct": "pred_excess_5d_pp",
         "prob_up_10d": "prob_beat_median_10d_pct", "pred_ret_10d_pct": "pred_excess_10d_pp",
@@ -73,7 +82,10 @@ def run_preopen_scoring(
     top_n: int = 20,
     output_dir: Path = Path("/tmp/swing_v3_1_preopen"),
     upload: bool = True,
+    trade_inr: float = DEFAULT_TRADE_INR,
 ) -> dict:
+    if not math.isfinite(trade_inr) or trade_inr < 1:
+        raise ValueError("Trade value must be at least one rupee")
     ref_date = as_of_date or datetime.now(IST).date()
     res = predict_swing_v3_universe(
         as_of_date=ref_date,
@@ -88,9 +100,25 @@ def run_preopen_scoring(
     top_picks: pd.DataFrame = res["top_picks"]
     session_date = str(res["session_date"])
 
+    outlook_status = "UNAVAILABLE"
+    if not top_picks.empty:
+        # A failed history fetch must not suppress the separate v4 ranking.
+        try:
+            session = date.fromisoformat(session_date)
+            history = load_outlook_history(GoogleDriveStore(), session)
+            universe = attach_outlooks(universe, top_picks, history, session, top_n)
+            top_picks = universe.loc[universe.eligible_rank.le(top_n)].copy()
+        except Exception as exc:
+            print(f"::warning::Absolute swing estimates unavailable ({type(exc).__name__})")
+
     output_dir.mkdir(parents=True, exist_ok=True)
     univ_cols = [c for c in UNIVERSE_COLUMNS if c in universe.columns]
-    predictions = swing_prediction_table(top_picks, session_date)
+    predictions = swing_prediction_table(top_picks, session_date, trade_inr)
+    available = predictions[[f"prob_net_profit_{h}d_pct" for h in HORIZONS]].notna()
+    if available.any().any():
+        outlook_status = "READY" if available.all().all() else "PARTIAL"
+    if outlook_status != "READY":
+        print(f"::warning::Absolute swing coverage {outlook_status} for {session_date}")
 
     univ_path = output_dir / "LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet"
     top_latest_path = output_dir / "LIVE_TOP20_SWING_PICKS_LATEST.csv"
@@ -111,6 +139,9 @@ def run_preopen_scoring(
         "session_date": session_date,
         "tradable_count": int(res.get("tradable_count", len(universe))),
         "top_n": int(top_n),
+        "outlook_version": MODEL_VERSION,
+        "outlook_status": outlook_status,
+        "dhan_entry_inr": trade_inr,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "top_5_symbols": top_picks["symbol"].head(5).astype(str).tolist(),
     }
@@ -136,10 +167,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Daily pre-open v3.1 Swing Ensemble scoring & Drive upload")
     parser.add_argument("--as-of-date", default="", help="Optional YYYY-MM-DD override")
     parser.add_argument("--top-n", type=int, default=20, help="Maximum number of eligible swing predictions")
+    parser.add_argument("--trade-inr", type=float, default=DEFAULT_TRADE_INR, help="Illustrative Dhan entry turnover per stock in INR")
     parser.add_argument("--no-upload", action="store_true", help="Skip Google Drive upload (dry run)")
     args = parser.parse_args()
     ref = date.fromisoformat(args.as_of_date.strip()) if args.as_of_date.strip() else None
-    run_preopen_scoring(as_of_date=ref, top_n=args.top_n, upload=not args.no_upload)
+    run_preopen_scoring(as_of_date=ref, top_n=args.top_n, upload=not args.no_upload, trade_inr=args.trade_inr)
     return 0
 
 

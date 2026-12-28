@@ -14,6 +14,10 @@ on:
         description: "Maximum number of eligible swing predictions"
         required: false
         default: "20"
+      trade_inr:
+        description: "Dhan illustrative entry value per stock in INR"
+        required: false
+        default: "10000"
 
 concurrency:
   group: nse-delivery-swing-v3-1-preopen
@@ -82,8 +86,11 @@ jobs:
 
       - name: Score v3.1 5D & 10D Swing Ensemble and publish to Drive
         if: steps.session.outputs.run_scoring == 'true'
+        env:
+          DHAN_TRADE_INR: ${{ inputs.trade_inr || '10000' }}
         run: |
           set -euo pipefail
           python -u swing_v3_1_preopen_scoring.py \
             --as-of-date "${{ steps.session.outputs.as_of_date }}" \
+            --trade-inr "$DHAN_TRADE_INR" \
             --top-n "${{ inputs.top_n || '20' }}"
