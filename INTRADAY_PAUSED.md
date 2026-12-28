@@ -35,6 +35,7 @@ Paused with original `schedule:` (and `workflow_run:`) commented out inline:
 - `.github/workflows/same_day_gap_backfill.yml`
 - `.github/workflows/session_prediction_dispatcher.yml`
 - `.github/workflows/sync_nifty_5m_context.yml`
+- Validation step inside `.github/workflows/nse_delivery_production_cycle.yml` (`Validate matured 30-minute Intraday predictions against target bars`, commit `28c1ee4`)
 
 ## What remains active (no Cloud Run intraday cost)
 Delivery, swing, EOD, F&O, news, OAuth sync, and Stage 2/3 Drive-only pipelines remain active on their existing schedules.
@@ -45,14 +46,15 @@ Delivery, swing, EOD, F&O, news, OAuth sync, and Stage 2/3 Drive-only pipelines 
    gcloud artifacts repositories create cloud-run-source-deploy \
      --project=indian-market-trading --location=asia-south1 --repository-format=docker
    ```
-   Set a cleanup policy immediately so images don't accumulate (e.g., keep 1–2 latest versions per package).
+   Set a cleanup policy immediately so images don't accumulate (e.g., keep 1–2 latest versions per package; previously reached 60.66 GB / 216 images).
 2. **Redeploy Cloud Run worker & jobs** from the existing GitHub Actions deploy workflows:
-   - `deploy_intraday_worker_recovery.yml` (worker service) — keep `--min=0 --cpu-throttling` to stay cheap!
-   - `deploy_snapshot_backfill_job.yml`, `deploy_backfill_job.yml`, `deploy_intraday_5m_backtest_job.yml` (manual dispatch).
-3. **Uncomment `schedule:`** blocks in the paused workflows above (and restore `47f95e1` if you want nightly backtest/retrain).
-4. **Resume Stage 1 Scheduler** (or re-run `activate_intraday_cloud_scheduler.yml` if you want in-session ticks):
+   - `deploy_intraday_worker_recovery.yml` (worker service) — **keep `--min=0 --cpu-throttling`** (always-on `minScale: 1` with CPU always allocated was `₹10,475/month` gross in Dec 2026!).
+   - `deploy_snapshot_backfill_job.yml`, `deploy_backfill_job.yml`, `deploy_intraday_5m_backtest_job.yml` (manual dispatch — only deploy the ones you need).
+3. **Uncomment `schedule:`** blocks in the paused workflows above (and the intraday validation step in `nse_delivery_production_cycle.yml`). Restore commit `47f95e1` if you want nightly backtest/retrain back.
+4. **Resume Stage 1 Scheduler** (or re-run `activate_intraday_cloud_scheduler.yml` only if you want in-session ticks; keeping >3 Scheduler jobs costs ~\$0.10/job/month):
    ```bash
    gcloud scheduler jobs resume gh-actions-daily-pipeline-stage1 \
      --project=indian-market-trading --location=asia-south1
    ```
-5. **Keep Secret Manager within free quota**: periodically destroy old versions after rotating `google-oauth-token-json`.
+5. **Keep Secret Manager within free quota**: periodically destroy old versions after rotating `google-oauth-token-json` so total enabled versions stay ≤ 6.
+6. **Set a Cloud Billing Budget alert** (e.g. ₹100 / ₹500) at `https://console.cloud.google.com/billing/01AE27-32DA76-F62C23/budgets` before re-enabling intraday.
