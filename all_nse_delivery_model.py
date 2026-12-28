@@ -2014,6 +2014,7 @@ SWING_V3_1_10D_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/swing_10d_v3_1_xgb_gpu.joblib"
 SWING_V3_1_MANIFEST_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/SWING_V3_1_MANIFEST.json"
 SWING_V3_1_PRECOMPUTED_UNIVERSE_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet"
 SWING_V3_1_PRECOMPUTED_STATUS_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V3_1_STATUS.json"
+SWING_SELECTION_VERSION = "v4-eligible-actions-1"
 SWING_V4_HOLDINGS_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V4_HOLDINGS.json"
 
 _SWING_V3_MODEL_CACHE: dict[str, Any] = {}
@@ -2095,17 +2096,21 @@ def _recent_drive_pit_snapshots(as_of_date: date, n_days: int = 30) -> tuple[pd.
         if not daily_folder:
             return pd.DataFrame(), None
 
-        resp = store.service.files().list(
-            q=f"'{daily_folder['id']}' in parents and name contains 'DELIVERY_PIT_FEATURES_' and trashed = false",
-            spaces="drive",
-            fields="files(id,name)",
-            pageSize=200,
-            includeItemsFromAllDrives=True,
-            supportsAllDrives=True,
-        ).execute()
+        items = []
+        page = None
+        while True:
+            resp = store.service.files().list(
+                q=f"'{daily_folder['id']}' in parents and name contains 'DELIVERY_PIT_FEATURES_' and trashed = false",
+                spaces="drive", fields="nextPageToken,files(id,name)", pageToken=page,
+                pageSize=1000, includeItemsFromAllDrives=True, supportsAllDrives=True,
+            ).execute()
+            items.extend(resp.get("files", []))
+            page = resp.get("nextPageToken")
+            if not page:
+                break
 
         candidates = []
-        for item in resp.get("files", []):
+        for item in items:
             name = str(item.get("name", ""))
             m = re.search(r"DELIVERY_PIT_FEATURES_(20\d{2}-\d{2}-\d{2})\.parquet$", name)
             if not m:
@@ -2144,6 +2149,7 @@ def _score_swing_v3_frame(
     b5: dict[str, Any],
     b10: dict[str, Any],
     *,
+    corporate_actions: pd.DataFrame | None = None,
     top_n: int = 20,
     require_delivery_pct: bool = True,
 ) -> tuple[pd.DataFrame, str | None]:
@@ -2154,6 +2160,13 @@ def _score_swing_v3_frame(
     if recent_pit.empty:
         return pd.DataFrame(), None
 
+    if corporate_actions is not None:
+        from nse_corporate_actions_layer import adjust_swing_history
+        recent_pit = adjust_swing_history(recent_pit, corporate_actions)
+        # Warm up the 48-day return and 50-day moving average before
+        # retaining the deployed model's 30-session EMA window.
+        recent_dates = pd.to_datetime(recent_pit["date"]).dt.normalize()
+        recent_pit = recent_pit[recent_dates.isin(sorted(recent_dates.unique())[-30:])]
     aug = augment_swing_features(recent_pit)
     dcol = "date" if "date" in aug.columns else "decision_timestamp"
     aug["_dt"] = pd.to_datetime(aug[dcol], errors="coerce").dt.normalize()
@@ -2191,44 +2204,30 @@ def _score_swing_v3_frame(
     today["score_10d"] = 0.5 * logit(p10) + 0.5 * np.clip(z10, -4.0, 4.0)
     today["blend_score"] = np.round(0.60 * today["score_5d"] + 0.40 * today["score_10d"], 4)
     today["sigma_daily_pct"] = np.round(sig * 100.0, 2)
-    today["has_delivery_pct"] = (
-        pd.to_numeric(today["delivery_pct"], errors="coerce").notna()
-        if "delivery_pct" in today.columns
-        else True
-    )
-
-    today = today.sort_values("blend_score", ascending=False).reset_index(drop=True)
-    today["rank"] = np.arange(1, len(today) + 1)
-    today["rank_pct"] = today["rank"] / float(max(1, len(today)))
-
-    eligible_buy = today["has_delivery_pct"] if require_delivery_pct else pd.Series(True, index=today.index)
-    top_buy_idx = today[eligible_buy].head(max(1, int(top_n))).index
-    signals = np.full(len(today), "HOLD", dtype=object)
-    signals[today["rank_pct"].to_numpy() >= 0.75] = "EXIT_OR_AVOID"
-    signals[top_buy_idx] = np.where(today.loc[top_buy_idx, "prob_up_5d"].to_numpy() >= 0.51, "BUY", "HOLD")
-    today["swing_signal"] = signals
-
-    # Inverse-vol weights normalized across the Top-N BUY candidates
-    today["inv_vol_weight_pct"] = np.nan
-    if len(top_buy_idx) > 0:
-        inv_w = 1.0 / np.clip(today.loc[top_buy_idx, "sigma_daily_pct"].to_numpy(dtype=float) / 100.0, SIGMA_DAILY_FLOOR, 0.15)
-        today.loc[top_buy_idx, "inv_vol_weight_pct"] = np.round(inv_w / inv_w.sum() * 100.0, 2)
-
-    return today, str(latest_dt.date())
+    return _apply_swing_topk_selection(
+        today, top_n=top_n, require_delivery_pct=require_delivery_pct
+    ), str(latest_dt.date())
 
 
-def _load_v4_holdings_from_drive() -> list[str]:
-    """Load persisted v4 active holdings list from Google Drive (empty list if first run)."""
+def _load_v4_holdings_from_drive(session_date: str) -> list[str]:
+    """Use the same starting model portfolio on every retry of a session."""
+    local_dir = CACHE_ROOT / "swing_v3_1_gpu"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    h_local = local_dir / "LIVE_SWING_V4_HOLDINGS.json"
     try:
-        local_dir = CACHE_ROOT / "swing_v3_1_gpu"
-        local_dir.mkdir(parents=True, exist_ok=True)
-        h_local = local_dir / "LIVE_SWING_V4_HOLDINGS.json"
         _drive_download(SWING_V4_HOLDINGS_REMOTE, h_local)
-        payload = json.loads(h_local.read_text(encoding="utf-8"))
-        raw = payload.get("holdings", []) if isinstance(payload, dict) else []
-        return [str(s).strip().upper() for s in raw if str(s).strip()]
-    except Exception:
+    except FileNotFoundError:
         return []
+    payload = json.loads(h_local.read_text(encoding="utf-8"))
+    saved = date.fromisoformat(payload["session_date"])
+    session = date.fromisoformat(session_date)
+    if saved > session:
+        raise ValueError("Swing portfolio is newer than the scoring session")
+    key = "prior_holdings" if saved == session and "prior_holdings" in payload else "holdings"
+    raw = payload[key]
+    if not isinstance(raw, list) or not all(isinstance(s, str) and s.strip() for s in raw):
+        raise ValueError("Invalid saved swing portfolio")
+    return [s.strip().upper() for s in raw]
 
 
 def apply_v4_stateful_hysteresis(
@@ -2239,103 +2238,66 @@ def apply_v4_stateful_hysteresis(
     exit_rank_cap: int = 60,
     require_delivery_pct: bool = True,
 ) -> tuple[pd.DataFrame, list[str], list[str]]:
-    """Apply v4 Top-N inverse-vol weighting + stateful holdings hysteresis.
-
-    - Held symbols with rank <= exit_rank_cap and prob_up_5d >= 0.48 stay 'HOLD (KEEP)'.
-    - Held symbols dropping outside the exit band are flagged 'EXIT'.
-    - Remaining slots up to top_n are filled by highest-ranked eligible names as 'NEW BUY'.
-    """
+    """Rank the eligible universe for both entry and retention. Keep NSE rank for display."""
     from delivery_swing_engine import SIGMA_DAILY_FLOOR
 
-    df = scored.sort_values("blend_score", ascending=False).reset_index(drop=True).copy()
-    df["symbol"] = df["symbol"].astype(str).str.strip().str.upper()
+    if top_n < 1:
+        raise ValueError("top_n must be positive")
+    df = scored.copy()
+    held = {str(s).strip().upper() for s in current_holdings if str(s).strip()}
+    if df.empty:
+        return df, [], sorted(held)
+    df["symbol"] = df["symbol"].fillna("").astype(str).str.strip().str.upper()
+    if df["symbol"].eq("").any() or df["symbol"].duplicated().any():
+        raise ValueError("Each swing symbol must be nonempty and unique")
+    df = df.sort_values(["blend_score", "symbol"], ascending=[False, True]).reset_index(drop=True)
     df["rank"] = np.arange(1, len(df) + 1)
-    df["rank_pct"] = df["rank"] / float(max(1, len(df)))
-    if "has_delivery_pct" not in df.columns:
-        df["has_delivery_pct"] = (
-            pd.to_numeric(df["delivery_pct"], errors="coerce").notna()
-            if "delivery_pct" in df.columns
-            else True
-        )
+    df["rank_pct"] = df["rank"] / len(df)
 
-    held_set = {str(s).strip().upper() for s in current_holdings if str(s).strip()}
-    exit_cap = max(int(top_n), int(exit_rank_cap))
-    tradable_mask = (
-        df["is_tradable_swing"].fillna(True).astype(bool)
-        if "is_tradable_swing" in df.columns
-        else pd.Series(True, index=df.index)
-    )
-    deliv_mask = df["has_delivery_pct"].astype(bool) if require_delivery_pct else pd.Series(True, index=df.index)
-    eligible_mask = tradable_mask & deliv_mask
-
-    kept_syms: list[str] = []
-    exit_syms: list[str] = []
-    for _, row in df.iterrows():
-        sym = row["symbol"]
-        if sym in held_set:
-            if int(row["rank"]) <= exit_cap and float(row["prob_up_5d"]) >= 0.48:
-                kept_syms.append(sym)
-            else:
-                exit_syms.append(sym)
-    # Any previously held symbol no longer in the tradable universe is also an EXIT
-    present_syms = set(df["symbol"].tolist())
-    for sym in sorted(held_set - present_syms):
-        exit_syms.append(sym)
-
-    new_buys: list[str] = []
-    active_set = set(kept_syms)
-    for idx, row in df.iterrows():
-        if len(active_set) >= int(top_n):
-            break
-        sym = row["symbol"]
-        if sym in active_set:
-            continue
-        if bool(eligible_mask.iloc[idx]):
-            new_buys.append(sym)
-            active_set.add(sym)
-
-    kept_set = set(kept_syms)
-    new_buy_set = set(new_buys)
-    exit_set = set(exit_syms)
-
-    v4_actions = []
-    swing_signals = []
-    for idx, row in df.iterrows():
-        sym = row["symbol"]
-        if not bool(tradable_mask.iloc[idx]):
-            v4_actions.append("EXIT" if sym in exit_set else "FILTERED")
-            swing_signals.append("EXIT_OR_AVOID" if sym in exit_set else "DATA_INSUFFICIENT")
-        elif sym in new_buy_set:
-            v4_actions.append("NEW BUY")
-            swing_signals.append("BUY")
-        elif sym in kept_set:
-            v4_actions.append("HOLD (KEEP)")
-            swing_signals.append("HOLD")
-        elif sym in exit_set:
-            v4_actions.append("EXIT")
-            swing_signals.append("EXIT_OR_AVOID")
-        elif float(row["rank_pct"]) >= 0.75:
-            v4_actions.append("AVOID")
-            swing_signals.append("EXIT_OR_AVOID")
-        else:
-            v4_actions.append("WATCH")
-            swing_signals.append("HOLD")
-
-    df["v4_action"] = v4_actions
-    df["swing_signal"] = swing_signals
+    # Do not let excluded names consume the Top-60 retention band.
+    if "delivery_pct" in df:
+        df["has_delivery_pct"] = np.isfinite(pd.to_numeric(df["delivery_pct"], errors="coerce"))
+    elif "has_delivery_pct" not in df:
+        df["has_delivery_pct"] = False
+    prob = pd.to_numeric(df["prob_up_5d"], errors="coerce")
+    sigma = pd.to_numeric(df["sigma_daily_pct"], errors="coerce")
+    eligible = np.isfinite(df["blend_score"]) & prob.between(0, 1) & np.isfinite(sigma) & sigma.gt(0)
+    if "is_tradable_swing" in df:
+        eligible &= df["is_tradable_swing"].eq(True)
+    if "adv20_inr" in df:
+        eligible &= np.isfinite(df["adv20_inr"])
+    if "ca_review" in df:
+        eligible &= df["ca_review"].eq(False)
+    if require_delivery_pct:
+        eligible &= df["has_delivery_pct"].eq(True)
+    eligible = eligible.fillna(False)
+    df["eligible_rank"] = eligible.cumsum().where(eligible).astype("Int64")
+    within_band = df["eligible_rank"].le(max(top_n, exit_rank_cap)).fillna(False)
+    prior = df["symbol"].isin(held)
+    kept = df.index[prior & within_band & prob.ge(0.48)][:top_n]
+    # A prior holding may be retained or exited, never re-entered on the same decision.
+    buys = df.index[~prior & within_band & prob.ge(0.51)][:top_n - len(kept)]
+    active = df.index.isin(kept.union(buys))
+    exiting = prior & ~active
+    exits = df.loc[exiting, "symbol"].tolist() + sorted(held - set(df["symbol"]))
+    avoid = df["eligible_rank"].ge(0.75 * eligible.sum()).fillna(False)
+    df["v4_action"] = "WATCH"
+    df.loc[avoid, "v4_action"] = "AVOID"
+    df.loc[~eligible, "v4_action"] = "FILTERED"
+    df.loc[kept, "v4_action"] = "HOLD (KEEP)"
+    df.loc[exiting, "v4_action"] = "EXIT"
+    df.loc[buys, "v4_action"] = "NEW BUY"
+    df["swing_signal"] = df["v4_action"].map({
+        "WATCH": "HOLD", "AVOID": "EXIT_OR_AVOID", "FILTERED": "DATA_INSUFFICIENT",
+        "HOLD (KEEP)": "HOLD", "EXIT": "EXIT_OR_AVOID", "NEW BUY": "BUY",
+    })
     df["inv_vol_weight_pct"] = np.nan
-
-    active_mask = df["symbol"].isin(active_set)
-    if active_mask.any():
-        inv_w = 1.0 / np.clip(
-            pd.to_numeric(df.loc[active_mask, "sigma_daily_pct"], errors="coerce").fillna(2.0).to_numpy(dtype=float) / 100.0,
-            SIGMA_DAILY_FLOOR,
-            0.15,
-        )
-        df.loc[active_mask, "inv_vol_weight_pct"] = np.round(inv_w / inv_w.sum() * 100.0, 2)
-
-    next_holdings = df.loc[active_mask, "symbol"].tolist()
-    return df, next_holdings, exit_syms
+    if active.any():
+        inv = 1.0 / (sigma[active] / 100).clip(SIGMA_DAILY_FLOOR, 0.15)
+        weights = (100 * inv / inv.sum()).round(2)
+        weights.loc[weights.idxmax()] += round(100.0 - weights.sum(), 2)
+        df.loc[active, "inv_vol_weight_pct"] = weights.round(2)
+    return df, df.loc[active, "symbol"].tolist(), exits
 
 
 def _apply_swing_topk_selection(
@@ -2379,11 +2341,17 @@ def predict_swing_v3_universe(
     prefer_precomputed: bool = True,
 ) -> dict[str, Any]:
     """Return full scored v3.1 swing universe + Top-N inverse-vol picks (cached per session)."""
-    ref_date = as_of_date or pd.Timestamp.now(tz="Asia/Kolkata").date()
-    cache_key = f"{ref_date.isoformat()}:{int(top_n)}:{bool(require_delivery_pct)}:{bool(prefer_precomputed)}"
-    cached = _SWING_V3_UNIVERSE_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    from market_session_guard import latest_completed_nse_session
+    from nse_trading_calendar import previous_trading_day
+    from nse_corporate_actions_layer import fetch_all_nse_corporate_actions
+
+    expected = (
+        previous_trading_day(as_of_date) if as_of_date is not None
+        else latest_completed_nse_session(pd.Timestamp.now(tz="Asia/Kolkata").to_pydatetime())
+    )
+    cache_key = f"{expected}:{int(top_n)}:{bool(require_delivery_pct)}"
+    if prefer_precomputed and cache_key in _SWING_V3_UNIVERSE_CACHE:
+        return _SWING_V3_UNIVERSE_CACHE[cache_key]
 
     try:
         scored = pd.DataFrame()
@@ -2391,11 +2359,16 @@ def predict_swing_v3_universe(
         latest_iso = None
         manifest: dict[str, Any] = {}
         preserve_precomputed_v4 = False
+        prior_holdings = []
 
         if prefer_precomputed:
             try:
                 pre_df, status_meta = _load_precomputed_swing_v3_universe()
-                if not pre_df.empty and "blend_score" in pre_df.columns:
+                if (not pre_df.empty and "blend_score" in pre_df.columns
+                        and status_meta.get("status") == "READY"
+                        and status_meta.get("session_date") == expected.isoformat()
+                        and status_meta.get("selection_version") == SWING_SELECTION_VERSION
+                        and "eligible_rank" in pre_df):
                     scored = pre_df
                     scored_date = status_meta.get("session_date")
                     manifest = status_meta
@@ -2415,9 +2388,18 @@ def predict_swing_v3_universe(
 
         if scored.empty:
             b5, b10, manifest = _load_swing_v3_models()
-            recent_pit, latest_iso = _recent_drive_pit_snapshots(ref_date, n_days=30)
+            recent_pit, latest_iso = _recent_drive_pit_snapshots(expected, n_days=60)
+            if recent_pit.empty or latest_iso != expected.isoformat():
+                return {"status": "UNAVAILABLE", "reason": f"Missing swing snapshot for {expected}"}
+            dates = pd.to_datetime(recent_pit["date"]).dt.normalize()
+            if dates.max().date() != expected or dates.nunique() < 50:
+                return {"status": "UNAVAILABLE", "reason": "Incomplete swing history"}
+            actions = fetch_all_nse_corporate_actions(start=dates.min().date(), end=expected)
+            if actions.empty:
+                return {"status": "UNAVAILABLE", "reason": "Empty NSE corporate actions response"}
             scored, scored_date = _score_swing_v3_frame(
-                recent_pit, b5, b10, top_n=top_n, require_delivery_pct=require_delivery_pct
+                recent_pit, b5, b10, top_n=top_n, require_delivery_pct=require_delivery_pct,
+                corporate_actions=actions,
             )
             preserve_precomputed_v4 = False
         if scored.empty:
@@ -2435,7 +2417,7 @@ def predict_swing_v3_universe(
             ]
             next_holdings = scored.loc[scored["inv_vol_weight_pct"].notna(), "symbol"].tolist()
         else:
-            prior_holdings = _load_v4_holdings_from_drive()
+            prior_holdings = _load_v4_holdings_from_drive(scored_date)
             scored, next_holdings, exit_syms = apply_v4_stateful_hysteresis(
                 scored,
                 current_holdings=prior_holdings,
@@ -2443,13 +2425,22 @@ def predict_swing_v3_universe(
                 exit_rank_cap=max(int(top_n) * 3, 60),
                 require_delivery_pct=require_delivery_pct,
             )
-        top_df = scored[scored["inv_vol_weight_pct"].notna()].head(int(top_n)).copy()
+        top_df = scored[scored["inv_vol_weight_pct"].notna()].copy()
+        if (set(exit_syms) & set(next_holdings) or len(next_holdings) > top_n
+                or not top_df.v4_action.isin(["HOLD (KEEP)", "NEW BUY"]).all()):
+            raise ValueError("Inconsistent swing portfolio")
+        eligible_count = int(scored["eligible_rank"].notna().sum())
+        tradable_count = int(scored["is_tradable_swing"].sum()) if "is_tradable_swing" in scored else eligible_count
         out = {
             "status": "READY",
             "version": manifest.get("version", "v3.1_xgb_gpu"),
             "commit": manifest.get("commit", "64a4efb"),
             "session_date": scored_date or latest_iso,
-            "tradable_count": int(len(scored)),
+            "tradable_count": tradable_count,
+            "universe_count": len(scored),
+            "eligible_count": eligible_count,
+            "selection_version": SWING_SELECTION_VERSION,
+            "prior_holdings": prior_holdings,
             "universe": scored,
             "top_picks": top_df,
             "next_holdings": next_holdings,
@@ -2459,7 +2450,11 @@ def predict_swing_v3_universe(
                     "version": manifest.get("version", "v3.1_xgb_gpu"),
                     "session_date": scored_date or latest_iso,
                     "rank": int(row["rank"]),
-                    "tradable_count": int(len(scored)),
+                    "eligible_count": eligible_count,
+                    "eligible_rank": int(row["eligible_rank"]) if pd.notna(row["eligible_rank"]) else None,
+                    "ca_last_ex_date": str(row["ca_last_ex_date"])[:10] if pd.notna(row.get("ca_last_ex_date")) else None,
+                    "ca_review": bool(row.get("ca_review", False)),
+                    "tradable_count": tradable_count,
                     "swing_signal": str(row["swing_signal"]),
                     "v4_action": str(row.get("v4_action", "WATCH")),
                     "blend_score": float(row["blend_score"]),
@@ -2475,7 +2470,8 @@ def predict_swing_v3_universe(
                 for _, row in scored.iterrows()
             },
         }
-        _SWING_V3_UNIVERSE_CACHE[cache_key] = out
+        if prefer_precomputed:
+            _SWING_V3_UNIVERSE_CACHE[cache_key] = out
         return out
     except Exception as exc:
         return {"status": "UNAVAILABLE", "reason": f"{type(exc).__name__}: {exc}"}

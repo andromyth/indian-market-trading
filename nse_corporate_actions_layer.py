@@ -569,6 +569,108 @@ def apply_corporate_actions(cash: pd.DataFrame, ca_mapped: pd.DataFrame) -> pd.D
     return df
 
 
+def adjust_swing_history(panel: pd.DataFrame, actions: pd.DataFrame) -> pd.DataFrame:
+    """Rebuild affected features from raw snapshots without changing exchange quotes.
+
+    The basis is common only for ratios and forward labels. Price floors and
+    actual quotes remain in each session's units. No price-derived event guesses.
+    """
+    from colab_build_all_nse_delivery_multifactor_candidate import add_features
+
+    if panel.empty or actions.empty:
+        return panel.copy()
+    out = panel.reset_index(drop=True).copy()
+    if "date" not in out:
+        out["date"] = pd.to_datetime(out["decision_timestamp"], utc=True).dt.tz_convert("Asia/Kolkata").dt.date
+    dates = pd.to_datetime(out["date"]).dt.tz_localize(None).dt.normalize()
+    symbols = out["symbol"].astype(str).str.strip().str.upper()
+    if dates.isna().any() or pd.DataFrame({"symbol": symbols, "date": dates}).duplicated().any():
+        raise ValueError("Swing history needs one row per security and session")
+    events = pd.concat([actions, pd.DataFrame(MANUAL_CA_OVERRIDES)], ignore_index=True)
+    events["symbol"] = events["symbol"].astype(str).str.strip().str.upper()
+    events["ex_date"] = pd.to_datetime(events["ex_date"], format="mixed").dt.tz_localize(None).dt.normalize()
+    events = events[events["ex_date"].between(dates.min(), dates.max()) & events.symbol.isin(symbols)]
+    if events.empty:
+        return panel.copy()
+
+    # One record can cover both a split and a bonus. Deduplicate each leg
+    # independently across the NSE equity and SME feeds.
+    parts = events["subject"].map(parse_corporate_action_subject).apply(pd.Series)
+    unknown = events["subject"].str.contains(
+        r"\b(?:bonus|split|splt|sub[- ]?division|consolidation)\b", case=False, na=False
+    ) & (parts["split_factor"] == 1) & (parts["bonus_factor"] == 1)
+    parts["review"] = unknown | parts["is_rights"] | parts["is_demerger"]
+    events = events.join(parts)
+    events = events[(events["split_factor"] != 1) | (events["bonus_factor"] != 1) | events["review"]]
+    out["ca_split_bonus_factor"] = 1.0
+    out["ca_review"] = False
+    out["ca_last_ex_date"] = pd.NaT
+    isin_col = next((c for c in ("ISIN", "isin") if c in out), None)
+    by_symbol = dates.groupby(symbols, sort=False).groups
+    for (sym, ex_date), rows in events.groupby(["symbol", "ex_date"]):
+        sessions = dates.loc[by_symbol[sym]].sort_values()
+        pos = sessions.searchsorted(ex_date)
+        if pos == len(sessions):
+            continue
+        first = sessions.index[pos]
+        # A split may change the ISIN suffix, but must not cross issuers.
+        ids = rows["isin"].dropna().astype(str).str.upper().str[:9]
+        local_id = str(out.at[first, isin_col]).upper() if isin_col else ""
+        mismatch = len(local_id) >= 9 and not ids[ids.str.len() == 9].eq(local_id[:9]).all()
+        split = rows.loc[rows.split_factor != 1, "split_factor"].unique()
+        bonus = rows.loc[rows.bonus_factor != 1, "bonus_factor"].unique()
+        out.loc[sessions.index[pos:], "ca_last_ex_date"] = ex_date
+        if mismatch or rows.review.any() or len(split) > 1 or len(bonus) > 1:
+            out.loc[sessions.index[pos:pos + 60], "ca_review"] = True
+        elif pos:
+            out.at[first, "ca_split_bonus_factor"] *= float(split.prod() * bonus.prod())
+
+    if not out["ca_last_ex_date"].notna().any():
+        return panel.copy()
+    # Factor on the effective session applies only to earlier bars. Two
+    # adjustments in a holding period must compound, including suspensions.
+    ordered = out.loc[dates.sort_values(kind="stable").index, "ca_split_bonus_factor"]
+    rev = ordered.iloc[::-1].groupby(symbols, sort=False).cumprod().iloc[::-1]
+    scale = (ordered / rev).reindex(out.index)
+    for col in ("open", "high", "low", "close"):
+        out["adj_" + col] = out[col] * scale
+    out["adj_volume"] = out["volume"] / scale
+    if "delivery_qty" in out:
+        out["adj_delivery_qty"] = out["delivery_qty"] / scale
+
+    changed = symbols[out.ca_split_bonus_factor != 1].unique()
+    for sym in changed:
+        ix = dates.loc[by_symbol[sym]].sort_values().index
+        g = out.loc[ix].copy()
+        for col in ("open", "high", "low", "close", "volume", "delivery_qty"):
+            if "adj_" + col in g:
+                g[col] = g["adj_" + col]
+        z = add_features(g)
+        after = g.ca_split_bonus_factor.ne(1).cummax()
+        first = int(after.to_numpy().argmax())
+        # Seed Wilder ATR with the last stored, unaffected value so a short
+        # serving window does not reset its history on the ex-date.
+        if first and "atr14" in g and pd.notna(g.atr14.iloc[first - 1]):
+            prev = g.close.shift()
+            tr = pd.concat([g.high - g.low, (g.high - prev).abs(), (g.low - prev).abs()], axis=1).max(axis=1)
+            tr.iloc[first - 1] = g.atr14.iloc[first - 1] * scale.loc[ix[first - 1]]
+            z["atr14"] = tr.iloc[first - 1:].ewm(alpha=1/14, adjust=False).mean()
+        z["atr14"] /= scale.loc[ix]
+        for lag in (1, 6, 12):
+            market = f"market_ret_{lag}"
+            if market in g:
+                z[f"relative_ret_{lag}"] = z[f"ret_{lag}"] - g[market]
+        cols = [
+            "ret_1", "ret_3", "ret_6", "ret_12", "ret_24", "ret_48", "rsi14", "atr14",
+            "ma20_ratio", "ma50_ratio", "volume_ratio", "volume_z20",
+            "delivery_qty_ratio20", "delivery_qty_z20",
+        ]
+        cols += [f"relative_ret_{n}" for n in (1, 6, 12) if f"market_ret_{n}" in g]
+        out.loc[ix[after], cols] = z.loc[ix[after], cols]
+    out.index = panel.index
+    return out
+
+
 def compute_multiweek_forward_returns(
     adj_df: pd.DataFrame,
     *,

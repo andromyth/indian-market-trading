@@ -132,6 +132,7 @@ def test_precomputed_v4_preserves_published_actions_and_exits(monkeypatch):
 
     pre_df = pd.DataFrame({
         "rank": [1, 2, 3, 4],
+        "eligible_rank": [1, 2, 3, 4],
         "symbol": ["S1", "S2", "S3", "S4"],
         "close": [100.0, 200.0, 300.0, 400.0],
         "v4_action": ["NEW BUY", "HOLD (KEEP)", "WATCH", "EXIT"],
@@ -148,14 +149,15 @@ def test_precomputed_v4_preserves_published_actions_and_exits(monkeypatch):
     status_meta = {
         "status": "READY",
         "version": "v3.1_xgb_gpu",
-        "session_date": "2026-12-28",
+        "session_date": "2026-12-24",
+        "selection_version": adm.SWING_SELECTION_VERSION,
         "top_n": 2,
         "exits": ["S4", "OLD1"],
     }
 
     adm._SWING_V3_UNIVERSE_CACHE.clear()
     monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (pre_df.copy(), dict(status_meta)))
-    monkeypatch.setattr(adm, "_load_v4_holdings_from_drive", lambda: ["S1", "S2"])
+    monkeypatch.setattr(adm, "_load_v4_holdings_from_drive", lambda _session: ["S1", "S2"])
 
     def _fail_if_called(*args, **kwargs):
         raise AssertionError("apply_v4_stateful_hysteresis should not run on matching precomputed v4 snapshot")
@@ -183,7 +185,7 @@ def test_precomputed_v4_preserves_published_actions_and_exits(monkeypatch):
     adm._SWING_V3_UNIVERSE_CACHE.clear()
     real_hysteresis = adm.apply_v4_stateful_hysteresis
     monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (pre_df.copy(), dict(status_meta)))
-    monkeypatch.setattr(adm, "_load_v4_holdings_from_drive", lambda: ["S1", "S2"])
+    monkeypatch.setattr(adm, "_load_v4_holdings_from_drive", lambda _session: ["S1", "S2"])
 
     def _spy_hysteresis(*args, **kwargs):
         calls.append(kwargs)

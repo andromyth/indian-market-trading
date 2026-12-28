@@ -3,7 +3,7 @@
 
 Runs after the morning PIT snapshot refresh and before the 09:15 IST NSE open:
 1. Loads the saved v3.1 5D & 10D dual-head XGBoost bundles from Google Drive.
-2. Scores the latest 30-day rolling DELIVERY_PIT_FEATURES_*.parquet window on CPU.
+2. Adjusts up to 60 sessions for NSE actions, then scores the latest 30 sessions.
 3. Publishes LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet, LIVE_TOP20_SWING_PICKS_LATEST.csv,
    dated LIVE_TOP20_SWING_PICKS_<session_date>.csv, and LIVE_SWING_V3_1_STATUS.json
    to Google Drive so Streamlit renders fresh pre-open picks instantaneously.
@@ -28,6 +28,8 @@ IST = ZoneInfo("Asia/Kolkata")
 
 UNIVERSE_COLUMNS = [
     "rank",
+    "eligible_rank",
+    "ca_last_ex_date",
     "rank_pct",
     "symbol",
     "close",
@@ -45,11 +47,16 @@ UNIVERSE_COLUMNS = [
     "delivery_pct",
     "has_delivery_pct",
     "is_tradable_swing",
+    "adv20_inr",
+    "ca_review",
+    "ca_split_bonus_factor",
     "fno_available",
 ]
 
 TOP_CSV_COLUMNS = [
     "rank",
+    "eligible_rank",
+    "ca_last_ex_date",
     "symbol",
     "close",
     "v4_action",
@@ -102,6 +109,9 @@ def run_preopen_scoring(
 
     status = {
         "status": "READY",
+        "selection_version": res["selection_version"],
+        "universe_count": len(universe),
+        "eligible_count": res["eligible_count"],
         "version": res.get("version", "v3.1_xgb_gpu"),
         "commit": res.get("commit", "64a4efb"),
         "session_date": session_date,
@@ -118,6 +128,7 @@ def run_preopen_scoring(
         "session_date": session_date,
         "updated_at_utc": datetime.now(timezone.utc).isoformat(),
         "top_n": int(top_n),
+        "prior_holdings": res["prior_holdings"],
         "holdings": res.get("next_holdings", top_picks["symbol"].astype(str).tolist()),
         "exits": res.get("exits", []),
     }
@@ -129,13 +140,13 @@ def run_preopen_scoring(
             (univ_path, f"{SWING_V3_1_DRIVE_DIR}/{univ_path.name}", "application/octet-stream"),
             (top_latest_path, f"{SWING_V3_1_DRIVE_DIR}/{top_latest_path.name}", "text/csv"),
             (top_dated_path, f"{SWING_V3_1_DRIVE_DIR}/{top_dated_path.name}", "text/csv"),
-            (status_path, f"{SWING_V3_1_DRIVE_DIR}/{status_path.name}", "application/json"),
             (holdings_path, f"{SWING_V3_1_DRIVE_DIR}/{holdings_path.name}", "application/json"),
+            (status_path, f"{SWING_V3_1_DRIVE_DIR}/{status_path.name}", "application/json"),
         ]
         for local_p, remote_p, mime in uploads:
             store.upload_or_update(local_p, remote_p, mime_type=mime)
 
-    print(f"Published v3.1 Swing pre-open picks for session {session_date} ({len(universe):,} tradable stocks)")
+    print(f"Swing session {session_date} ({res['eligible_count']:,} eligible of {len(universe):,} scored)")
     print(top_picks[csv_cols].to_string(index=False))
     return status
 
