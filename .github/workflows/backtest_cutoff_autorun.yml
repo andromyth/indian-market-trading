@@ -16,14 +16,7 @@ name: Backtest frozen cutoff bundle
 # BACKTEST_AUTODISPATCH=off.
 
 on:
-  workflow_run:
-    workflows: ["Retrain to-close champion (Cloud Run)"]
-    types: [completed]
-  schedule:
-    # 16:30, 18:30, 20:30, 22:30, 00:30 IST on weekdays, plus a 07:30 IST morning
-    # checkpoint that catches an overnight failure before the next session opens.
-    - cron: "30 11,13,15,17,19 * * 1-5"
-    - cron: "0 2 * * 2-6"
+  # Automatic workflow_run and schedule triggers removed — manual workflow_dispatch only.
   workflow_dispatch:
     inputs:
       force:
