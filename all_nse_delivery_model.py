@@ -2381,8 +2381,8 @@ def predict_swing_v3_universe(
         scored_date = None
         latest_iso = None
         manifest: dict[str, Any] = {}
+        preserve_precomputed_v4 = False
 
-        prior_holdings = _load_v4_holdings_from_drive()
         if prefer_precomputed:
             try:
                 pre_df, status_meta = _load_precomputed_swing_v3_universe()
@@ -2390,6 +2390,17 @@ def predict_swing_v3_universe(
                     scored = pre_df
                     scored_date = status_meta.get("session_date")
                     manifest = status_meta
+                    status_top_n = status_meta.get("top_n")
+                    try:
+                        matching_top_n = status_top_n is not None and int(status_top_n) == int(top_n)
+                    except (TypeError, ValueError):
+                        matching_top_n = False
+                    required_cols = {"v4_action", "inv_vol_weight_pct", "rank", "swing_signal"}
+                    preserve_precomputed_v4 = bool(
+                        require_delivery_pct
+                        and matching_top_n
+                        and required_cols.issubset(scored.columns)
+                    )
             except Exception:
                 scored = pd.DataFrame()
 
@@ -2399,16 +2410,30 @@ def predict_swing_v3_universe(
             scored, scored_date = _score_swing_v3_frame(
                 recent_pit, b5, b10, top_n=top_n, require_delivery_pct=require_delivery_pct
             )
+            preserve_precomputed_v4 = False
         if scored.empty:
             return {"status": "UNAVAILABLE", "reason": "no_tradable_pit_rows"}
 
-        scored, next_holdings, exit_syms = apply_v4_stateful_hysteresis(
-            scored,
-            current_holdings=prior_holdings,
-            top_n=top_n,
-            exit_rank_cap=max(int(top_n) * 3, 60),
-            require_delivery_pct=require_delivery_pct,
-        )
+        if preserve_precomputed_v4:
+            # Preserve the pre-open workflow's published actions, weights, and exits
+            # instead of re-running hysteresis against the already-updated holdings file.
+            scored = scored.sort_values("rank", ascending=True).reset_index(drop=True).copy()
+            scored["symbol"] = scored["symbol"].astype(str).str.strip().str.upper()
+            exit_syms = [
+                str(s).strip().upper()
+                for s in (manifest.get("exits") or [])
+                if str(s).strip()
+            ]
+            next_holdings = scored.loc[scored["inv_vol_weight_pct"].notna(), "symbol"].tolist()
+        else:
+            prior_holdings = _load_v4_holdings_from_drive()
+            scored, next_holdings, exit_syms = apply_v4_stateful_hysteresis(
+                scored,
+                current_holdings=prior_holdings,
+                top_n=top_n,
+                exit_rank_cap=max(int(top_n) * 3, 60),
+                require_delivery_pct=require_delivery_pct,
+            )
         top_df = scored[scored["inv_vol_weight_pct"].notna()].head(int(top_n)).copy()
         out = {
             "status": "READY",

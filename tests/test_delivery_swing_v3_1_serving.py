@@ -125,3 +125,85 @@ def test_v4_stateful_hysteresis_keeps_in_band_and_exits_below_cap():
     assert set(next_h) == {"S2", "S3"}
     assert exits == ["S5"]
     assert abs(out["inv_vol_weight_pct"].dropna().sum() - 100.0) < 0.1
+
+
+def test_precomputed_v4_preserves_published_actions_and_exits(monkeypatch):
+    from datetime import date
+
+    pre_df = pd.DataFrame({
+        "rank": [1, 2, 3, 4],
+        "symbol": ["S1", "S2", "S3", "S4"],
+        "close": [100.0, 200.0, 300.0, 400.0],
+        "v4_action": ["NEW BUY", "HOLD (KEEP)", "WATCH", "EXIT"],
+        "swing_signal": ["BUY", "HOLD", "HOLD", "EXIT_OR_AVOID"],
+        "inv_vol_weight_pct": [55.0, 45.0, np.nan, np.nan],
+        "blend_score": [0.40, 0.30, 0.10, 0.01],
+        "prob_up_5d": [0.56, 0.54, 0.50, 0.44],
+        "pred_ret_5d_pct": [1.5, 1.2, 0.4, -0.5],
+        "prob_up_10d": [0.55, 0.53, 0.49, 0.43],
+        "pred_ret_10d_pct": [2.0, 1.6, 0.5, -0.8],
+        "sigma_daily_pct": [2.0, 2.5, 2.0, 3.0],
+        "delivery_pct": [60.0, 58.0, 52.0, 45.0],
+    })
+    status_meta = {
+        "status": "READY",
+        "version": "v3.1_xgb_gpu",
+        "session_date": "2026-12-28",
+        "top_n": 2,
+        "exits": ["S4", "OLD1"],
+    }
+
+    adm._SWING_V3_UNIVERSE_CACHE.clear()
+    monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (pre_df.copy(), dict(status_meta)))
+    monkeypatch.setattr(adm, "_load_v4_holdings_from_drive", lambda: ["S1", "S2"])
+
+    def _fail_if_called(*args, **kwargs):
+        raise AssertionError("apply_v4_stateful_hysteresis should not run on matching precomputed v4 snapshot")
+
+    monkeypatch.setattr(adm, "apply_v4_stateful_hysteresis", _fail_if_called)
+
+    res = adm.predict_swing_v3_universe(
+        as_of_date=date(2026, 12, 28),
+        top_n=2,
+        require_delivery_pct=True,
+        prefer_precomputed=True,
+    )
+    assert res["status"] == "READY"
+    assert res["by_symbol"]["S1"]["v4_action"] == "NEW BUY"
+    assert res["by_symbol"]["S2"]["v4_action"] == "HOLD (KEEP)"
+    assert res["by_symbol"]["S4"]["v4_action"] == "EXIT"
+    assert res["by_symbol"]["S1"]["inv_vol_weight_pct"] == 55.0
+    assert res["by_symbol"]["S2"]["inv_vol_weight_pct"] == 45.0
+    assert res["exits"] == ["S4", "OLD1"]
+    assert res["next_holdings"] == ["S1", "S2"]
+
+    # Toggling require_delivery_pct=False or requesting a different top_n must fall back to hysteresis
+    calls = []
+    monkeypatch.undo()
+    adm._SWING_V3_UNIVERSE_CACHE.clear()
+    real_hysteresis = adm.apply_v4_stateful_hysteresis
+    monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (pre_df.copy(), dict(status_meta)))
+    monkeypatch.setattr(adm, "_load_v4_holdings_from_drive", lambda: ["S1", "S2"])
+
+    def _spy_hysteresis(*args, **kwargs):
+        calls.append(kwargs)
+        return real_hysteresis(*args, **kwargs)
+
+    monkeypatch.setattr(adm, "apply_v4_stateful_hysteresis", _spy_hysteresis)
+
+    adm.predict_swing_v3_universe(
+        as_of_date=date(2026, 12, 28),
+        top_n=2,
+        require_delivery_pct=False,
+        prefer_precomputed=True,
+    )
+    adm.predict_swing_v3_universe(
+        as_of_date=date(2026, 12, 28),
+        top_n=3,
+        require_delivery_pct=True,
+        prefer_precomputed=True,
+    )
+    assert len(calls) == 2
+    assert calls[0]["require_delivery_pct"] is False
+    assert calls[1]["top_n"] == 3
+    adm._SWING_V3_UNIVERSE_CACHE.clear()
