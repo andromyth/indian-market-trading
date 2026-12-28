@@ -165,3 +165,41 @@ def test_buy_must_be_inside_retention_band_and_delivery_data_is_required():
     assert not book
     _, book, _ = adm.apply_v4_stateful_hysteresis(q.drop(columns="delivery_pct"))
     assert not book
+
+
+def test_drive_pit_counts_sessions_and_refreshes_revisions(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+
+    store = MagicMock()
+    store._find_child.return_value = {"id": "daily"}
+    monkeypatch.setattr("persistent_store.GoogleDriveStore", lambda: store)
+    monkeypatch.setattr(adm, "CACHE_ROOT", tmp_path)
+    store.service.files.return_value.get_media.side_effect = lambda fileId: fileId
+
+    def download(fh, request):
+        fh.write(pd.DataFrame({"source": [request]}).to_parquet(index=False))
+        downloader = MagicMock()
+        downloader.next_chunk.return_value = (None, True)
+        return downloader
+
+    monkeypatch.setattr("googleapiclient.http.MediaIoBaseDownload", download)
+
+    def snapshot(day, key, modified):
+        return {"name": f"DELIVERY_PIT_FEATURES_2026-10-{day}.parquet",
+                "id": key, "modifiedTime": f"2026-10-{modified}T00:00:00.000Z"}
+
+    recent = snapshot("05", "new", "07")
+    items = [snapshot("01", "previous", "01"), recent, snapshot("05", "old", "05"),
+             snapshot("06", "future", "06"), dict(snapshot("05", "empty", "08"), size="0")]
+    for listing in (items, items[::-1]):
+        store.list_folder.return_value = listing
+        frame, latest = adm._recent_drive_pit_snapshots(date(2026, 10, 5), 2)
+        assert latest == "2026-10-05"
+        assert frame.source.tolist() == ["previous", "new"]
+
+    assert store.service.files.return_value.get_media.call_count == 2
+    recent["modifiedTime"] = "2026-10-09T00:00:00.000Z"
+    adm._recent_drive_pit_snapshots(date(2026, 10, 5), 2)
+    assert store.service.files.return_value.get_media.call_count == 3
+    empty, latest = adm._recent_drive_pit_snapshots(date(2026, 9, 30), 2)
+    assert empty.empty and latest is None
