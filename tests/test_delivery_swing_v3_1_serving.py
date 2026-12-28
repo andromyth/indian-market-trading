@@ -207,3 +207,28 @@ def test_precomputed_v4_preserves_published_actions_and_exits(monkeypatch):
     assert calls[0]["require_delivery_pct"] is False
     assert calls[1]["top_n"] == 3
     adm._SWING_V3_UNIVERSE_CACHE.clear()
+
+
+def test_all_nse_symbols_scored_while_non_tradable_gated_from_top_buy():
+    sample = pd.DataFrame({
+        "symbol": ["ILLIQ", "LIQ1", "LIQ2"],
+        "close": [12.0, 250.0, 350.0],
+        "blend_score": [0.50, 0.30, 0.20],
+        "prob_up_5d": [0.58, 0.55, 0.54],
+        "pred_ret_5d_pct": [2.0, 1.2, 1.0],
+        "prob_up_10d": [0.57, 0.54, 0.53],
+        "pred_ret_10d_pct": [3.0, 1.8, 1.4],
+        "sigma_daily_pct": [4.0, 1.5, 2.0],
+        "delivery_pct": [65.0, 60.0, 55.0],
+        "is_tradable_swing": [False, True, True],
+    })
+    out, next_h, exits = adm.apply_v4_stateful_hysteresis(
+        sample, current_holdings=[], top_n=2, exit_rank_cap=6, require_delivery_pct=True
+    )
+    assert len(out) == 3  # Non-tradable symbol is still scored & visible
+    act = dict(zip(out["symbol"], out["v4_action"]))
+    assert act["ILLIQ"] == "FILTERED"
+    assert act["LIQ1"] == "NEW BUY"
+    assert act["LIQ2"] == "NEW BUY"
+    assert set(next_h) == {"LIQ1", "LIQ2"}
+    assert pd.isna(out.loc[out["symbol"] == "ILLIQ", "inv_vol_weight_pct"].iloc[0])

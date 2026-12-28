@@ -2811,8 +2811,15 @@ if interface_mode == "Live Test":
     # Gate heavy RSS news scraping and full NSE CSV loading so Intraday and
     # 5-minute snapshot startup/reruns do zero HTTP watchlist network I/O unless
     # the user opens "Market overview" or no pinned roster is present.
+    is_delivery_workspace = active_workspace == "Delivery · 7 sessions"
     if active_workspace == "Market overview" or not pinned_roster:
         watch_data = _today_stock_watchlist()
+        try:
+            universe = _searchable_nse_universe()
+        except Exception:
+            universe = pd.DataFrame()
+    elif is_delivery_workspace:
+        watch_data = {"stocks": [], "sources": []}
         try:
             universe = _searchable_nse_universe()
         except Exception:
@@ -2839,18 +2846,21 @@ if interface_mode == "Live Test":
             str(row.symbol).strip().upper(): str(row.company).strip()
             for row in universe.itertuples(index=False)
             if str(getattr(row, "symbol", "")).strip()
-            and (not roster_set or str(row.symbol).strip().upper() in roster_set)
+            and (is_delivery_workspace or not roster_set or str(row.symbol).strip().upper() in roster_set)
         }
     watch_symbols: list[str] = []
     for stock in stocks:
         root = str(stock.get("symbol") or "").strip().upper().replace(".NS", "")
-        if root and (not roster_set or root in roster_set) and root not in watch_symbols:
+        if root and (is_delivery_workspace or not roster_set or root in roster_set) and root not in watch_symbols:
             watch_symbols.append(root)
-    all_symbols = (
-        list(dict.fromkeys(watch_symbols + pinned_roster))
-        if pinned_roster
-        else (list(dict.fromkeys(watch_symbols + list(company_by_symbol))) or watch_symbols)
-    )
+    if is_delivery_workspace:
+        all_symbols = list(dict.fromkeys(watch_symbols + pinned_roster + list(company_by_symbol))) or watch_symbols
+    else:
+        all_symbols = (
+            list(dict.fromkeys(watch_symbols + pinned_roster))
+            if pinned_roster
+            else (list(dict.fromkeys(watch_symbols + list(company_by_symbol))) or watch_symbols)
+        )
 
     def _stock_label(root: str) -> str:
         company = company_by_symbol.get(root, "")
@@ -2908,6 +2918,7 @@ if interface_mode == "Live Test":
                 _cached_latest_all_nse_5m_snapshot,
                 _cached_all_nse_session_close_predictions,
                 _cached_watch_delivery_prediction,
+                _cached_swing_v3_1_universe,
                 _cached_daily_ohlc_history,
                 _cached_7day_ohlc_forecast,
                 _live_5m_price_frame,

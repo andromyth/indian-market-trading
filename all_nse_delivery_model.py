@@ -2161,7 +2161,7 @@ def _score_swing_v3_frame(
     if pd.isna(latest_dt):
         return pd.DataFrame(), None
 
-    today = aug[(aug["_dt"] == latest_dt) & (aug["is_tradable_swing"])].copy().reset_index(drop=True)
+    today = aug[aug["_dt"] == latest_dt].copy().reset_index(drop=True)
     if today.empty:
         return pd.DataFrame(), str(latest_dt.date())
 
@@ -2260,7 +2260,13 @@ def apply_v4_stateful_hysteresis(
 
     held_set = {str(s).strip().upper() for s in current_holdings if str(s).strip()}
     exit_cap = max(int(top_n), int(exit_rank_cap))
-    eligible_mask = df["has_delivery_pct"].astype(bool) if require_delivery_pct else pd.Series(True, index=df.index)
+    tradable_mask = (
+        df["is_tradable_swing"].fillna(True).astype(bool)
+        if "is_tradable_swing" in df.columns
+        else pd.Series(True, index=df.index)
+    )
+    deliv_mask = df["has_delivery_pct"].astype(bool) if require_delivery_pct else pd.Series(True, index=df.index)
+    eligible_mask = tradable_mask & deliv_mask
 
     kept_syms: list[str] = []
     exit_syms: list[str] = []
@@ -2294,9 +2300,12 @@ def apply_v4_stateful_hysteresis(
 
     v4_actions = []
     swing_signals = []
-    for _, row in df.iterrows():
+    for idx, row in df.iterrows():
         sym = row["symbol"]
-        if sym in new_buy_set:
+        if not bool(tradable_mask.iloc[idx]):
+            v4_actions.append("EXIT" if sym in exit_set else "FILTERED")
+            swing_signals.append("EXIT_OR_AVOID" if sym in exit_set else "DATA_INSUFFICIENT")
+        elif sym in new_buy_set:
             v4_actions.append("NEW BUY")
             swing_signals.append("BUY")
         elif sym in kept_set:

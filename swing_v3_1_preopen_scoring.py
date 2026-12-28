@@ -44,6 +44,7 @@ UNIVERSE_COLUMNS = [
     "sigma_daily_pct",
     "delivery_pct",
     "has_delivery_pct",
+    "is_tradable_swing",
     "fno_available",
 ]
 
