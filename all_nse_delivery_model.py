@@ -2012,6 +2012,8 @@ SWING_V3_1_DRIVE_DIR = f"{DRIVE_MODEL_ROOT}/swing_v3_1_gpu"
 SWING_V3_1_5D_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/swing_5d_v3_1_xgb_gpu.joblib"
 SWING_V3_1_10D_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/swing_10d_v3_1_xgb_gpu.joblib"
 SWING_V3_1_MANIFEST_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/SWING_V3_1_MANIFEST.json"
+SWING_V3_1_PRECOMPUTED_UNIVERSE_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet"
+SWING_V3_1_PRECOMPUTED_STATUS_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V3_1_STATUS.json"
 
 _SWING_V3_MODEL_CACHE: dict[str, Any] = {}
 _SWING_V3_UNIVERSE_CACHE: dict[str, Any] = {}
@@ -2214,25 +2216,95 @@ def _score_swing_v3_frame(
     return today, str(latest_dt.date())
 
 
+def _apply_swing_topk_selection(
+    scored: pd.DataFrame,
+    *,
+    top_n: int = 20,
+    require_delivery_pct: bool = True,
+) -> pd.DataFrame:
+    """Apply Top-N inverse-vol weighting & BUY/HOLD/EXIT_OR_AVOID signals to a scored universe."""
+    from delivery_swing_engine import SIGMA_DAILY_FLOOR
+
+    df = scored.sort_values("blend_score", ascending=False).reset_index(drop=True).copy()
+    df["rank"] = np.arange(1, len(df) + 1)
+    df["rank_pct"] = df["rank"] / float(max(1, len(df)))
+    if "has_delivery_pct" not in df.columns:
+        df["has_delivery_pct"] = (
+            pd.to_numeric(df["delivery_pct"], errors="coerce").notna()
+            if "delivery_pct" in df.columns
+            else True
+        )
+    eligible_buy = df["has_delivery_pct"].astype(bool) if require_delivery_pct else pd.Series(True, index=df.index)
+    top_buy_idx = df[eligible_buy].head(max(1, int(top_n))).index
+    signals = np.full(len(df), "HOLD", dtype=object)
+    signals[df["rank_pct"].to_numpy() >= 0.75] = "EXIT_OR_AVOID"
+    signals[top_buy_idx] = np.where(df.loc[top_buy_idx, "prob_up_5d"].to_numpy() >= 0.51, "BUY", "HOLD")
+    df["swing_signal"] = signals
+    df["inv_vol_weight_pct"] = np.nan
+    if len(top_buy_idx) > 0:
+        inv_w = 1.0 / np.clip(
+            pd.to_numeric(df.loc[top_buy_idx, "sigma_daily_pct"], errors="coerce").fillna(2.0).to_numpy(dtype=float) / 100.0,
+            SIGMA_DAILY_FLOOR,
+            0.15,
+        )
+        df.loc[top_buy_idx, "inv_vol_weight_pct"] = np.round(inv_w / inv_w.sum() * 100.0, 2)
+    return df
+
+
+def _load_precomputed_swing_v3_universe() -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Fast path: download pre-computed daily universe parquet published by the pre-open workflow."""
+    local_dir = CACHE_ROOT / "swing_v3_1_gpu"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    univ_local = local_dir / "LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet"
+    status_local = local_dir / "LIVE_SWING_V3_1_STATUS.json"
+    _drive_download(SWING_V3_1_PRECOMPUTED_UNIVERSE_REMOTE, univ_local)
+    status: dict[str, Any] = {}
+    try:
+        _drive_download(SWING_V3_1_PRECOMPUTED_STATUS_REMOTE, status_local)
+        status = json.loads(status_local.read_text(encoding="utf-8"))
+    except Exception:
+        status = {"version": "v3.1_xgb_gpu"}
+    return pd.read_parquet(univ_local), status
+
+
 def predict_swing_v3_universe(
     as_of_date: date | None = None,
     *,
     top_n: int = 20,
     require_delivery_pct: bool = True,
+    prefer_precomputed: bool = True,
 ) -> dict[str, Any]:
     """Return full scored v3.1 swing universe + Top-N inverse-vol picks (cached per session)."""
     ref_date = as_of_date or pd.Timestamp.now(tz="Asia/Kolkata").date()
-    cache_key = f"{ref_date.isoformat()}:{int(top_n)}:{bool(require_delivery_pct)}"
+    cache_key = f"{ref_date.isoformat()}:{int(top_n)}:{bool(require_delivery_pct)}:{bool(prefer_precomputed)}"
     cached = _SWING_V3_UNIVERSE_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
     try:
-        b5, b10, manifest = _load_swing_v3_models()
-        recent_pit, latest_iso = _recent_drive_pit_snapshots(ref_date, n_days=30)
-        scored, scored_date = _score_swing_v3_frame(
-            recent_pit, b5, b10, top_n=top_n, require_delivery_pct=require_delivery_pct
-        )
+        scored = pd.DataFrame()
+        scored_date = None
+        latest_iso = None
+        manifest: dict[str, Any] = {}
+
+        if prefer_precomputed:
+            try:
+                pre_df, status_meta = _load_precomputed_swing_v3_universe()
+                if not pre_df.empty and "blend_score" in pre_df.columns:
+                    scored = _apply_swing_topk_selection(
+                        pre_df, top_n=top_n, require_delivery_pct=require_delivery_pct
+                    )
+                    scored_date = status_meta.get("session_date")
+                    manifest = status_meta
+            except Exception:
+                scored = pd.DataFrame()
+
+        if scored.empty:
+            b5, b10, manifest = _load_swing_v3_models()
+            recent_pit, latest_iso = _recent_drive_pit_snapshots(ref_date, n_days=30)
+            scored, scored_date = _score_swing_v3_frame(
+                recent_pit, b5, b10, top_n=top_n, require_delivery_pct=require_delivery_pct
+            )
         if scored.empty:
             return {"status": "UNAVAILABLE", "reason": "no_tradable_pit_rows"}
         top_df = scored[scored["inv_vol_weight_pct"].notna()].head(int(top_n)).copy()

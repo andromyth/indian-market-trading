@@ -1,0 +1,89 @@
+name: NSE Delivery Swing v3.1 Pre-Open Scoring
+
+on:
+  schedule:
+    # 07:30 IST (02:00 UTC) Mon-Fri: runs after the 06:45 IST PIT snapshot refresh and before 09:15 IST open
+    - cron: "0 2 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      as_of_date:
+        description: "Optional as-of date YYYY-MM-DD (defaults to today IST)"
+        required: false
+        default: ""
+      top_n:
+        description: "Top-K inverse-vol picks count"
+        required: false
+        default: "20"
+
+concurrency:
+  group: nse-delivery-swing-v3-1-preopen
+  cancel-in-progress: false
+
+jobs:
+  swing-v3-1-preopen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      INDIAN_MARKET_RESEARCH_ROOT: ${{ github.workspace }}/.market_data
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Check NSE trading session
+        id: session
+        env:
+          MANUAL_DATE: ${{ inputs.as_of_date }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          from production_data_freshness_gate import HOLIDAYS
+
+          IST = ZoneInfo("Asia/Kolkata")
+          manual = os.environ.get("MANUAL_DATE", "").strip()
+          target = datetime.fromisoformat(manual).date() if manual else datetime.now(IST).date()
+
+          if not manual and (target.weekday() >= 5 or target in HOLIDAYS):
+              print(f"NO_TRADING_SESSION: {target}")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("run_scoring=false\n")
+              raise SystemExit(0)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("run_scoring=true\n")
+              out.write(f"as_of_date={target.isoformat()}\n")
+          print(f"Scoring v3.1 Swing pre-open for session: {target}")
+          PY
+
+      - name: Verify Google Drive authentication
+        if: steps.session.outputs.run_scoring == 'true'
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from persistent_store import drive_status
+          status = drive_status(require_write=True)
+          print(status)
+          if not status.get("configured") or status.get("reachable") is False or status.get("write_ready") is False:
+              raise SystemExit("Google Drive read/write preflight failed: " + str(status.get("reason", "unknown")))
+          PY
+
+      - name: Score v3.1 5D & 10D Swing Ensemble and publish to Drive
+        if: steps.session.outputs.run_scoring == 'true'
+        run: |
+          set -euo pipefail
+          python -u swing_v3_1_preopen_scoring.py \
+            --as-of-date "${{ steps.session.outputs.as_of_date }}" \
+            --top-n "${{ inputs.top_n || '20' }}"

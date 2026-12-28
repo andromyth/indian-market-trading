@@ -74,3 +74,28 @@ def test_app_and_delivery_model_compile_cleanly():
     root = Path(__file__).resolve().parent.parent
     py_compile.compile(str(root / "all_nse_delivery_model.py"), doraise=True)
     py_compile.compile(str(root / "app.py"), doraise=True)
+def test_precomputed_selection_toggle_and_workflow_syntax():
+    root = Path(__file__).resolve().parent.parent
+    py_compile.compile(str(root / "swing_v3_1_preopen_scoring.py"), doraise=True)
+    wf_text = (root / ".github/workflows/nse_delivery_swing_v3_1_preopen.yml").read_text(encoding="utf-8")
+    assert 'cron: "0 2 * * 1-5"' in wf_text
+    assert "swing_v3_1_preopen_scoring.py" in wf_text
+
+    sample = pd.DataFrame({
+        "symbol": ["AAA", "BBB", "CCC", "DDD"],
+        "close": [100.0, 200.0, 300.0, 400.0],
+        "blend_score": [0.30, 0.25, 0.20, 0.05],
+        "prob_up_5d": [0.56, 0.55, 0.54, 0.45],
+        "pred_ret_5d_pct": [1.5, 1.2, 1.0, -0.5],
+        "prob_up_10d": [0.55, 0.54, 0.53, 0.44],
+        "pred_ret_10d_pct": [2.2, 1.9, 1.5, -0.8],
+        "sigma_daily_pct": [2.0, 1.5, 3.0, 2.5],
+        "delivery_pct": [np.nan, 60.0, 55.0, 50.0],
+    })
+    s_excl = adm._apply_swing_topk_selection(sample, top_n=2, require_delivery_pct=True)
+    assert pd.isna(s_excl.loc[s_excl["symbol"] == "AAA", "inv_vol_weight_pct"].iloc[0])
+    assert abs(s_excl["inv_vol_weight_pct"].dropna().sum() - 100.0) < 0.1
+
+    s_incl = adm._apply_swing_topk_selection(sample, top_n=2, require_delivery_pct=False)
+    assert pd.notna(s_incl.loc[s_incl["symbol"] == "AAA", "inv_vol_weight_pct"].iloc[0])
+    assert abs(s_incl["inv_vol_weight_pct"].dropna().sum() - 100.0) < 0.1

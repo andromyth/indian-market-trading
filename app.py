@@ -2140,6 +2140,7 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
         return
 
     if res.get("status") != "READY":
+        st.info(f"v3.1 Swing Ensemble unavailable: {res.get('reason', 'awaiting pre-open scoring run')}")
         return
 
     sym_key = str(selected_root).strip().upper().replace(".NS", "")
