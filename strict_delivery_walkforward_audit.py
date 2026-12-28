@@ -1046,14 +1046,25 @@ def run_swing_walkforward_regime_audit(
     exit_top_quantile: float = 0.25,
     max_positions: int | None = 30,
     portfolio_weighting: str = "inv_vol",
+    engine_version: str = "v4",
+    use_v5_features: bool | None = None,
+    use_ranker: bool | None = None,
+    ranker_weight: float = 0.35,
+    recency_half_life_days: float | None = None,
 ) -> dict[str, Any]:
     """Run multi-fold purged walk-forward audit with regime breakdown & Newey-West Rank IC."""
     from delivery_swing_engine import (
+        SWING_V5_DERIVED_FEATURES,
         augment_swing_features,
         build_swing_targets,
         run_purged_walkforward_cv,
     )
     from multifactor_data_layer_v2 import FEATURES_SWING_EXTENDED
+
+    is_v5 = str(engine_version).strip().lower() == "v5"
+    eff_v5_feats = is_v5 if use_v5_features is None else bool(use_v5_features)
+    eff_ranker = is_v5 if use_ranker is None else bool(use_ranker)
+    eff_half_life = (365.0 if is_v5 else None) if recency_half_life_days is None else recency_half_life_days
 
     aug = augment_swing_features(panel)
     if "is_tradable_swing" in aug.columns and int(aug["is_tradable_swing"].sum()) >= 100:
@@ -1070,7 +1081,8 @@ def run_swing_walkforward_regime_audit(
     )
     del aug
     gc.collect()
-    use_features = [c for c in FEATURES_SWING_EXTENDED if c in labeled.columns]
+    feat_pool = list(FEATURES_SWING_EXTENDED) + (list(SWING_V5_DERIVED_FEATURES) if eff_v5_feats else [])
+    use_features = list(dict.fromkeys(c for c in feat_pool if c in labeled.columns))
     return run_purged_walkforward_cv(
         labeled,
         use_features,
@@ -1083,4 +1095,7 @@ def run_swing_walkforward_regime_audit(
         exit_top_quantile=exit_top_quantile,
         max_positions=max_positions,
         portfolio_weighting=portfolio_weighting,
+        use_ranker=eff_ranker,
+        ranker_weight=ranker_weight,
+        recency_half_life_days=eff_half_life,
     )

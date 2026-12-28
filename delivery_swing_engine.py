@@ -160,6 +160,17 @@ SWING_DERIVED_FEATURES: list[str] = [
     "cs_rank_log_adv20",
 ]
 
+SWING_V5_DERIVED_FEATURES: list[str] = [
+    "downside_vol_ratio_20d",
+    "dist_from_high_60d",
+    "delivery_absorption_5d",
+    "cs_rank_downside_vol_ratio",
+    "cs_rank_dist_from_high_60d",
+    "cs_rank_delivery_absorption_5d",
+    "sector_rel_ret_6",
+    "sector_rel_delivery_ema5",
+]
+
 
 def augment_swing_features(panel: pd.DataFrame) -> pd.DataFrame:
     """Add strictly causal, scale-free, smoothed-delivery & cross-sectional swing features."""
@@ -259,6 +270,55 @@ def augment_swing_features(panel: pd.DataFrame) -> pd.DataFrame:
             out[target_col] = vals.groupby(out["_swing_date"]).rank(pct=True)
         else:
             out[target_col] = np.nan
+
+    # v5 strictly causal NSE swing features (downside semivol, 60d drawdown, delivery absorption, sector-relative)
+    if "symbol" in out.columns:
+        r1_v5 = close.groupby(out["symbol"], sort=False, observed=True).pct_change()
+        neg_series = pd.Series(np.where(r1_v5 < 0, r1_v5.pow(2), 0.0), index=out.index)
+        down_var20 = neg_series.groupby(out["symbol"], sort=False, observed=True).transform(
+            lambda s: s.rolling(20, min_periods=5).mean()
+        )
+        high60 = close.groupby(out["symbol"], sort=False, observed=True).transform(
+            lambda s: s.rolling(60, min_periods=10).max()
+        )
+    else:
+        r1_v5 = close.pct_change()
+        neg_series = pd.Series(np.where(r1_v5 < 0, r1_v5.pow(2), 0.0), index=out.index)
+        down_var20 = neg_series.rolling(20, min_periods=5).mean()
+        high60 = close.rolling(60, min_periods=10).max()
+
+    down_vol20 = np.sqrt(down_var20.clip(lower=0.0))
+    out["downside_vol_ratio_20d"] = (
+        down_vol20 / out["sigma_daily"].clip(lower=SIGMA_DAILY_FLOOR)
+    ).replace([np.inf, -np.inf], np.nan).clip(0.0, 3.0)
+    out["dist_from_high_60d"] = (
+        (close / high60.replace(0, np.nan)) - 1.0
+    ).replace([np.inf, -np.inf], np.nan).clip(-0.80, 0.0)
+    out["delivery_absorption_5d"] = (
+        out["delivery_pct_ema5_z20"] / (out["atr14_pct"].clip(lower=0.005) * 20.0)
+    ).replace([np.inf, -np.inf], np.nan).clip(-5.0, 5.0)
+
+    for target_col, src_col in {
+        "cs_rank_downside_vol_ratio": "downside_vol_ratio_20d",
+        "cs_rank_dist_from_high_60d": "dist_from_high_60d",
+        "cs_rank_delivery_absorption_5d": "delivery_absorption_5d",
+    }.items():
+        vals = _safe_numeric(out[src_col])
+        out[target_col] = vals.groupby(out["_swing_date"]).rank(pct=True)
+
+    sec_col = next((c for c in ("sector", "industry", "macro_sector") if c in out.columns), None)
+    if sec_col is not None:
+        sec_key = out[sec_col].astype(str).fillna("UNKNOWN")
+        grp_keys = [out["_swing_date"], sec_key]
+        out["sector_rel_ret_6"] = (ret6 - ret6.groupby(grp_keys, observed=True).transform("median")).clip(-0.50, 0.50)
+        out["sector_rel_delivery_ema5"] = (
+            out["delivery_pct_ema5"] - out["delivery_pct_ema5"].groupby(grp_keys, observed=True).transform("median")
+        ).clip(-60.0, 60.0)
+    else:
+        out["sector_rel_ret_6"] = (ret6 - ret6.groupby(out["_swing_date"]).transform("median")).clip(-0.50, 0.50)
+        out["sector_rel_delivery_ema5"] = (
+            out["delivery_pct_ema5"] - out["delivery_pct_ema5"].groupby(out["_swing_date"]).transform("median")
+        ).clip(-60.0, 60.0)
 
     out = out.drop(columns=["_swing_date"], errors="ignore").reindex(orig_index)
     return out
@@ -425,6 +485,19 @@ def _compute_move_weights(z_returns: np.ndarray | None, n_rows: int) -> np.ndarr
     med = max(float(np.median(finite)), 1e-4)
     w = np.clip(z_abs / med, 0.25, 4.0)
     return np.where(np.isfinite(w), w, 1.0)
+
+
+def _compute_recency_decay_weights(dates: pd.Series | np.ndarray | None, half_life_days: float | None) -> np.ndarray | None:
+    if dates is None or half_life_days is None or float(half_life_days) <= 0:
+        return None
+    d_ser = pd.to_datetime(pd.Series(dates).reset_index(drop=True), errors="coerce").dt.normalize()
+    max_dt = d_ser.max()
+    if pd.isna(max_dt):
+        return np.ones(len(d_ser), dtype=float)
+    age_days = (max_dt - d_ser).dt.days.fillna(0).clip(lower=0).to_numpy(dtype=float)
+    w = np.power(0.5, age_days / float(half_life_days))
+    mean_w = float(np.mean(w))
+    return (w / mean_w) if mean_w > 0 else np.ones(len(d_ser), dtype=float)
 
 
 def _clip_5(X: np.ndarray) -> np.ndarray:
@@ -669,6 +742,96 @@ class DualHeadSwingRegressor(BaseEstimator, RegressorMixin):
         return self.hgb_weight * pred_tree + (1.0 - self.hgb_weight) * self.linear_.predict(X_df)
 
 
+class SwingDateRanker(BaseEstimator):
+    """Date-grouped learning-to-rank head (XGBRanker NDCG on GPU/CPU with HGB fallback)."""
+
+    def __init__(self, random_state: int = 42, tree_backend: str = "auto"):
+        self.random_state = int(random_state)
+        self.tree_backend = str(tree_backend)
+
+    def fit(
+        self,
+        X: pd.DataFrame | np.ndarray,
+        y_z: Iterable[float],
+        dates: pd.Series | np.ndarray,
+        sample_weight: np.ndarray | None = None,
+    ):
+        X_df = _sanitize_feature_frame(X)
+        y_arr = np.nan_to_num(np.asarray(list(y_z), dtype=float), nan=0.0, posinf=4.0, neginf=-4.0)
+        d_ser = pd.to_datetime(pd.Series(dates).reset_index(drop=True), errors="coerce").dt.normalize()
+        self.feature_names_in_ = np.asarray(list(X_df.columns), dtype=object)
+        self.n_features_in_ = int(X_df.shape[1])
+        self.fill_medians_ = X_df.median(numeric_only=True).fillna(0.0)
+        X_hgb = _hgb_safe_matrix(X_df, self.fill_medians_)
+
+        # Per-date integer quintile relevance labels (0..4) for stable NDCG across XGBoost versions
+        pct_rank = pd.Series(y_arr).groupby(d_ser, sort=False).rank(pct=True).fillna(0.5).to_numpy(dtype=float)
+        rel_labels = np.clip(np.floor(pct_rank * 5.0), 0, 4).astype(np.int32)
+
+        backend = _resolve_tree_backend(self.tree_backend)
+        self.active_tree_backend_ = backend
+        n = len(X_df)
+
+        if backend in ("xgb_gpu", "xgb_cpu"):
+            import xgboost as xgb
+
+            order = np.argsort(d_ser.astype("int64").to_numpy(), kind="mergesort")
+            X_ord = X_hgb.iloc[order]
+            rel_ord = rel_labels[order]
+            d_ord = d_ser.iloc[order]
+            _, group_counts = np.unique(d_ord.astype("int64").to_numpy(), return_counts=True)
+            grp_weights = None
+            if sample_weight is not None:
+                sw_ord = np.asarray(sample_weight, dtype=float)[order]
+                sw_s = pd.Series(sw_ord)
+                grp_weights = sw_s.groupby(d_ord.values, sort=False).mean().to_numpy(dtype=float)
+
+            self.ranker_ = xgb.XGBRanker(
+                objective="rank:ndcg",
+                tree_method="hist",
+                device="cuda" if backend == "xgb_gpu" else "cpu",
+                max_bin=256,
+                n_estimators=200 if n >= 2000 else 100,
+                learning_rate=0.04,
+                max_depth=5,
+                max_leaves=15,
+                grow_policy="lossguide",
+                min_child_weight=max(10, min(120, n // 80)),
+                subsample=0.8,
+                colsample_bytree=0.8,
+                reg_lambda=6.0,
+                random_state=self.random_state,
+                verbosity=0,
+            )
+            fit_kw: dict[str, Any] = {"group": group_counts}
+            if grp_weights is not None and len(grp_weights) == len(group_counts):
+                fit_kw["sample_weight"] = grp_weights
+            self.ranker_.fit(X_ord, rel_ord, **fit_kw)
+        else:
+            self.ranker_ = HistGradientBoostingRegressor(
+                max_iter=180 if n >= 2000 else 90,
+                learning_rate=0.04,
+                max_depth=5,
+                max_leaf_nodes=15,
+                min_samples_leaf=max(10, min(120, n // 80)),
+                l2_regularization=6.0,
+                random_state=self.random_state,
+            )
+            self.ranker_.fit(X_hgb, rel_labels.astype(float), sample_weight=sample_weight)
+
+        tr_preds = np.asarray(self.ranker_.predict(X_hgb), dtype=float)
+        self.pred_mean_ = float(np.nanmean(tr_preds)) if tr_preds.size else 0.0
+        std_v = float(np.nanstd(tr_preds)) if tr_preds.size else 1.0
+        self.pred_std_ = std_v if std_v > 1e-9 else 1.0
+        return self
+
+    def predict(self, X: pd.DataFrame | np.ndarray) -> np.ndarray:
+        X_df = _sanitize_feature_frame(X, columns=list(self.feature_names_in_))
+        X_hgb = _hgb_safe_matrix(X_df, self.fill_medians_)
+        raw = np.asarray(self.ranker_.predict(X_hgb), dtype=float)
+        return np.clip((raw - self.pred_mean_) / self.pred_std_, -4.0, 4.0)
+
+
 class CalibratedStackedSwingEnsemble(BaseEstimator):
     """Dual-head classifier + regressor coupled via OOF shrinkage, 2-input stacker & Platt calibration."""
 
@@ -680,12 +843,18 @@ class CalibratedStackedSwingEnsemble(BaseEstimator):
         oof_folds: int = 3,
         random_state: int = 42,
         tree_backend: str = "auto",
+        use_ranker: bool = False,
+        ranker_weight: float = 0.35,
+        recency_half_life_days: float | None = None,
     ):
         self.horizon = int(horizon)
         self.hgb_weight = float(hgb_weight)
         self.oof_folds = int(oof_folds)
         self.random_state = int(random_state)
         self.tree_backend = str(tree_backend)
+        self.use_ranker = bool(use_ranker)
+        self.ranker_weight = float(np.clip(ranker_weight, 0.0, 0.85))
+        self.recency_half_life_days = recency_half_life_days
 
     def fit(
         self,
@@ -728,6 +897,10 @@ class CalibratedStackedSwingEnsemble(BaseEstimator):
                 if tr_mask.sum() < 40 or va_mask.sum() < 10 or np.unique(y_cls[tr_mask]).size < 2:
                     continue
                 sw_tr = _compute_move_weights(y_reg[tr_mask], int(tr_mask.sum()))
+                rw_tr = _compute_recency_decay_weights(d_series.iloc[tr_mask], self.recency_half_life_days)
+                if rw_tr is not None:
+                    sw_tr = sw_tr * rw_tr
+                    sw_tr = sw_tr / max(float(np.mean(sw_tr)), 1e-9)
                 c_fold = DualHeadSwingClassifier(
                     hgb_weight=self.hgb_weight, random_state=self.random_state + fold, tree_backend=self.tree_backend
                 )
@@ -735,7 +908,7 @@ class CalibratedStackedSwingEnsemble(BaseEstimator):
                     hgb_weight=self.hgb_weight, random_state=self.random_state + fold, tree_backend=self.tree_backend
                 )
                 c_fold.fit(X_df.iloc[tr_mask], y_cls[tr_mask], sample_weight=sw_tr)
-                r_fold.fit(X_df.iloc[tr_mask], y_reg[tr_mask])
+                r_fold.fit(X_df.iloc[tr_mask], y_reg[tr_mask], sample_weight=rw_tr)
                 oof_p.append(c_fold.predict_proba(X_df.iloc[va_mask])[:, 1])
                 oof_z.append(r_fold.predict(X_df.iloc[va_mask]))
                 oof_y.append(y_cls[va_mask])
@@ -782,8 +955,12 @@ class CalibratedStackedSwingEnsemble(BaseEstimator):
             # 3. Bounded OOF Platt calibration
             self.platt_spec_ = fit_platt(p_stacked, y_all, min_rows=50)
 
-        # Final fit on full training set
+        # Final fit on full training set (+ optional v5 date ranker & recency decay)
         sw_full = _compute_move_weights(y_reg, len(X_df))
+        rw_full = _compute_recency_decay_weights(d_series, self.recency_half_life_days)
+        if rw_full is not None:
+            sw_full = sw_full * rw_full
+            sw_full = sw_full / max(float(np.mean(sw_full)), 1e-9)
         self.classifier_ = DualHeadSwingClassifier(
             hgb_weight=self.hgb_weight, random_state=self.random_state, tree_backend=self.tree_backend
         )
@@ -791,9 +968,18 @@ class CalibratedStackedSwingEnsemble(BaseEstimator):
             hgb_weight=self.hgb_weight, random_state=self.random_state, tree_backend=self.tree_backend
         )
         self.classifier_.fit(X_df, y_cls, sample_weight=sw_full)
-        self.regressor_.fit(X_df, y_reg)
+        self.regressor_.fit(X_df, y_reg, sample_weight=rw_full)
+        self.ranker_ = None
+        if self.use_ranker:
+            self.ranker_ = SwingDateRanker(random_state=self.random_state, tree_backend=self.tree_backend)
+            self.ranker_.fit(X_df, y_reg, dates=d_series, sample_weight=rw_full)
         self.active_tree_backend_ = self.classifier_.active_tree_backend_
         return self
+
+    def predict_rank_score(self, X: pd.DataFrame | np.ndarray) -> np.ndarray | None:
+        if getattr(self, "ranker_", None) is None:
+            return None
+        return self.ranker_.predict(X)
 
     def predict_z(self, X: pd.DataFrame | np.ndarray) -> np.ndarray:
         X_df = _sanitize_feature_frame(X, columns=list(self.feature_names_in_))
@@ -970,23 +1156,40 @@ def simulate_topk_hysteresis_portfolio(
     weighting: str = "inv_vol",
     date_col: str = "_wf_date",
     score_col: str = "swing_score",
+    score_ema_span: int | None = None,
+    sector_col: str | None = None,
+    max_per_sector: int | None = None,
+    breadth_regime_scaling: bool = False,
 ) -> dict[str, Any]:
-    """Simulate a non-overlapping Top-K hysteresis portfolio with optional cap & inverse-vol weighting."""
+    """Simulate a non-overlapping Top-K hysteresis portfolio with optional cap, smoothing, sector cap & regime scaling."""
     cost_rate = float(round_trip_cost_bps) / 10000.0
-    reb_dates = np.sort(oos[date_col].unique())[::max(1, int(horizon))]
+    sim_df = oos
+    eff_score_col = score_col
+    if score_ema_span is not None and int(score_ema_span) >= 2 and "symbol" in oos.columns:
+        sim_df = oos.sort_values(["symbol", date_col]).copy()
+        eff_score_col = "_sim_smooth_score"
+        sim_df[eff_score_col] = sim_df.groupby("symbol", sort=False, observed=True)[score_col].transform(
+            lambda s: s.ewm(span=int(score_ema_span), min_periods=1, adjust=False).mean()
+        )
+
+    eff_sec_col = sector_col if (sector_col and sector_col in sim_df.columns) else next(
+        (c for c in ("sector", "industry", "macro_sector") if c in sim_df.columns), None
+    )
+    reb_dates = np.sort(sim_df[date_col].unique())[::max(1, int(horizon))]
     held: set[str] = set()
     period_net_returns: list[float] = []
     period_alpha_returns: list[float] = []
     turnovers: list[float] = []
     pos_counts: list[int] = []
+    exposures: list[float] = []
 
-    use_inv_vol = str(weighting).strip().lower() == "inv_vol" and ("sigma_daily" in oos.columns)
+    use_inv_vol = str(weighting).strip().lower() == "inv_vol" and ("sigma_daily" in sim_df.columns)
 
     for dt in reb_dates:
-        day = oos[oos[date_col] == dt]
+        day = sim_df[sim_df[date_col] == dt]
         if day.empty or "symbol" not in day.columns:
             continue
-        day = day.sort_values(score_col, ascending=False).reset_index(drop=True)
+        day = day.sort_values(eff_score_col, ascending=False).reset_index(drop=True)
         n_day = len(day)
         k_enter = max(1, int(np.ceil(n_day * float(entry_top_quantile))))
         if max_positions is not None:
@@ -996,17 +1199,50 @@ def simulate_topk_hysteresis_portfolio(
             k_exit = min(k_exit, max(k_enter, int(max_positions) * 3))
 
         syms = day["symbol"].astype(str).tolist()
+        sym_to_sec: dict[str, str] = {}
+        if eff_sec_col is not None and max_per_sector is not None and int(max_per_sector) > 0:
+            sym_to_sec = dict(zip(syms, day[eff_sec_col].astype(str).fillna("UNKNOWN").tolist()))
+
         top_exit_syms = set(syms[:k_exit])
         kept = [s for s in held if s in top_exit_syms]
-        new_book = list(kept)
+        new_book: list[str] = []
+        sec_counts: dict[str, int] = {}
+        for s in kept:
+            if sym_to_sec:
+                sec = sym_to_sec.get(s, "UNKNOWN")
+                if sec_counts.get(sec, 0) >= int(max_per_sector):
+                    continue
+                sec_counts[sec] = sec_counts.get(sec, 0) + 1
+            new_book.append(s)
         for s in syms:
             if len(new_book) >= k_enter:
                 break
-            if s not in new_book:
-                new_book.append(s)
+            if s in new_book:
+                continue
+            if sym_to_sec:
+                sec = sym_to_sec.get(s, "UNKNOWN")
+                if sec_counts.get(sec, 0) >= int(max_per_sector):
+                    continue
+                sec_counts[sec] = sec_counts.get(sec, 0) + 1
+            new_book.append(s)
         new_set = set(new_book)
         if not new_set:
             continue
+
+        exposure = 1.0
+        if breadth_regime_scaling:
+            b_vals = []
+            for bcol in ("market_breadth_above_ma20", "market_breadth_above_ma50"):
+                if bcol in day.columns:
+                    bv = float(pd.to_numeric(day[bcol], errors="coerce").dropna().mean()) if day[bcol].notna().any() else np.nan
+                    if np.isfinite(bv):
+                        b_vals.append(bv)
+            if b_vals:
+                breadth = float(np.mean(b_vals))
+                if breadth < 0.25:
+                    exposure = 0.30
+                elif breadth < 0.45:
+                    exposure = 0.60
 
         turnover = 1.0 if not held else float(len(new_set - held)) / max(1, len(new_set))
         sub = day[day["symbol"].astype(str).isin(new_set)]
@@ -1020,11 +1256,12 @@ def simulate_topk_hysteresis_portfolio(
             gross = float(np.mean(rets))
 
         univ_ret = float(day[ret_col].mean())
-        net = gross - turnover * cost_rate
+        net = exposure * gross - exposure * turnover * cost_rate
         period_net_returns.append(net)
         period_alpha_returns.append(net - univ_ret)
         turnovers.append(turnover)
         pos_counts.append(len(new_set))
+        exposures.append(exposure)
         held = new_set
 
     ann_factor = 252.0 / float(max(1, int(horizon)))
@@ -1058,6 +1295,7 @@ def simulate_topk_hysteresis_portfolio(
         "max_drawdown_pct": max_dd * 100.0 if max_dd is not None else None,
         "win_rate": win_rate,
         "mean_turnover": float(np.mean(turnovers)) if turnovers else None,
+        "mean_exposure": float(np.mean(exposures)) if exposures else None,
     }
 
 
@@ -1076,6 +1314,9 @@ def run_purged_walkforward_cv(
     min_train_dates: int | None = None,
     random_state: int = 42,
     tree_backend: str = "auto",
+    use_ranker: bool = False,
+    ranker_weight: float = 0.35,
+    recency_half_life_days: float | None = None,
 ) -> dict[str, Any]:
     """Run expanding purged & embargoed walk-forward CV with regime breakdown & net-of-cost Top-K."""
     tag = target_tag or f"swing_{horizon}d"
@@ -1087,7 +1328,7 @@ def run_purged_walkforward_cv(
     keep_cols = list(dict.fromkeys([
         c for c in (
             list(features)
-            + ["symbol", "date", "decision_timestamp", "sigma_daily", "market_stress_proxy", "market_ret_6", ret_col, net_col, z_col, up_col]
+            + ["symbol", "date", "decision_timestamp", "sigma_daily", "market_stress_proxy", "market_ret_6", "market_breadth_above_ma20", "market_breadth_above_ma50", "sector", "industry", "macro_sector", ret_col, net_col, z_col, up_col]
         )
         if c in panel.columns
     ]))
@@ -1135,6 +1376,9 @@ def run_purged_walkforward_cv(
             oof_folds=2,
             random_state=random_state + fold,
             tree_backend=tree_backend,
+            use_ranker=use_ranker,
+            ranker_weight=ranker_weight,
+            recency_half_life_days=recency_half_life_days,
         )
         model.fit(
             tr[features],
@@ -1153,13 +1397,21 @@ def run_purged_walkforward_cv(
         z_hat = model.predict_z(va[features])
 
         va_eval = va[["_wf_date", ret_col, net_col, up_col]].copy()
-        if "symbol" in va.columns:
-            va_eval["symbol"] = va["symbol"].values
+        for extra_col in ("symbol", "market_breadth_above_ma20", "market_breadth_above_ma50", "sector", "industry", "macro_sector"):
+            if extra_col in va.columns:
+                va_eval[extra_col] = va[extra_col].values
         va_eval["prob_up"] = p_va
         va_eval["pred_return"] = r_hat
         va_eval["pred_z"] = z_hat
         va_eval["sigma_daily"] = sig_va
-        va_eval["swing_score"] = 0.5 * logit(p_va) + 0.5 * np.clip(z_hat, -4.0, 4.0)
+        base_score = 0.5 * logit(p_va) + 0.5 * np.clip(z_hat, -4.0, 4.0)
+        rank_hat = model.predict_rank_score(va[features])
+        if rank_hat is not None:
+            w_r = float(model.ranker_weight)
+            va_eval["pred_rank_score"] = rank_hat
+            va_eval["swing_score"] = (1.0 - w_r) * base_score + w_r * np.clip(rank_hat, -4.0, 4.0)
+        else:
+            va_eval["swing_score"] = base_score
         va_eval["regime"] = _classify_market_regime(va).values
         va_eval["fold"] = fold + 1
         oos_frames.append(va_eval)
@@ -1234,6 +1486,16 @@ def run_purged_walkforward_cv(
         "top_15pct_equal": simulate_topk_hysteresis_portfolio(
             oos, ret_col=ret_col, horizon=horizon, round_trip_cost_bps=round_trip_cost_bps,
             entry_top_quantile=0.15, exit_top_quantile=0.35, max_positions=None, weighting="equal",
+        ),
+        "top_20_v5_smooth_only": simulate_topk_hysteresis_portfolio(
+            oos, ret_col=ret_col, horizon=horizon, round_trip_cost_bps=round_trip_cost_bps,
+            entry_top_quantile=0.05, exit_top_quantile=0.20, max_positions=20, weighting="inv_vol",
+            score_ema_span=2, max_per_sector=4, breadth_regime_scaling=False,
+        ),
+        "top_20_v5_smooth_regime": simulate_topk_hysteresis_portfolio(
+            oos, ret_col=ret_col, horizon=horizon, round_trip_cost_bps=round_trip_cost_bps,
+            entry_top_quantile=0.05, exit_top_quantile=0.20, max_positions=20, weighting="inv_vol",
+            score_ema_span=2, max_per_sector=4, breadth_regime_scaling=True,
         ),
     }
 

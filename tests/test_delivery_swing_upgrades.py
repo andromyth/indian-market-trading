@@ -318,3 +318,69 @@ def test_v4_concentrated_portfolio_tiers_inv_vol_and_alpha_sharpe():
         assert key in tiers
         assert tiers[key]["periods"] >= 1
         assert tiers[key]["mean_net_return_pct"] is not None
+
+
+def test_v5_features_ranker_recency_and_regime_portfolio():
+    import delivery_swing_engine as dse
+
+    panel = _synthetic_nse_panel(n_symbols=12, n_days=95, seed=105)
+    panel["sector"] = np.where(panel["symbol"].isin(["SYM00", "SYM01", "SYM02", "SYM03", "SYM04", "SYM05"]), "IT", "BANK")
+    aug = dse.augment_swing_features(panel)
+    for col in dse.SWING_V5_DERIVED_FEATURES:
+        assert col in aug.columns
+        assert aug[col].notna().any()
+
+    report = run_swing_walkforward_regime_audit(
+        panel,
+        horizon=5,
+        n_folds=3,
+        round_trip_cost_bps=30.0,
+        tree_backend="hgb",
+        entry_top_quantile=0.25,
+        exit_top_quantile=0.50,
+        max_positions=4,
+        engine_version="v5",
+    )
+    assert report["folds_completed"] >= 3
+    tiers = report["portfolio_tiers"]
+    assert "top_20_v5_smooth_only" in tiers
+    assert "top_20_v5_smooth_regime" in tiers
+    assert tiers["top_20_v5_smooth_regime"]["mean_exposure"] is not None
+    assert 0.25 <= tiers["top_20_v5_smooth_regime"]["mean_exposure"] <= 1.0
+
+
+def test_v5_sector_cap_and_breadth_regime_scaling():
+    import delivery_swing_engine as dse
+
+    dates = pd.bdate_range("2026-01-01", periods=10)
+    rows = []
+    for dt in dates:
+        for i in range(6):
+            rows.append({
+                "_wf_date": dt,
+                "symbol": f"S{i}",
+                "sector": "IT" if i < 4 else "PHARMA",
+                "swing_score": float(6 - i),
+                "sigma_daily": 0.02,
+                "target_return_swing_5d": 0.02,
+                "market_breadth_above_ma20": 0.20,
+                "market_breadth_above_ma50": 0.20,
+            })
+    oos = pd.DataFrame(rows)
+    res = dse.simulate_topk_hysteresis_portfolio(
+        oos,
+        ret_col="target_return_swing_5d",
+        horizon=5,
+        round_trip_cost_bps=30.0,
+        entry_top_quantile=0.70,
+        exit_top_quantile=1.0,
+        max_positions=4,
+        weighting="equal",
+        score_ema_span=2,
+        sector_col="sector",
+        max_per_sector=2,
+        breadth_regime_scaling=True,
+    )
+    assert abs(res["mean_exposure"] - 0.30) < 1e-6
+    assert res["mean_positions"] == 4.0
+    assert res["mean_net_return_pct"] < 0.70
