@@ -42,9 +42,7 @@ on:
         description: Diagnostic - hydrate and run the look-ahead audit, then stop
         type: boolean
         default: false
-  schedule:
-    # 16:00 UTC = 21:30 IST, Monday-Friday.
-    - cron: "0 16 * * 1-5"
+  # Schedule removed — manual workflow_dispatch runs only to avoid GCP Cloud Run costs.
 
 permissions:
   contents: read

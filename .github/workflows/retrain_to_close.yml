@@ -74,10 +74,7 @@ on:
         required: false
         type: boolean
         default: true
-  # Nightly retrain at 20:15 IST (14:45 UTC), after the 19:15 IST F&O sync. Enabled after the
-  # first two manual runs passed. Set the repo variable RETRAIN_SCHEDULE=off to pause it.
-  schedule:
-    - cron: "45 14 * * 1-5"
+  # Schedule removed — manual workflow_dispatch runs only to avoid GCP Cloud Run costs.
 
 permissions:
   contents: read
