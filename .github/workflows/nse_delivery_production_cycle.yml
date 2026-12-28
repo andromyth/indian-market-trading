@@ -252,9 +252,10 @@ jobs:
         if: steps.target.outputs.target_date != ''
         run: python -u validate_delivery_prediction_ledger.py
 
-      - name: Validate matured 30-minute Intraday predictions against target bars
-        if: steps.target.outputs.target_date != ''
-        run: python -u validate_intraday_session_close_predictions.py --lookback-calendar-days 14
+      # PAUSED (intraday disabled 2026-12-28 — uncomment to resume intraday validation):
+      # - name: Validate matured 30-minute Intraday predictions against target bars
+      #   if: steps.target.outputs.target_date != ''
+      #   run: python -u validate_intraday_session_close_predictions.py --lookback-calendar-days 14
 
       - name: Update daywise Delivery prediction-vs-actual CSV ledger with actuals
         if: steps.target.outputs.target_date != ''
