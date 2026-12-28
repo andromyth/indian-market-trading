@@ -2151,8 +2151,13 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     session_dt = res.get("session_date") or "—"
     eligible_n = int(res.get("eligible_count") or 0)
 
+    ver_label = "v5 XGBoost+Ranker" if "v5" in str(res.get("version", "")).lower() else "v3.1 XGBoost"
+    exp_pct = 100.0 if res.get("target_exposure_pct") is None else float(res.get("target_exposure_pct"))
+    breadth_pct = res.get("market_breadth_pct")
+    breadth_txt = f" · Breadth {float(breadth_pct):.1f}%" if breadth_pct is not None else ""
     st.caption(
         f"Data through {session_dt} · {eligible_n:,} eligible stocks · "
+        f"{ver_label} · Exposure {exp_pct:.0f}%{breadth_txt} · "
         "v4 rank uses 60% of the five-session score and 40% of the ten-session score."
     )
     top_df = res.get("top_picks")

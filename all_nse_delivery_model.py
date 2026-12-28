@@ -2014,6 +2014,10 @@ SWING_V3_1_10D_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/swing_10d_v3_1_xgb_gpu.joblib"
 SWING_V3_1_MANIFEST_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/SWING_V3_1_MANIFEST.json"
 SWING_V3_1_PRECOMPUTED_UNIVERSE_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet"
 SWING_V3_1_PRECOMPUTED_STATUS_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V3_1_STATUS.json"
+SWING_V5_DRIVE_DIR = f"{DRIVE_MODEL_ROOT}/swing_v5_gpu"
+SWING_V5_5D_REMOTE = f"{SWING_V5_DRIVE_DIR}/swing_5d_v5_xgb_gpu.joblib"
+SWING_V5_10D_REMOTE = f"{SWING_V5_DRIVE_DIR}/swing_10d_v5_xgb_gpu.joblib"
+SWING_V5_MANIFEST_REMOTE = f"{SWING_V5_DRIVE_DIR}/SWING_V5_MANIFEST.json"
 SWING_SELECTION_VERSION = "v4-predictions-1"
 
 _SWING_V3_MODEL_CACHE: dict[str, Any] = {}
@@ -2030,7 +2034,7 @@ def _patch_xgb_cpu_inference(obj: Any) -> Any:
             obj.set_params(device="cpu")
         except Exception:
             pass
-    for attr in ("classifier_", "regressor_", "hgb_", "linear_"):
+    for attr in ("classifier_", "regressor_", "ranker_", "hgb_", "linear_"):
         sub = getattr(obj, attr, None)
         if sub is not None and sub is not obj:
             _patch_xgb_cpu_inference(sub)
@@ -2050,23 +2054,48 @@ def _load_swing_v3_models() -> tuple[dict[str, Any], dict[str, Any], dict[str, A
             _SWING_V3_MODEL_CACHE["manifest"],
         )
 
-    local_dir = CACHE_ROOT / "swing_v3_1_gpu"
-    local_dir.mkdir(parents=True, exist_ok=True)
-    p5 = local_dir / "swing_5d_v3_1_xgb_gpu.joblib"
-    p10 = local_dir / "swing_10d_v3_1_xgb_gpu.joblib"
-    p_man = local_dir / "SWING_V3_1_MANIFEST.json"
-
-    if not p5.exists() or p5.stat().st_size == 0:
-        _drive_download(SWING_V3_1_5D_REMOTE, p5)
-    if not p10.exists() or p10.stat().st_size == 0:
-        _drive_download(SWING_V3_1_10D_REMOTE, p10)
-    manifest: dict[str, Any] = {}
+    # Prefer v5 GPU bundles if uploaded to Drive; fall back cleanly to v3.1 bundles
+    v5_dir = CACHE_ROOT / "swing_v5_gpu"
+    v5_dir.mkdir(parents=True, exist_ok=True)
+    p5_v5 = v5_dir / "swing_5d_v5_xgb_gpu.joblib"
+    p10_v5 = v5_dir / "swing_10d_v5_xgb_gpu.joblib"
+    p_man_v5 = v5_dir / "SWING_V5_MANIFEST.json"
+    loaded_v5 = False
     try:
-        if not p_man.exists() or p_man.stat().st_size == 0:
-            _drive_download(SWING_V3_1_MANIFEST_REMOTE, p_man)
-        manifest = json.loads(p_man.read_text(encoding="utf-8"))
+        if not p5_v5.exists() or p5_v5.stat().st_size == 0:
+            _drive_download(SWING_V5_5D_REMOTE, p5_v5)
+        if not p10_v5.exists() or p10_v5.stat().st_size == 0:
+            _drive_download(SWING_V5_10D_REMOTE, p10_v5)
+        if p5_v5.exists() and p5_v5.stat().st_size > 0 and p10_v5.exists() and p10_v5.stat().st_size > 0:
+            p5, p10 = p5_v5, p10_v5
+            loaded_v5 = True
+            try:
+                if not p_man_v5.exists() or p_man_v5.stat().st_size == 0:
+                    _drive_download(SWING_V5_MANIFEST_REMOTE, p_man_v5)
+                manifest = json.loads(p_man_v5.read_text(encoding="utf-8"))
+            except Exception:
+                manifest = {"version": "v5_xgb_ranker_gpu"}
     except Exception:
-        manifest = {"version": "v3.1_xgb_gpu"}
+        loaded_v5 = False
+
+    if not loaded_v5:
+        local_dir = CACHE_ROOT / "swing_v3_1_gpu"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        p5 = local_dir / "swing_5d_v3_1_xgb_gpu.joblib"
+        p10 = local_dir / "swing_10d_v3_1_xgb_gpu.joblib"
+        p_man = local_dir / "SWING_V3_1_MANIFEST.json"
+
+        if not p5.exists() or p5.stat().st_size == 0:
+            _drive_download(SWING_V3_1_5D_REMOTE, p5)
+        if not p10.exists() or p10.stat().st_size == 0:
+            _drive_download(SWING_V3_1_10D_REMOTE, p10)
+        manifest = {}
+        try:
+            if not p_man.exists() or p_man.stat().st_size == 0:
+                _drive_download(SWING_V3_1_MANIFEST_REMOTE, p_man)
+            manifest = json.loads(p_man.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = {"version": "v3.1_xgb_gpu"}
 
     b5 = joblib.load(p5)
     b10 = joblib.load(p10)
@@ -2184,17 +2213,70 @@ def _score_swing_v3_frame(
     z10 = b10["model"].predict_z(X10)
     r10 = b10["model"].predict_return(X10, sigma_daily=sig)
 
+    base_s5 = 0.5 * logit(p5) + 0.5 * np.clip(z5, -4.0, 4.0)
+    rk5 = b5["model"].predict_rank_score(X5) if hasattr(b5["model"], "predict_rank_score") else None
+    if rk5 is not None:
+        w5 = float(getattr(b5["model"], "ranker_weight", 0.35))
+        s5 = (1.0 - w5) * base_s5 + w5 * np.clip(rk5, -4.0, 4.0)
+    else:
+        s5 = base_s5
+
+    base_s10 = 0.5 * logit(p10) + 0.5 * np.clip(z10, -4.0, 4.0)
+    rk10 = b10["model"].predict_rank_score(X10) if hasattr(b10["model"], "predict_rank_score") else None
+    if rk10 is not None:
+        w10 = float(getattr(b10["model"], "ranker_weight", 0.35))
+        s10 = (1.0 - w10) * base_s10 + w10 * np.clip(rk10, -4.0, 4.0)
+    else:
+        s10 = base_s10
+
     today["symbol"] = today["symbol"].astype(str).str.strip().str.upper()
     if corporate_actions is not None and "ca_review" not in today:
         # A successful feed with no matching events leaves the input unchanged.
         today["ca_review"] = False
     today["prob_up_5d"] = np.round(p5, 4)
     today["pred_ret_5d_pct"] = np.round(r5 * 100.0, 2)
-    today["score_5d"] = 0.5 * logit(p5) + 0.5 * np.clip(z5, -4.0, 4.0)
+    today["score_5d"] = s5
     today["prob_up_10d"] = np.round(p10, 4)
     today["pred_ret_10d_pct"] = np.round(r10 * 100.0, 2)
-    today["score_10d"] = 0.5 * logit(p10) + 0.5 * np.clip(z10, -4.0, 4.0)
-    today["blend_score"] = np.round(0.60 * today["score_5d"] + 0.40 * today["score_10d"], 4)
+    today["score_10d"] = s10
+    raw_blend = 0.60 * s5 + 0.40 * s10
+
+    # v5 2-day EMA score smoothing (alpha = 2/3) when a prior session is available
+    unique_dts = np.sort(aug["_dt"].dropna().unique())
+    if len(unique_dts) >= 2:
+        prev_df = aug[aug["_dt"] == unique_dts[-2]].copy().reset_index(drop=True)
+        if not prev_df.empty and "symbol" in prev_df.columns:
+            X5_p = prev_df.reindex(columns=b5["features"])
+            p5_p = b5["model"].predict_proba(X5_p)[:, 1]
+            z5_p = b5["model"].predict_z(X5_p)
+            s5_p = 0.5 * logit(p5_p) + 0.5 * np.clip(z5_p, -4.0, 4.0)
+            rk5_p = b5["model"].predict_rank_score(X5_p) if hasattr(b5["model"], "predict_rank_score") else None
+            if rk5_p is not None:
+                w5 = float(getattr(b5["model"], "ranker_weight", 0.35))
+                s5_p = (1.0 - w5) * s5_p + w5 * np.clip(rk5_p, -4.0, 4.0)
+
+            X10_p = prev_df.reindex(columns=b10["features"])
+            p10_p = b10["model"].predict_proba(X10_p)[:, 1]
+            z10_p = b10["model"].predict_z(X10_p)
+            s10_p = 0.5 * logit(p10_p) + 0.5 * np.clip(z10_p, -4.0, 4.0)
+            rk10_p = b10["model"].predict_rank_score(X10_p) if hasattr(b10["model"], "predict_rank_score") else None
+            if rk10_p is not None:
+                w10 = float(getattr(b10["model"], "ranker_weight", 0.35))
+                s10_p = (1.0 - w10) * s10_p + w10 * np.clip(rk10_p, -4.0, 4.0)
+
+            prev_map = dict(
+                zip(
+                    prev_df["symbol"].astype(str).str.strip().str.upper(),
+                    0.60 * s5_p + 0.40 * s10_p,
+                )
+            )
+            prev_vals = np.array([prev_map.get(s, rb) for s, rb in zip(today["symbol"], raw_blend)], dtype=float)
+            today["raw_blend_score"] = np.round(raw_blend, 4)
+            today["blend_score"] = np.round((2.0 / 3.0) * raw_blend + (1.0 / 3.0) * prev_vals, 4)
+        else:
+            today["blend_score"] = np.round(raw_blend, 4)
+    else:
+        today["blend_score"] = np.round(raw_blend, 4)
     today["sigma_daily_pct"] = np.round(sig * 100.0, 2)
     return today, str(latest_dt.date())
 
@@ -2360,6 +2442,21 @@ def predict_swing_v3_universe(
         top_df = scored.loc[scored["eligible_rank"].notna()].head(top_n).copy()
         eligible_count = int(scored["eligible_rank"].notna().sum())
         tradable_count = int(scored["is_tradable_swing"].sum()) if "is_tradable_swing" in scored else eligible_count
+
+        b_vals = []
+        for bcol in ("market_breadth_above_ma20", "market_breadth_above_ma50"):
+            if bcol in scored.columns:
+                ser = pd.to_numeric(scored[bcol], errors="coerce").dropna()
+                if len(ser) > 0:
+                    b_vals.append(float(ser.mean()))
+        breadth_pct = round(float(np.mean(b_vals)) * 100.0, 1) if b_vals else manifest.get("market_breadth_pct")
+        if breadth_pct is not None:
+            target_exposure_pct = 30.0 if float(breadth_pct) < 25.0 else (60.0 if float(breadth_pct) < 45.0 else 100.0)
+        elif manifest.get("target_exposure_pct") is not None:
+            target_exposure_pct = float(manifest["target_exposure_pct"])
+        else:
+            target_exposure_pct = 100.0
+
         out = {
             "status": "READY",
             "version": manifest.get("version", "v3.1_xgb_gpu"),
@@ -2369,6 +2466,8 @@ def predict_swing_v3_universe(
             "universe_count": len(scored),
             "eligible_count": eligible_count,
             "selection_version": SWING_SELECTION_VERSION,
+            "target_exposure_pct": target_exposure_pct,
+            "market_breadth_pct": breadth_pct,
             "outlook_status": manifest.get("outlook_status", "UNAVAILABLE"),
             "dhan_entry_inr": manifest.get("dhan_entry_inr"),
             "universe": scored,
