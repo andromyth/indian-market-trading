@@ -530,9 +530,15 @@ def test_drive_store_thread_local_sockets_and_ssl_recovery(monkeypatch):
     store.root_id = "root"
 
     # 1. Each thread gets its own isolated Drive service object.
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        service_ids = list(pool.map(lambda _: id(store.service), range(8)))
-    assert len(set(service_ids)) >= 2
+    ready = threading.Barrier(2)
+
+    def thread_service(_):
+        ready.wait(timeout=10)
+        return store.service
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(thread_service, range(2))
+    assert first is not second
 
     # 2. _download_drive_bytes_raw resets the broken thread-local socket on SSLError and retries cleanly.
     store.reset_thread_service()

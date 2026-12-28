@@ -98,7 +98,7 @@ def unify_bars(backfill: pd.DataFrame | None, live: pd.DataFrame | None,
     ts = bars["Timestamp"]
     mod = ts.dt.hour * 60 + ts.dt.minute
     on_grid = ts.eq(ts.dt.floor("5min"))
-    in_session = (mod >= 9 * 60 + 15) & (mod <= 15 * 60 + 30) & (ts.dt.dayofweek < 5)
+    in_session = (mod >= 9 * 60 + 15) & (mod <= 15 * 60 + 30) & (ts.dt.day_of_week < 5)
     rep["dropped_off_grid"] = int((~on_grid).sum())
     rep["dropped_out_of_session"] = int((on_grid & ~in_session).sum())
     bars = bars.loc[on_grid & in_session]

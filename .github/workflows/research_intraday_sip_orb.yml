@@ -1,0 +1,95 @@
+name: Research intraday SIP+ORB discovery (Drive)
+
+on:
+  push:
+    branches:
+      - research/intraday-sip-orb
+    paths:
+      - ".github/workflows/research_intraday_sip_orb.yml"
+      - "intraday_costs.py"
+      - "scripts/intraday_sip_orb_discovery.py"
+      - "scripts/sip_orb_frozen_data.py"
+      - "scripts/sip_orb_corporate_actions.csv"
+      - "tests/test_intraday_costs.py"
+      - "tests/test_intraday_sip_orb_discovery.py"
+      - "tests/test_sip_orb_frozen_data.py"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode: discover or phase0_audit"
+        required: false
+        default: "discover"
+      run_id:
+        description: "Optional run_id (default: UTC timestamp)"
+        required: false
+        default: ""
+      upload_to_drive:
+        description: "Upload outputs to Drive models/intraday_liquid_mis/sip_orb_discovery/<run_id>"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      MODE: ${{ github.event.inputs.mode || 'discover' }}
+      # Frozen inputs. Change the id only to take a new snapshot on purpose.
+      SNAPSHOT_ID: sip_orb_pre20260507_v1
+      WORK: /tmp/sip_orb_work
+      OUT_DIR: /tmp/sip_orb_outputs
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --disable-pip-version-check \
+            "pandas<3" "pyarrow<25" "numpy<2.3" scipy scikit-learn joblib pytest \
+            google-api-python-client google-auth google-auth-oauthlib
+
+      - name: Run unit tests
+        run: python -m pytest tests/test_intraday_costs.py tests/test_intraday_sip_orb_discovery.py tests/test_sip_orb_frozen_data.py -v
+
+      - name: Set run id
+        id: run
+        env:
+          INPUT_RUN_ID: ${{ github.event.inputs.run_id || '' }}
+        run: echo "run_id=${INPUT_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore or build frozen inputs
+        run: |
+          python -u scripts/sip_orb_frozen_data.py prepare --work "$WORK" --out-dir "$OUT_DIR" \
+            --snapshot-id "$SNAPSHOT_ID" ${{ github.event.inputs.mode == 'phase0_audit' && '--raw-only' || '' }}
+
+      - name: Run discovery or audit
+        env:
+          RUN_ID: ${{ steps.run.outputs.run_id }}
+        run: |
+          if [ "$MODE" = "phase0_audit" ]; then
+            python -u scripts/audit_sip_orb_inventory.py --drive-root "$WORK/adjusted" --output-dir "$OUT_DIR"
+          else
+            python -u scripts/intraday_sip_orb_discovery.py --drive-root "$WORK/adjusted" \
+              --output-dir "$OUT_DIR" --run-id "$RUN_ID"
+          fi
+
+      - name: Upload outputs to Drive
+        if: ${{ always() && steps.run.outputs.run_id != '' && github.event.inputs.upload_to_drive != 'false' }}
+        run: python -u scripts/sip_orb_frozen_data.py upload --out-dir "$OUT_DIR" --run-id "${{ steps.run.outputs.run_id }}"
+
+      - name: Upload discovery artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: intraday-sip-orb-${{ env.MODE }}-${{ steps.run.outputs.run_id }}
+          path: /tmp/sip_orb_outputs
+          retention-days: 30

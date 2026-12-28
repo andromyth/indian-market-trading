@@ -366,7 +366,7 @@ def _daily_block(c_ref: np.ndarray, p_high: np.ndarray, p_low: np.ndarray, p_clo
 
 
 def _dow(idx: pd.DatetimeIndex) -> tuple[np.ndarray, np.ndarray]:
-    ang = 2 * np.pi * np.asarray(idx.dayofweek, float) / 5.0
+    ang = 2 * np.pi * np.asarray(idx.day_of_week, float) / 5.0
     return np.sin(ang), np.cos(ang)
 
 
