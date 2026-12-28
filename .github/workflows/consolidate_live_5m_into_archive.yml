@@ -23,9 +23,10 @@ on:
         type: boolean
         required: false
         default: false
-  schedule:
-    # 11:00 UTC = 16:30 IST, after the 16:05 same-day gap backfill and recovery.
-    - cron: "0 11 * * 1-5"
+  # PAUSED (intraday disabled 2026-12-28 for cost control — uncomment to resume):
+  # schedule:
+  #   # 11:00 UTC = 16:30 IST, after the 16:05 same-day gap backfill and recovery.
+  #   - cron: "0 11 * * 1-5"
 
 permissions:
   contents: read

@@ -21,8 +21,9 @@ on:
   # the loop derives its next boundary from the wall clock, so any firing during
   # the session resumes gap-filling and publishes health. Predictions themselves
   # are produced by the Cloud Run tick; this is the repair + monitoring lane.
-  schedule:
-    - cron: "5,35 3-10 * * 1-5"
+  # PAUSED (intraday disabled 2026-12-28 for cost control — uncomment to resume):
+  # schedule:
+  #   - cron: "5,35 3-10 * * 1-5"
 
 permissions:
   contents: write

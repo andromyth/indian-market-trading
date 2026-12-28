@@ -22,15 +22,16 @@ on:
         description: "Smoke-test run (true/false)"
         required: false
         default: "false"
-  schedule:
-    # Primary 16:00 IST = 10:30 UTC.
-    - cron: "30 10 * * 1-5"
-    # Fallback 16:30 IST = 11:00 UTC. GitHub Actions cron is frequently
-    # delayed or dropped for this repository, so the same-day fallback
-    # re-issues the idempotent Cloud Run Job when the primary never fired.
-    # The dedupe gate below prevents a second execution if the primary
-    # already succeeded.
-    - cron: "0 11 * * 1-5"
+  # PAUSED (intraday/Cloud Run Job disabled 2026-12-28 for cost control — uncomment to resume):
+  # schedule:
+  #   # Primary 16:00 IST = 10:30 UTC.
+  #   - cron: "30 10 * * 1-5"
+  #   # Fallback 16:30 IST = 11:00 UTC. GitHub Actions cron is frequently
+  #   # delayed or dropped for this repository, so the same-day fallback
+  #   # re-issues the idempotent Cloud Run Job when the primary never fired.
+  #   # The dedupe gate below prevents a second execution if the primary
+  #   # already succeeded.
+  #   - cron: "0 11 * * 1-5"
 
 permissions:
   contents: read

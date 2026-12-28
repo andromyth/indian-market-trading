@@ -2,8 +2,9 @@ name: Monitor native 5m backfill job (read only)
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "*/30 * * * *"
+  # PAUSED (intraday disabled 2026-12-28 for cost control — uncomment to resume):
+  # schedule:
+  #   - cron: "*/30 * * * *"
 
 permissions:
   contents: read

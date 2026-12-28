@@ -2,9 +2,10 @@ name: Intraday selection archive research (Drive only)
 
 on:
   workflow_dispatch:
-  schedule:
-    # 20:30 IST, after the native archive consolidation.
-    - cron: "0 15 * * 1-5"
+  # PAUSED (intraday disabled 2026-12-28 for cost control — uncomment to resume):
+  # schedule:
+  #   # 20:30 IST, after the native archive consolidation.
+  #   - cron: "0 15 * * 1-5"
 
 permissions:
   contents: read

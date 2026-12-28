@@ -9,10 +9,11 @@ name: Prediction schedule watchdog
 # in-session backlog drain remains the primary guarantee.
 on:
   workflow_dispatch:
-  schedule:
-    # Every 10 minutes; the in-script gate restricts work to 09:15–15:30 IST on
-    # NSE trading days.
-    - cron: "*/10 * * * 1-5"
+  # PAUSED (intraday disabled 2026-12-28 for cost control — uncomment to resume):
+  # schedule:
+  #   # Every 10 minutes; the in-script gate restricts work to 09:15–15:30 IST on
+  #   # NSE trading days.
+  #   - cron: "*/10 * * * 1-5"
 
 permissions:
   actions: write

@@ -8,11 +8,12 @@ name: Backfill same-day missing 5m history
 # reconstructs/repairs missing canonical snapshots from genuine provider archive bars.
 # It never touches the live Cloud Run worker during market hours.
 on:
-  schedule:
-    # 15:35 IST (10:05 UTC) right after the 15:30 cash close and 15:32 Cloud Run
-    # finalize tick, plus fallback slots because GitHub cron can throttle.
-    - cron: "5 10 * * 1-5"
-    - cron: "35 10,12,14 * * 1-5"
+  # PAUSED (intraday disabled 2026-12-28 for cost control — uncomment to resume):
+  # schedule:
+  #   # 15:35 IST (10:05 UTC) right after the 15:30 cash close and 15:32 Cloud Run
+  #   # finalize tick, plus fallback slots because GitHub cron can throttle.
+  #   - cron: "5 10 * * 1-5"
+  #   - cron: "35 10,12,14 * * 1-5"
   workflow_dispatch:
     inputs:
       date:

@@ -14,8 +14,9 @@ on:
   # GitHub cron is UTC; the Python guard restricts execution to 09:15–15:25 IST
   # on NSE trading days. Cloud Run alone collects INDstocks quotes/history.
   # Single post-close safety compile; in-session prediction runs in Cloud Run.
-  schedule:
-    - cron: "59 9 * * 1-5"
+  # PAUSED (intraday disabled 2026-12-28 for cost control — uncomment to resume):
+  # schedule:
+  #   - cron: "59 9 * * 1-5"
 permissions:
   contents: read
 

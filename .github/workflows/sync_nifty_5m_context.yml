@@ -11,9 +11,10 @@ on:
         description: "Optional inclusive IST end date YYYY-MM-DD (blank = now)"
         required: false
         default: ""
+  # PAUSED (intraday disabled 2026-12-28 for cost control — uncomment to resume):
   # 19:00 IST on weekdays (before 19:15 IST F&O sync and 20:15 IST retrain).
-  schedule:
-    - cron: "30 13 * * 1-5"
+  # schedule:
+  #   - cron: "30 13 * * 1-5"
 
 permissions:
   contents: read
