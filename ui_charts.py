@@ -21,6 +21,8 @@ from slot_table import build_slot_table_rows
 
 # Display only. See INTRADAY_PAUSED.md before restoring the original navigation.
 INTRADAY_UI_PAUSED = True
+# Set to False to restore the separate Momentum Basket in delivery mode.
+SWING_ONLY_UI = INTRADAY_UI_PAUSED
 
 
 def inject_terminal_theme_css() -> None:

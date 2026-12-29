@@ -31,7 +31,10 @@ from monitor_blend_ma10_mom60_health import (
 )
 from nse_corporate_actions_layer import DEFAULT_CACHE_DIR
 from persistent_store import GoogleDriveStore
-from ui_charts import INTRADAY_UI_PAUSED
+from ui_charts import INTRADAY_UI_PAUSED, SWING_ONLY_UI
+
+if SWING_ONLY_UI:
+    st.stop()
 
 LOCAL_TARGETS_LATEST = DEFAULT_CACHE_DIR / "targets_blend_ma10_mom60_latest.csv"
 LOCAL_TRADES_LATEST = DEFAULT_CACHE_DIR / "trades_blend_ma10_mom60_latest.csv"

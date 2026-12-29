@@ -37,6 +37,7 @@ from forecast_identity import (
 from prediction_ledger import ledger_file_cache_key, load_canonical_records
 from ui_charts import (
     INTRADAY_UI_PAUSED,
+    SWING_ONLY_UI,
     build_horizon_forecast_vs_actual_chart,
     build_intraday_price_chart,
     build_market_breadth_chart,
@@ -2293,7 +2294,7 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
         f"Opening and news checks completed · Decision {res.get('decision_timestamp', '—')} · Data through {session_dt} · {eligible_n:,} eligible stocks · "
         f"{res.get('version', 'v3.1_xgb_gpu')} / {res.get('selection_version', 'v4-predictions-1')}"
     )
-    amount = res.get("dhan_entry_inr") or DEFAULT_TRADE_INR
+    amount = st.session_state.get("swing_entry_value") or res.get("dhan_entry_inr") or DEFAULT_TRADE_INR
     top_df = res.get("top_picks")
     # Each field has a data key, display label and format shared by the row and its details.
     opening = (("live_open_price", "Open", "₹{:,.2f}"), ("live_gap_pct", "Gap", "{:+.2f}%"))
@@ -2337,6 +2338,7 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
                 step=500.0, format="%.2f", key="swing_dhan_entry",
                 help="Purchase turnover before charges. Changing it leaves all ranks and price estimates unchanged.",
             )
+            st.session_state["swing_entry_value"] = amount
         else:
             st.info("Absolute estimates unavailable. The next successful pre-open history update will refresh them.")
         table = swing_prediction_table(top_df, session_dt, amount)
@@ -3047,7 +3049,8 @@ def _render_paper_desk():
 
     render_paper_trading(
         _cached_paper_trading_snapshot,
-        delivery_prediction_loader=_cached_paper_trading_7day_forecast,
+        delivery_prediction_loader=None if SWING_ONLY_UI else _cached_paper_trading_7day_forecast,
+        swing_loader=_cached_swing_v3_1_universe if SWING_ONLY_UI else None,
         available_symbols=paper_symbols,
         intraday_chart_loader=_paper_intraday_chart_loader,
         daily_history_loader=_cached_daily_ohlc_history,
@@ -3139,7 +3142,9 @@ if interface_mode == "Live Test":
         home = st.Page(_render_desk_status, title="Swing delivery", default=True)
         page = st.navigation([
             home,
-            st.Page("pages/2_Delivery_Momentum_Basket.py", title="Momentum basket"),
+            *([] if SWING_ONLY_UI else [
+                st.Page("pages/2_Delivery_Momentum_Basket.py", title="Momentum basket"),
+            ]),
             st.Page(render_prediction_history, title="Prediction history", url_path="delivery-history"),
             st.Page(st.fragment(_render_paper_desk), title="Paper trading", url_path="delivery-paper"),
         ])
@@ -3157,8 +3162,12 @@ if interface_mode == "Live Test":
             key="trading_workspace", label_visibility="collapsed", width="stretch",
         ) or _delivery_workspaces[0]
         if workspace == "Stock Finder":
-            from stock_finder import render_delivery_finder
-            render_delivery_finder(_drive_store_resource, refresh_revision)
+            if SWING_ONLY_UI:
+                from stock_finder import render_swing_finder
+                render_swing_finder(_cached_swing_v3_1_universe, refresh_revision)
+            else:
+                from stock_finder import render_delivery_finder
+                render_delivery_finder(_drive_store_resource, refresh_revision)
             st.stop()
         active_workspace = workspace
     else:
