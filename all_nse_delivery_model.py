@@ -2335,7 +2335,7 @@ def predict_swing_v3_universe(
                 if (not pre_df.empty and status_meta.get("status") == "READY"
                         and status_meta.get("session_date") == expected.isoformat()
                         and status_meta.get("version") == SWING_DEFAULT_MODEL_VERSION
-                        and status_meta.get("selection_version") == SWING_SELECTION_VERSION
+                        and status_meta.get("selection_version") in (SWING_SELECTION_VERSION, "v4-eligible-actions-1")
                         and not {"raw_blend_score", "target_exposure_pct", "market_breadth_pct"}.intersection(status_meta)
                         and "raw_blend_score" not in pre_df.columns
                         and {"blend_score", "is_tradable_swing", "ca_review"}.issubset(pre_df.columns)):
