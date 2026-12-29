@@ -2176,6 +2176,79 @@ def _swing_rank_movement(top_df: pd.DataFrame, session_date: str, horizon: int,
     return movement
 
 
+def _swing_table_html(table: pd.DataFrame, pairs: list, details: list) -> str:
+    """One disclosure per stock. The browser expands it without rerunning the dashboard."""
+    style = """
+    <style>
+    .swing-picks {container-type:inline-size; font-variant-numeric:tabular-nums; font-size:.89rem}
+    .swing-picks table {width:100%; table-layout:fixed; border-collapse:collapse; color:inherit}
+    .swing-picks td, .swing-picks th {padding:0; border:0; text-align:left; font-size:inherit}
+    .swing-picks .line {display:grid; grid-template-columns: minmax(13rem,2.2fr) repeat(4,minmax(0,1fr));
+        align-items:center; gap:.5rem; padding:.48rem .65rem; overflow-wrap:anywhere}
+    .swing-picks .line > span:not(:first-child) {text-align:right}
+    .swing-picks .line small {display:block; font-size:.77rem; opacity:.82}
+    .swing-picks .line em {display:none; font-style:normal; font-size:.75rem}
+    .swing-picks summary {cursor:pointer; list-style:none; border-top:1px solid #94a3b842}
+    .swing-picks summary::-webkit-details-marker {display:none}
+    .swing-picks th, .swing-picks summary:hover, .swing-picks details[open] {background:#7997b515}
+    .swing-picks summary:focus-visible {outline:2px solid #0d9488; outline-offset:-2px}
+    .swing-picks summary b:before {content:"▸ "; color:#0d9488}
+    .swing-picks details[open] summary b:before {content:"▾ "}
+    .swing-picks .moves {display:flex; flex-wrap:wrap; gap:.2rem .7rem; font-size:.77rem}
+    .swing-picks .up {color:#087458; background:#def7ec}
+    .swing-picks .down {color:#a12c37; background:#ffe8e9}
+    .swing-picks .fields {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(10rem,100%),1fr));
+        gap:.65rem; padding:.6rem .85rem .9rem; overflow-wrap:anywhere}
+    .swing-picks .fields span:last-child {grid-column:1/-1}
+    .swing-picks .fields small {display:block; opacity:.76}
+    @container (max-width: 44rem) {
+        .swing-picks thead {display:none}
+        .swing-picks .line {grid-template-columns:repeat(4,minmax(0,1fr))}
+        .swing-picks .line > span:first-child {grid-column:1/-1; display:flex; flex-wrap:wrap; gap:.3rem 1rem}
+        .swing-picks .line > span:not(:first-child) {text-align:left}
+        .swing-picks .line em {display:inline; opacity:.8}
+        .swing-picks .line small {opacity:1}
+    }
+    @container (max-width: 33rem) {
+        .swing-picks .line {grid-template-columns:repeat(2,minmax(0,1fr))}
+        .swing-picks .moves {flex-basis:100%}
+    }
+    </style>
+    """
+    header = "".join(f"<span>{html.escape(first[1])}<small>{html.escape(second[1])}</small></span>"
+                     for first, second in pairs)
+
+    def value(row, field):
+        key, _, fmt = field
+        raw = row.get(key)
+        if pd.isna(raw) or not str(raw).strip():
+            return "—"
+        return html.escape(fmt.format(raw))
+
+    rows = []
+    for row in table.to_dict("records"):
+        moves = []
+        for days in (5, 7, 10):
+            move = row[f"rank_move_{days}d"]
+            tone = "up" if move.startswith("↑") else "down" if move.startswith("↓") else ""
+            moves.append(f'<span class="{tone}">{days}D {html.escape(move)}</span>')
+        stock = (f'<b>#{int(row["eligible_rank"])} {html.escape(str(row["symbol"]))}</b> '
+                 f'<strong title="Opening price source">{html.escape(row["open_source_code"])}</strong>'
+                 f'<span class="moves">{"".join(moves)}</span>')
+        cells = "".join(
+            f"<span><em>{html.escape(first[1])} </em>{value(row, first)}"
+            f"<small><em>{html.escape(second[1])} </em>{value(row, second)}</small></span>"
+            for first, second in pairs
+        )
+        fields = "".join(f"<span><small>{html.escape(field[1])}</small>{value(row, field)}</span>"
+                         for field in details)
+        rows.append(f'<tr><td colspan="5"><details><summary class="line"><span>{stock}</span>{cells}'
+                    f'</summary><div class="fields">{fields}</div></details></td></tr>')
+    return (style + '<div class="swing-picks"><table aria-label="Swing delivery predictions">'
+            '<thead><tr><th colspan="5"><div class="line"><span>Stock · Source<small>Rank change</small></span>'
+            f'{header}</div></th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+
+
 def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     """Show the highest-ranked swing forecasts before the selected symbol's outlook."""
     from swing_v3_1_preopen_scoring import DEFAULT_TRADE_INR, swing_prediction_table
@@ -2198,33 +2271,35 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
 
     st.caption(
         f"Opening and news checks completed · Decision {res.get('decision_timestamp', '—')} · Data through {session_dt} · {eligible_n:,} eligible stocks · "
-        f"{res.get('version', 'v3.1_xgb_gpu')} / {res.get('selection_version', 'v4-predictions-1')} · "
-        "v4 rank uses 60% of the five-session score and 40% of the ten-session score."
+        f"{res.get('version', 'v3.1_xgb_gpu')} / {res.get('selection_version', 'v4-predictions-1')}"
     )
     amount = res.get("dhan_entry_inr") or DEFAULT_TRADE_INR
     top_df = res.get("top_picks")
-    number = st.column_config.NumberColumn
-    guards = {
-        "gap_guard_status": "Gap check",
-        "live_gap_pct": number("Gap", format="%+.2f%%"),
-        "live_open_price": number("Verified session open", format="₹%.2f"),
-        "live_open_provider": "Opening price provider",
-        "close": number(f"Prev Close ({session_dt})", format="₹%.2f"),
-        "price_band_status": "EOD price bands",
-        "news_guard_status": "News check",
-        "brokerage_house": "Brokerage",
-        "brokerage_action": "Call",
-        "brokerage_target_price": number("Broker target", format="₹%.2f"),
-        "brokerage_headline": "Headline",
-    }
+    # Each field has a data key, display label and format shared by the row and its details.
+    opening = (("live_open_price", "Open", "₹{:,.2f}"), ("live_gap_pct", "Gap", "{:+.2f}%"))
+    checks = [
+        ("close", "Previous close", "₹{:,.2f}"),
+        ("live_open_provider", "Opening source", "{}"),
+        ("gap_guard_status", "Gap check", "{}"),
+        ("price_band_status", "EOD price bands", "{}"),
+        ("news_guard_status", "News check", "{}"),
+        ("brokerage_house", "Brokerage", "{}"),
+        ("brokerage_action", "Call", "{}"),
+        ("brokerage_target_price", "Broker target", "₹{:,.2f}"),
+        ("brokerage_headline", "Headline", "{}"),
+    ]
     suppressed = res.get("suppressed")
     if isinstance(suppressed, pd.DataFrame) and not suppressed.empty:
-        st.warning(f"{len(suppressed)} stocks suppressed across the universe. Eligible replacements fill the Top 20.")
-        warnings = {"rank": "Original rank", "symbol": "Symbol", "swing_filter_reason": "EOD filter",
-                    "ret_1d_pct": number("EOD move", format="%+.2f%%"), **guards}
-        with st.expander("Suppressed stocks and warnings", expanded=True):
-            st.dataframe(suppressed.reindex(columns=list(warnings)), column_config=warnings,
-                         hide_index=True, width="stretch", height=min(320, 42 + 35 * len(suppressed)))
+        with st.expander(f"{len(suppressed):,} suppressed stocks · View warnings"):
+            st.caption("Eligible replacements fill the Top 20. Select an excluded stock for its checks.")
+            symbol = st.selectbox("Suppressed stock", suppressed["symbol"].tolist(), key="swing_excluded")
+            excluded = suppressed.loc[suppressed["symbol"].eq(symbol)].iloc[0]
+            warnings = [("rank", "Original rank", "{}"), ("swing_filter_reason", "EOD filter", "{}"),
+                        ("ret_1d_pct", "EOD move", "{:+.2f}%"), *opening, *checks]
+            st.html("<div style='overflow-wrap:anywhere'>" + "<br>".join(
+                f"{label} · {html.escape(fmt.format(excluded[key])) if pd.notna(excluded.get(key)) else '—'}"
+                for key, label, fmt in warnings
+            ) + "</div>")
     if isinstance(top_df, pd.DataFrame) and not top_df.empty:
         if top_df.gap_guard_status.eq("NO_LIVE_QUOTE").any():
             st.warning("NO_LIVE_QUOTE means the gap is unchecked. Verify the session open before using these rows.")
@@ -2246,7 +2321,11 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
             st.info("Absolute estimates unavailable. The next successful pre-open history update will refresh them.")
         table = swing_prediction_table(top_df, session_dt, amount)
         for horizon in (5, 7, 10):
-            movement = _swing_rank_movement(top_df, session_dt, horizon, refresh_rev)
+            try:
+                movement = _swing_rank_movement(top_df, session_dt, horizon, refresh_rev)
+            except Exception:
+                # A Drive listing failure must not hide the published picks.
+                movement = {}
             values = table["symbol"].astype(str).str.upper().map(movement).fillna("—")
             table["rank_move_{}d".format(horizon)] = values
             def movement_label(value, period=horizon):
@@ -2261,104 +2340,70 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
         provider = top_df.get("live_open_provider", pd.Series(index=top_df.index, dtype=object))
         provider = provider.fillna("").astype(str).str.lower()
         table["open_source_code"] = np.select(
-            [provider.str.contains("nse"), provider.str.contains("yahoo|yfinance")],
+            [provider.str.contains("nse").to_numpy(dtype=bool),
+             provider.str.contains("yahoo|yfinance").to_numpy(dtype=bool)],
             ["N", "Y"], default="—",
         )
 
-        number = st.column_config.NumberColumn
-        config = {
-            "eligible_rank": number("Rank", width="small"),
-            "symbol": st.column_config.TextColumn("Symbol", width="small"),
-            **guards,
-        }
         if mode == "Relative ranking":
-            st.caption("Probability of beating the median stock return and forecast excess in "
-                       "percentage points (pp). A stock can beat the median and still lose value.")
-            config.update({
-                "blend_score": number("Score", format="%.4f"),
-                "prob_beat_median_5d_pct": number("5D beat median", format="%.2f%%"),
-                "pred_excess_5d_pp": number("5D excess (pp)", format="%+.2f"),
-                "prob_beat_median_10d_pct": number("10D beat median", format="%.2f%%"),
-                "pred_excess_10d_pp": number("10D excess (pp)", format="%+.2f"),
-                "sigma_daily_pct": number("Daily volatility", format="%.2f%%"),
-                "delivery_pct": number("Delivery", format="%.2f%%"),
-                "ca_last_ex_date": "Last adjustment",
-            })
+            pairs = [
+                opening,
+                (("blend_score", "Score", "{:.4f}"), ("delivery_pct", "Delivery", "{:.2f}%")),
+                *[((f"prob_beat_median_{d}d_pct", f"{d}D beat", "{:.2f}%"),
+                   (f"pred_excess_{d}d_pp", f"{d}D excess (pp)", "{:+.2f}")) for d in (5, 10)],
+            ]
+            details = [("sigma_daily_pct", "Daily volatility", "{:.2f}%"),
+                       ("ca_last_ex_date", "Last adjustment", "{}"), *checks]
         else:
             h = int(mode.split()[0])
-            st.caption(
-                f"Next open to the open {h} sessions later · Dhan delivery on ₹{amount:,.2f} per stock. "
-                "P(profit) is the share of comparable trades profitable after fees. Blank cells mean insufficient data."
-            )
-            if h == 7:
-                st.caption("7D is estimated from actual seven-session historical outcomes; it is not a separately trained XGBoost model.")
+            pairs = [
+                opening,
+                ((f"price_p50_{h}d", "Median price", "₹{:,.2f}"),
+                 (f"gross_return_{h}d_pct", "Mean return", "{:+.2f}%")),
+                ((f"net_return_{h}d_pct", "Mean net", "{:+.2f}%"),
+                 (f"mean_pnl_inr_{h}d", "Mean net P&L", "₹{:,.2f}")),
+                ((f"prob_net_profit_{h}d_pct", "P(profit)", "{:.1f}%"),
+                 (f"net_p10_{h}d_pct", "Net P10", "{:+.2f}%")),
+            ]
+            details = [(f"price_p10_{h}d", "Price P10", "₹{:,.2f}"),
+                       (f"price_p90_{h}d", "Price P90", "₹{:,.2f}"),
+                       (f"mean_fees_inr_{h}d", "Mean fees", "₹{:,.2f}"),
+                       (f"dates_{h}d", "Sample dates", "{:.0f}"), *checks]
             if h == 10:
                 st.caption(
                     "10-session caution · Across NSE stocks on 24 dates in 2026, the average profit "
                     "estimate at ₹10,000 was 45.6%. Only 41.8% finished positive. "
                     "This check covered the wider market and cannot establish Top 20 accuracy."
                 )
-            config.update({
-                f"gross_return_{h}d_pct": number("Mean return", format="%+.2f%%"),
-                f"net_return_{h}d_pct": number("Mean net", format="%+.2f%%"),
-                f"prob_net_profit_{h}d_pct": number("P(profit)", format="%.1f%%"),
-                f"net_p10_{h}d_pct": number("Net downside (P10)", format="%+.2f%%"),
-                f"price_p10_{h}d": number("Price P10", format="₹%.2f"),
-                f"price_p50_{h}d": number("Median price", format="₹%.2f"),
-                f"price_p90_{h}d": number("Price P90", format="₹%.2f"),
-                f"mean_fees_inr_{h}d": number("Mean fees", format="₹%.2f"),
-                f"mean_pnl_inr_{h}d": number("Mean net P&L", format="₹%.2f"),
-                f"dates_{h}d": number("Sample dates", format="%d"),
-            })
-            st.caption(
-                "Prices include the overnight gap from the displayed close. P10–P90 spans the middle 80% "
-                "of historical scenarios. One in ten scenarios ended below the P10 net return. "
-                "Losses during the holding period can be larger."
-            )
 
-        summary_config = {
-            "eligible_rank": number("Rank", width="small"),
-            "stock_display": st.column_config.TextColumn(
-                "Stock · rank movement", width="medium",
-                help="The three lines show movement over 5, 7, and 10 sessions.",
-            ),
-            "open_source_code": st.column_config.TextColumn(
-                "Open", width="small", help="Click Source key for N/Y meanings.",
-            ),
-        }
+        with st.popover("Sort & table key"):
+            st.markdown("**N** = NSE · **Y** = Yahoo Finance · **—** = unavailable or unidentified. "
+                        "Open a stock for the full source and checks.")
+            st.write("5D, 7D and 10D compare eligible ranks with earlier NSE sessions. "
+                     "↑ 3 means up three places, ↓ 3 means down three, → 0 means unchanged. "
+                     "NEW means absent from that day's Top 20. A dash means no usable archive.")
+            st.write("The v4 rank uses 60% of the five-session score and 40% of the ten-session score.")
+            sort_fields = {"Rank": "eligible_rank", "Symbol": "symbol"}
+            sort_fields.update({label: key for pair in pairs for key, label, _ in pair})
+            sort_fields.update({label: key for key, label, _ in details})
+            sort_by = st.selectbox("Sort by", list(sort_fields), key=f"swing_sort_{mode}")
+            descending = st.checkbox("Descending", key=f"swing_desc_{mode}")
+        ordered = table.sort_values(sort_fields[sort_by], ascending=not descending, kind="stable")
+        st.html(_swing_table_html(ordered, pairs, details))
         if mode == "Relative ranking":
-            summary_columns = [
-                "eligible_rank", "stock_display", "open_source_code",
-                "prob_beat_median_5d_pct", "pred_excess_5d_pp",
-                "prob_beat_median_10d_pct", "pred_excess_10d_pp",
-            ]
-            summary_config.update({
-                "prob_beat_median_5d_pct": number("5D beat", width="small", format="%.1f%%"),
-                "pred_excess_5d_pp": number("5D excess", width="small", format="%+.1f"),
-                "prob_beat_median_10d_pct": number("10D beat", width="small", format="%.1f%%"),
-                "pred_excess_10d_pp": number("10D excess", width="small", format="%+.1f"),
-            })
+            st.caption("Beat is the probability of beating the median stock return. Excess is in "
+                       "percentage points (pp). A stock can beat the median and still lose value.")
         else:
-            summary_columns = [
-                "eligible_rank", "stock_display", "open_source_code",
-                f"prob_net_profit_{h}d_pct", f"net_return_{h}d_pct",
-                f"net_p10_{h}d_pct", f"price_p50_{h}d",
-            ]
-            summary_config.update({
-                f"prob_net_profit_{h}d_pct": number("P(profit)", width="small", format="%.0f%%"),
-                f"net_return_{h}d_pct": number("Mean net", width="small", format="%+.1f%%"),
-                f"net_p10_{h}d_pct": number("Downside P10", width="small", format="%+.1f%%"),
-                f"price_p50_{h}d": number("Median price", width="small", format="₹%.0f"),
-            })
-        st.dataframe(table[summary_columns], column_config=summary_config, width="stretch",
-                     hide_index=True, height=42 + 56 * len(table), row_height=56)
-        with st.popover("Source key"):
-            st.markdown("**N** = NSE opening-price source  ·  **Y** = Yahoo Finance opening-price source  ·  **—** = source not identified")
-        with st.expander("More forecast data and checks"):
-            st.dataframe(table[list(config)], column_config=config, width="stretch",
-                         hide_index=True, height=min(360, 42 + 35 * len(table)))
-        if mode != "Relative ranking":
             with st.expander("How to interpret these estimates"):
+                st.write(
+                    f"Next open to the open {h} sessions later · Dhan delivery on ₹{amount:,.2f} per stock. "
+                    "P(profit) is the share of comparable trades profitable after fees. "
+                    "Prices include the overnight gap from the previous close. P10–P90 spans the middle 80% "
+                    "of historical scenarios. One in ten ended below the P10 net return. "
+                    "Losses during the holding period can be larger."
+                )
+                if h == 7:
+                    st.write("7D uses actual seven-session historical outcomes, without a separate XGBoost model.")
                 st.write(
                     "Each estimate uses 1,000 completed stock windows from the prior three years, "
                     "matched on volatility, turnover and recent momentum across NSE equities. "
