@@ -2199,8 +2199,9 @@ def _swing_table_html(table: pd.DataFrame, pairs: list, details: list) -> str:
     .swing-picks details[open] summary b:before {content:"▾ "}
     .swing-picks .moves {display:flex; flex-wrap:wrap; gap:.2rem .45rem; font-size:.77rem}
     .swing-picks .moves span {white-space:nowrap}
-    .swing-picks .up {color:#087458; background:#def7ec}
-    .swing-picks .down {color:#a12c37; background:#ffe8e9}
+    .swing-picks .moves strong {font-size:1rem; font-weight:800; line-height:1}
+    .swing-picks .up {color:#159447}
+    .swing-picks .down {color:#dc3843}
     .swing-picks .fields {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(10rem,100%),1fr));
         gap:.65rem; padding:.6rem .85rem .9rem; overflow-wrap:anywhere}
     .swing-picks .fields span:last-child {grid-column:1/-1}
@@ -2233,9 +2234,11 @@ def _swing_table_html(table: pd.DataFrame, pairs: list, details: list) -> str:
     for row in table.to_dict("records"):
         moves = []
         for days in _SWING_RANK_SESSIONS:
-            move = row[f"rank_move_{days}d"]
-            tone = "up" if move.startswith("↑") else "down" if move.startswith("↓") else ""
-            moves.append(f'<span class="{tone}">{days}D {html.escape(move)}</span>')
+            move = html.escape(row[f"rank_move_{days}d"])
+            if move.startswith(("↑", "↓")):
+                tone = "up" if move[0] == "↑" else "down"
+                move = f'<strong class="{tone}">{move[0]}</strong>{move[1:]}'
+            moves.append(f"<span>{days}D {move}</span>")
         stock = (f'<b>#{int(row["eligible_rank"])} {html.escape(str(row["symbol"]))}</b> '
                  f'<strong title="Opening price source">{html.escape(row["open_source_code"])}</strong>'
                  f'<span class="moves">{"".join(moves)}</span>')
