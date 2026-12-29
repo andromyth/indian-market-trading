@@ -1,0 +1,20 @@
+name: Verify exact swing rollback tests
+on:
+  push:
+    branches: [ops/test-swing-rollback-20261229]
+    paths: [.github/workflows/test_swing_rollback_20261229.yml]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 655e992b26fe71c5e6fd9e6a0d0c288847845321
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt pytest
+      - name: Run requested tests
+        run: PYTHONPATH="$GITHUB_WORKSPACE" pytest tests/test_delivery_swing_v3_1_serving.py tests/test_delivery_swing_upgrades.py
