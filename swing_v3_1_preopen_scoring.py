@@ -4,7 +4,7 @@
 Runs after the morning PIT snapshot refresh and before the 09:15 IST NSE open:
 1. Loads the saved v3.1 5D & 10D dual-head XGBoost bundles from Google Drive.
 2. Adjusts up to 60 sessions for NSE actions, then scores the latest 30 sessions.
-3. Estimates absolute outcomes independently from the cash and corporate action archives.
+3. Estimates absolute 5D, 7D and 10D outcomes independently from the cash and corporate action archives.
 4. Publishes LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet, LIVE_TOP20_SWING_PICKS_LATEST.csv,
    dated LIVE_TOP20_SWING_PICKS_<session_date>.csv, and LIVE_SWING_V3_1_STATUS.json
    to Google Drive so Streamlit renders the pre-open rankings.
@@ -101,7 +101,7 @@ def run_preopen_scoring(
     session_date = str(res["session_date"])
 
     outlook_status = "UNAVAILABLE"
-    if not top_picks.empty:
+    if not universe.empty:
         # A failed history fetch must not suppress the separate v4 ranking.
         try:
             session = date.fromisoformat(session_date)
@@ -141,6 +141,8 @@ def run_preopen_scoring(
         "top_n": int(top_n),
         "outlook_version": MODEL_VERSION,
         "outlook_status": outlook_status,
+        "outlook_horizons": list(HORIZONS),
+        "outlook_7d_universe_count": int(universe["price_p50_7d"].notna().sum()) if "price_p50_7d" in universe else 0,
         "dhan_entry_inr": trade_inr,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "top_5_symbols": top_picks["symbol"].head(5).astype(str).tolist(),
