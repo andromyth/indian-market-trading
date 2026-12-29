@@ -19,6 +19,10 @@ from forecast_identity import (
 from slot_table import build_slot_table_rows
 
 
+# Display only. See INTRADAY_PAUSED.md before restoring the original navigation.
+INTRADAY_UI_PAUSED = True
+
+
 def inject_terminal_theme_css() -> None:
     """Apply clean fintech broker styling across all application modes."""
     st.markdown(

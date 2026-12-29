@@ -150,9 +150,11 @@ def test_filter_unified_stocks_modes_signals_query_and_actionable():
     assert "KPITTECH" in actionable["Symbol"].tolist()
 
 
-def test_streamlit_apptest_stock_finder_tab_renders_cleanly():
+def test_streamlit_apptest_stock_finder_tab_renders_cleanly(monkeypatch):
     from streamlit.testing.v1 import AppTest
 
+    # Exercise the original two-track finder when the display pause is lifted.
+    monkeypatch.setattr("ui_charts.INTRADAY_UI_PAUSED", False)
     at = AppTest.from_file(str(REPO_ROOT / "app.py"), default_timeout=30)
     at.run()
     assert list(at.exception) == []

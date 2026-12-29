@@ -371,6 +371,42 @@ def _source_chip(label: str, detail: str, ok: bool) -> str:
     )
 
 
+def render_delivery_finder(get_drive_store: Callable, refresh_revision: int) -> None:
+    """Use only the delivery basket for the table, filters and download."""
+    search, action, refresh = st.columns([2, 1, 1], vertical_alignment="bottom")
+    query = search.text_input("Find a stock", placeholder="NSE symbol", key="delivery_find")
+    signal = action.selectbox("Basket action", ["All", "BUY", "SELL", "HOLD", "REWEIGHT"])
+    if refresh.button("Refresh basket", width="stretch"):
+        _load_delivery_basket.clear()
+    targets, trades, source = _load_delivery_basket(_safe_drive_store(get_drive_store), refresh_revision)
+    if targets.empty:
+        st.info("No delivery basket is available yet. Refresh after the next publication.")
+        return
+    stocks = build_unified_stock_table(delivery_targets_df=targets, delivery_trades_df=trades)
+    stocks = filter_unified_stocks(stocks, mode="Delivery", query=query)
+    if signal != "All":
+        stocks = stocks.loc[stocks["Delivery Action"].eq(signal)]
+    st.caption(f"Momentum basket · {source}")
+    if stocks.empty:
+        st.info("No stocks match these filters.")
+        return
+    view = stocks[["Delivery Rank", "Symbol", "LTP (₹)", "Delivery Action", "Delivery Wt %",
+                   "Deliv MA10", "60d Ret %", "Delivery Score", "ADV (₹ Cr)", "Circuit Locked"]]
+    view = view.rename(columns={"LTP (₹)": "Close (₹)"})
+    st.dataframe(view, width="stretch", hide_index=True)
+
+    def open_forecast():
+        st.session_state["trading_selected_root"] = st.session_state["delivery_finder_pick"]
+        st.session_state.pop("trading_stock_selector", None)
+        st.session_state["trading_workspace"] = "Delivery · 7 sessions"
+
+    pick, jump, download = st.columns([2, 1, 1], vertical_alignment="bottom")
+    pick.selectbox("Stock", view["Symbol"].tolist(), key="delivery_finder_pick")
+    jump.button("Open forecast", on_click=open_forecast, width="stretch")
+    download.download_button("Download CSV", view.to_csv(index=False).encode("utf-8"),
+                             file_name="delivery_stocks.csv", mime="text/csv", width="stretch")
+
+
 def render_stock_finder(
     *,
     get_intraday_snapshot: Callable[..., dict[str, Any]],

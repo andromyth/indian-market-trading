@@ -36,6 +36,7 @@ from forecast_identity import (
 )
 from prediction_ledger import ledger_file_cache_key, load_canonical_records
 from ui_charts import (
+    INTRADAY_UI_PAUSED,
     build_horizon_forecast_vs_actual_chart,
     build_intraday_price_chart,
     build_market_breadth_chart,
@@ -1381,47 +1382,56 @@ except Exception:
     _indstocks_latest_quote = _indstocks_test_history = _indstocks_profile = None
 
 st.set_page_config(
-    page_title="NSE Terminal · Live & Paper Trading",
+    page_title="NSE · Swing Delivery" if INTRADAY_UI_PAUSED else "NSE Terminal · Live & Paper Trading",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 inject_terminal_theme_css()
 
-with st.sidebar:
-    st.markdown(
-        """
-        <div style="padding:0.25rem 0 0.6rem;">
-          <div style="font-size:0.72rem;letter-spacing:0.14em;text-transform:uppercase;color:#0f766e;font-weight:800;">NSE Cash Equity</div>
-          <div style="font-size:1.25rem;font-weight:800;color:#0f172a;letter-spacing:-0.02em;">Trading Terminal</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    _pending_nav = st.session_state.pop("_pending_nav_target", None)
-    if isinstance(_pending_nav, tuple) and len(_pending_nav) in (2, 3):
-        _target_mode = _pending_nav[0]
-        _target_root = _pending_nav[1]
-        _target_ws = _pending_nav[2] if len(_pending_nav) == 3 else None
-        st.session_state["terminal_primary_nav"] = _target_mode
-        if _target_root:
-            st.session_state["trading_selected_root"] = str(_target_root).strip().upper()
-        if _target_ws:
-            st.session_state["trading_workspace"] = _target_ws
-    _primary_nav = st.segmented_control(
-        "Terminal Mode",
-        ["Live Desk", "Paper Trading", "Selection"],
-        default="Live Desk",
-        key="terminal_primary_nav",
-        label_visibility="collapsed",
-        width="stretch",
-    )
-    st.divider()
-    _show_research_tools = st.toggle(
-        "Research & Dev Tools",
-        value=False,
-        key="terminal_dev_mode",
-    )
+if INTRADAY_UI_PAUSED:
+    # Old widget values and pending links must not reopen a paused workspace.
+    _primary_nav = "Live Desk"
+    _show_research_tools = False
+    st.session_state.pop("_pending_nav_target", None)
+    _delivery_workspaces = ["Delivery · 7 sessions", "Stock Finder", "Market overview"]
+    if st.session_state.get("trading_workspace") not in _delivery_workspaces:
+        st.session_state.pop("trading_workspace", None)
+else:
+    with st.sidebar:
+        st.markdown(
+            """
+            <div style="padding:0.25rem 0 0.6rem;">
+              <div style="font-size:0.72rem;letter-spacing:0.14em;text-transform:uppercase;color:#0f766e;font-weight:800;">NSE Cash Equity</div>
+              <div style="font-size:1.25rem;font-weight:800;color:#0f172a;letter-spacing:-0.02em;">Trading Terminal</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        _pending_nav = st.session_state.pop("_pending_nav_target", None)
+        if isinstance(_pending_nav, tuple) and len(_pending_nav) in (2, 3):
+            _target_mode = _pending_nav[0]
+            _target_root = _pending_nav[1]
+            _target_ws = _pending_nav[2] if len(_pending_nav) == 3 else None
+            st.session_state["terminal_primary_nav"] = _target_mode
+            if _target_root:
+                st.session_state["trading_selected_root"] = str(_target_root).strip().upper()
+            if _target_ws:
+                st.session_state["trading_workspace"] = _target_ws
+        _primary_nav = st.segmented_control(
+            "Terminal Mode",
+            ["Live Desk", "Paper Trading", "Selection"],
+            default="Live Desk",
+            key="terminal_primary_nav",
+            label_visibility="collapsed",
+            width="stretch",
+        )
+        st.divider()
+        _show_research_tools = st.toggle(
+            "Research & Dev Tools",
+            value=False,
+            key="terminal_dev_mode",
+        )
 
 if _primary_nav == "Selection":
     from intraday_selection_ui import page
@@ -2843,7 +2853,7 @@ def _cached_paper_trading_snapshot(
         if raw is None or raw.empty:
             return {
                 "symbol": root,
-                "source": source,
+                "source": "Unavailable" if INTRADAY_UI_PAUSED else source,
                 "price": None,
                 "price_fresh": False,
                 "price_freshness_status": "NO_LIVE_DATA",
@@ -3023,7 +3033,7 @@ def _cached_paper_trading_snapshot(
         }
 
 
-if interface_mode == "Paper Trading":
+def _render_paper_desk():
     from paper_trading import render_paper_trading
 
     paper_symbols: list[str] | None = _pinned_roster_symbols() or None
@@ -3042,7 +3052,12 @@ if interface_mode == "Paper Trading":
         intraday_chart_loader=_paper_intraday_chart_loader,
         daily_history_loader=_cached_daily_ohlc_history,
         intraday_slot_prediction_loader=_cached_all_nse_session_close_predictions,
+        delivery_only=INTRADAY_UI_PAUSED,
     )
+
+
+if interface_mode == "Paper Trading":
+    _render_paper_desk()
     st.stop()
 
 
@@ -3086,6 +3101,21 @@ if interface_mode == "Live Test":
         live_now = pd.Timestamp.now(tz="Asia/Kolkata")
         live_dot_cls = "status-dot-live" if market_open else "status-dot-closed"
         live_label = "NSE LIVE" if market_open else "MARKET CLOSED"
+        if INTRADAY_UI_PAUSED:
+            st.markdown(
+                f"""
+                <div class="trading-hero">
+                  <div>
+                    <div class="trading-eyebrow">NSE · Cash equities</div>
+                    <div class="trading-title">Swing delivery</div>
+                  </div>
+                  <span class="hero-status-chip"><span class="{live_dot_cls}"></span>
+                    {live_label} · {live_now.strftime('%d %b · %H:%M IST')}</span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            return
         st.markdown(
             f"""
             <div class="trading-hero">
@@ -3104,12 +3134,37 @@ if interface_mode == "Live Test":
             unsafe_allow_html=True,
         )
 
-    _render_desk_status()
+    if INTRADAY_UI_PAUSED:
+        # Explicit routes also exclude the auto-discovered Champion page and its URL.
+        home = st.Page(_render_desk_status, title="Swing delivery", default=True)
+        page = st.navigation([
+            home,
+            st.Page("pages/2_Delivery_Momentum_Basket.py", title="Momentum basket"),
+            st.Page(render_prediction_history, title="Prediction history", url_path="delivery-history"),
+            st.Page(st.fragment(_render_paper_desk), title="Paper trading", url_path="delivery-paper"),
+        ])
+        page.run()
+        if page.url_path != home.url_path:
+            st.stop()
+    else:
+        _render_desk_status()
 
     refresh_revision = int(st.session_state.get("trading_refresh_revision", 0))
-    active_workspace = str(
-        st.session_state.get("trading_workspace") or "Stock Finder"
-    )
+    if INTRADAY_UI_PAUSED:
+        workspace = st.segmented_control(
+            "Workspace", _delivery_workspaces, default=_delivery_workspaces[0],
+            format_func=lambda name: "Swing forecasts" if name == _delivery_workspaces[0] else name,
+            key="trading_workspace", label_visibility="collapsed", width="stretch",
+        ) or _delivery_workspaces[0]
+        if workspace == "Stock Finder":
+            from stock_finder import render_delivery_finder
+            render_delivery_finder(_drive_store_resource, refresh_revision)
+            st.stop()
+        active_workspace = workspace
+    else:
+        active_workspace = str(
+            st.session_state.get("trading_workspace") or "Stock Finder"
+        )
     pinned_roster = _pinned_roster_symbols()
     roster_set = set(pinned_roster)
 
@@ -3204,7 +3259,7 @@ if interface_mode == "Live Test":
             st.warning("NSE symbol list unavailable.")
     with poll_col:
         live_polling_on = st.toggle(
-            "Live polling",
+            "Auto-refresh" if INTRADAY_UI_PAUSED else "Live polling",
             value=not live_polling_paused,
             key="desk_live_polling_toggle",
             help="Pause or resume background auto-refresh polling across live fragments.",
@@ -3235,18 +3290,19 @@ if interface_mode == "Live Test":
                     pass
             st.rerun()
 
-    workspace = st.segmented_control(
-        "Workspace",
-        ["Stock Finder", "Market overview", "5-minute NSE snapshots", "Delivery · 7 sessions", "Intraday · 5 minute"],
-        default="Stock Finder",
-        key="trading_workspace",
-        label_visibility="collapsed",
-        width="stretch",
-    ) or "Stock Finder"
+    if not INTRADAY_UI_PAUSED:
+        workspace = st.segmented_control(
+            "Workspace",
+            ["Stock Finder", "Market overview", "5-minute NSE snapshots", "Delivery · 7 sessions", "Intraday · 5 minute"],
+            default="Stock Finder",
+            key="trading_workspace",
+            label_visibility="collapsed",
+            width="stretch",
+        ) or "Stock Finder"
 
     poll_active = bool(market_open and live_polling_on)
 
-    if workspace == "Stock Finder":
+    if not INTRADAY_UI_PAUSED and workspace == "Stock Finder":
         from stock_finder import render_stock_finder
 
         def _sf_refresh() -> None:
@@ -3356,7 +3412,7 @@ if interface_mode == "Live Test":
 
         _render_market_overview_panel()
 
-    elif workspace == "5-minute NSE snapshots":
+    elif not INTRADAY_UI_PAUSED and workspace == "5-minute NSE snapshots":
         # Keep the screener's live data body sectional: KPIs/breadth update on a
         # five-minute cadence, while the grid and its filters update every 60s.
 
@@ -3548,7 +3604,7 @@ if interface_mode == "Live Test":
 
         _render_delivery_7day_panel()
 
-    else:
+    elif not INTRADAY_UI_PAUSED:
         if not selected_symbol:
             st.stop()
         top_l, top_r = st.columns([3.0, 1.2])
