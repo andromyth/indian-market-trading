@@ -2015,9 +2015,7 @@ SWING_V3_1_MANIFEST_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/SWING_V3_1_MANIFEST.json"
 SWING_V3_1_PRECOMPUTED_UNIVERSE_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet"
 SWING_V3_1_PRECOMPUTED_STATUS_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V3_1_STATUS.json"
 SWING_DEFAULT_MODEL_VERSION = "v3.1_xgb_gpu"
-# The V4 prediction policy uses the original, unsmoothed v3.1 60/40 score.
-# A new selection version prevents reuse of rankings made by the v5 patch.
-SWING_SELECTION_VERSION = "v4-predictions-2"
+SWING_SELECTION_VERSION = "v4-predictions-1"
 
 _SWING_V3_MODEL_CACHE: dict[str, Any] = {}
 _SWING_V3_UNIVERSE_CACHE: dict[str, Any] = {}
@@ -2033,7 +2031,7 @@ def _patch_xgb_cpu_inference(obj: Any) -> Any:
             obj.set_params(device="cpu")
         except Exception:
             pass
-    for attr in ("classifier_", "regressor_", "ranker_", "hgb_", "linear_"):
+    for attr in ("classifier_", "regressor_", "hgb_", "linear_"):
         sub = getattr(obj, attr, None)
         if sub is not None and sub is not obj:
             _patch_xgb_cpu_inference(sub)
@@ -2187,70 +2185,17 @@ def _score_swing_v3_frame(
     z10 = b10["model"].predict_z(X10)
     r10 = b10["model"].predict_return(X10, sigma_daily=sig)
 
-    base_s5 = 0.5 * logit(p5) + 0.5 * np.clip(z5, -4.0, 4.0)
-    rk5 = b5["model"].predict_rank_score(X5) if hasattr(b5["model"], "predict_rank_score") else None
-    if rk5 is not None:
-        w5 = float(getattr(b5["model"], "ranker_weight", 0.35))
-        s5 = (1.0 - w5) * base_s5 + w5 * np.clip(rk5, -4.0, 4.0)
-    else:
-        s5 = base_s5
-
-    base_s10 = 0.5 * logit(p10) + 0.5 * np.clip(z10, -4.0, 4.0)
-    rk10 = b10["model"].predict_rank_score(X10) if hasattr(b10["model"], "predict_rank_score") else None
-    if rk10 is not None:
-        w10 = float(getattr(b10["model"], "ranker_weight", 0.35))
-        s10 = (1.0 - w10) * base_s10 + w10 * np.clip(rk10, -4.0, 4.0)
-    else:
-        s10 = base_s10
-
     today["symbol"] = today["symbol"].astype(str).str.strip().str.upper()
     if corporate_actions is not None and "ca_review" not in today:
         # A successful feed with no matching events leaves the input unchanged.
         today["ca_review"] = False
     today["prob_up_5d"] = np.round(p5, 4)
     today["pred_ret_5d_pct"] = np.round(r5 * 100.0, 2)
-    today["score_5d"] = s5
+    today["score_5d"] = 0.5 * logit(p5) + 0.5 * np.clip(z5, -4.0, 4.0)
     today["prob_up_10d"] = np.round(p10, 4)
     today["pred_ret_10d_pct"] = np.round(r10 * 100.0, 2)
-    today["score_10d"] = s10
-    raw_blend = 0.60 * s5 + 0.40 * s10
-
-    # v5 2-day EMA score smoothing (alpha = 2/3) when a prior session is available
-    unique_dts = np.sort(aug["_dt"].dropna().unique())
-    if rk5 is not None and rk10 is not None and len(unique_dts) >= 2:
-        prev_df = aug[aug["_dt"] == unique_dts[-2]].copy().reset_index(drop=True)
-        if not prev_df.empty and "symbol" in prev_df.columns:
-            X5_p = prev_df.reindex(columns=b5["features"])
-            p5_p = b5["model"].predict_proba(X5_p)[:, 1]
-            z5_p = b5["model"].predict_z(X5_p)
-            s5_p = 0.5 * logit(p5_p) + 0.5 * np.clip(z5_p, -4.0, 4.0)
-            rk5_p = b5["model"].predict_rank_score(X5_p) if hasattr(b5["model"], "predict_rank_score") else None
-            if rk5_p is not None:
-                w5 = float(getattr(b5["model"], "ranker_weight", 0.35))
-                s5_p = (1.0 - w5) * s5_p + w5 * np.clip(rk5_p, -4.0, 4.0)
-
-            X10_p = prev_df.reindex(columns=b10["features"])
-            p10_p = b10["model"].predict_proba(X10_p)[:, 1]
-            z10_p = b10["model"].predict_z(X10_p)
-            s10_p = 0.5 * logit(p10_p) + 0.5 * np.clip(z10_p, -4.0, 4.0)
-            rk10_p = b10["model"].predict_rank_score(X10_p) if hasattr(b10["model"], "predict_rank_score") else None
-            if rk10_p is not None:
-                w10 = float(getattr(b10["model"], "ranker_weight", 0.35))
-                s10_p = (1.0 - w10) * s10_p + w10 * np.clip(rk10_p, -4.0, 4.0)
-
-            prev_map = dict(
-                zip(
-                    prev_df["symbol"].astype(str).str.strip().str.upper(),
-                    0.60 * s5_p + 0.40 * s10_p,
-                )
-            )
-            prev_vals = np.array([prev_map.get(s, rb) for s, rb in zip(today["symbol"], raw_blend)], dtype=float)
-            today["raw_blend_score"] = np.round(raw_blend, 4)
-            today["blend_score"] = np.round((2.0 / 3.0) * raw_blend + (1.0 / 3.0) * prev_vals, 4)
-        else:
-            today["blend_score"] = np.round(raw_blend, 4)
-    else:
-        today["blend_score"] = np.round(raw_blend, 4)
+    today["score_10d"] = 0.5 * logit(p10) + 0.5 * np.clip(z10, -4.0, 4.0)
+    today["blend_score"] = np.round(0.60 * today["score_5d"] + 0.40 * today["score_10d"], 4)
     today["sigma_daily_pct"] = np.round(sig * 100.0, 2)
     return today, str(latest_dt.date())
 
@@ -2374,7 +2319,7 @@ def predict_swing_v3_universe(
     )
     if top_n < 1:
         return {"status": "UNAVAILABLE", "reason": "top_n must be positive"}
-    cache_key = f"{SWING_SELECTION_VERSION}:{expected}:{int(top_n)}:{bool(require_delivery_pct)}"
+    cache_key = f"{SWING_DEFAULT_MODEL_VERSION}:{SWING_SELECTION_VERSION}:{expected}:{int(top_n)}:{bool(require_delivery_pct)}"
     if prefer_precomputed and cache_key in _SWING_V3_UNIVERSE_CACHE:
         return _SWING_V3_UNIVERSE_CACHE[cache_key]
 
@@ -2390,7 +2335,9 @@ def predict_swing_v3_universe(
                 if (not pre_df.empty and status_meta.get("status") == "READY"
                         and status_meta.get("session_date") == expected.isoformat()
                         and status_meta.get("version") == SWING_DEFAULT_MODEL_VERSION
-                        and status_meta.get("selection_version") in (SWING_SELECTION_VERSION, "v4-eligible-actions-1")
+                        and status_meta.get("selection_version") == SWING_SELECTION_VERSION
+                        and not {"raw_blend_score", "target_exposure_pct", "market_breadth_pct"}.intersection(status_meta)
+                        and "raw_blend_score" not in pre_df.columns
                         and {"blend_score", "is_tradable_swing", "ca_review"}.issubset(pre_df.columns)):
                     scored = pre_df
                     scored_date = status_meta["session_date"]
@@ -2417,21 +2364,6 @@ def predict_swing_v3_universe(
         top_df = scored.loc[scored["eligible_rank"].notna()].head(top_n).copy()
         eligible_count = int(scored["eligible_rank"].notna().sum())
         tradable_count = int(scored["is_tradable_swing"].sum()) if "is_tradable_swing" in scored else eligible_count
-
-        b_vals = []
-        for bcol in ("market_breadth_above_ma20", "market_breadth_above_ma50"):
-            if bcol in scored.columns:
-                ser = pd.to_numeric(scored[bcol], errors="coerce").dropna()
-                if len(ser) > 0:
-                    b_vals.append(float(ser.mean()))
-        breadth_pct = round(float(np.mean(b_vals)) * 100.0, 1) if b_vals else manifest.get("market_breadth_pct")
-        if breadth_pct is not None:
-            target_exposure_pct = 30.0 if float(breadth_pct) < 25.0 else (60.0 if float(breadth_pct) < 45.0 else 100.0)
-        elif manifest.get("target_exposure_pct") is not None:
-            target_exposure_pct = float(manifest["target_exposure_pct"])
-        else:
-            target_exposure_pct = 100.0
-
         out = {
             "status": "READY",
             "version": manifest.get("version", "v3.1_xgb_gpu"),
@@ -2441,8 +2373,6 @@ def predict_swing_v3_universe(
             "universe_count": len(scored),
             "eligible_count": eligible_count,
             "selection_version": SWING_SELECTION_VERSION,
-            "target_exposure_pct": target_exposure_pct,
-            "market_breadth_pct": breadth_pct,
             "outlook_status": manifest.get("outlook_status", "UNAVAILABLE"),
             "dhan_entry_inr": manifest.get("dhan_entry_inr"),
             "universe": scored,
