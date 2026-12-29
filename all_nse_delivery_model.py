@@ -2397,8 +2397,8 @@ def predict_swing_v3_universe(
                 for _, row in scored.iterrows()
             },
         }
-        # Let Streamlit retry after the same day's pre-open history job finishes.
-        if prefer_precomputed and out["outlook_status"] == "READY":
+        # Let Streamlit retry until the same day's 7D-capable pre-open history job finishes.
+        if prefer_precomputed and out["outlook_status"] == "READY" and "returns_7d" in scored.columns:
             _SWING_V3_UNIVERSE_CACHE[cache_key] = out
         return out
     except Exception as exc:
