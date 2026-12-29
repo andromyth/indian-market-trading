@@ -36,7 +36,6 @@ from forecast_identity import (
 )
 from prediction_ledger import ledger_file_cache_key, load_canonical_records
 from ui_charts import (
-    build_delivery_candlestick_forecast_chart,
     build_horizon_forecast_vs_actual_chart,
     build_intraday_price_chart,
     build_market_breadth_chart,
@@ -2156,13 +2155,13 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
         f"{res.get('version', 'v3.1_xgb_gpu')} / {res.get('selection_version', 'v4-predictions-1')} · "
         "v4 rank uses 60% of the five-session score and 40% of the ten-session score."
     )
+    amount = res.get("dhan_entry_inr") or DEFAULT_TRADE_INR
     top_df = res.get("top_picks")
     if isinstance(top_df, pd.DataFrame) and not top_df.empty:
-        amount = res.get("dhan_entry_inr") or DEFAULT_TRADE_INR
         mode = "Relative ranking"
         if res.get("outlook_status") in {"READY", "PARTIAL"}:
             view, fees = st.columns([2, 1])
-            mode = view.radio("Forecast", ["5 sessions", "10 sessions", "Relative ranking"],
+            mode = view.radio("Forecast", ["5 sessions", "7 sessions", "10 sessions", "Relative ranking"],
                               horizontal=True, key="swing_outlook_view")
             amount = fees.number_input(
                 "Dhan · Entry value per stock (₹)", min_value=1.0, value=float(amount),
@@ -2192,11 +2191,13 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
                 "ca_last_ex_date": "Last adjustment",
             })
         else:
-            h = 5 if mode == "5 sessions" else 10
+            h = int(mode.split()[0])
             st.caption(
                 f"Next open to the open {h} sessions later · Dhan delivery on ₹{amount:,.2f} per stock. "
                 "P(profit) is the share of comparable trades profitable after fees. Blank cells mean insufficient data."
             )
+            if h == 7:
+                st.caption("7D is estimated from actual seven-session historical outcomes; it is not a separately trained XGBoost model.")
             if h == 10:
                 st.caption(
                     "10-session caution · Across NSE stocks on 24 dates in 2026, the average profit "
@@ -2237,7 +2238,7 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
                     "They exclude slippage, dividends and personal income tax. Future splits and bonuses can change price levels."
                 )
         st.download_button(
-            "Download both horizons and ranking", table.to_csv(index=False).encode("utf-8"),
+            "Download all horizons and ranking", table.to_csv(index=False).encode("utf-8"),
             file_name=f"Swing_predictions_{session_dt}.csv", mime="text/csv",
         )
     else:
@@ -2254,6 +2255,35 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
             st.warning("Excluded pending review of an unresolved corporate action.")
         elif sym_pred.get("ca_last_ex_date"):
             st.caption(f"Price and volume history adjusted for share changes through {sym_pred['ca_last_ex_date']}.")
+        st.markdown(f"#### {sym_key} · 7-session price estimate")
+        universe = res.get("universe")
+        selected = (universe.loc[universe["symbol"].eq(sym_key)]
+                    if isinstance(universe, pd.DataFrame) else pd.DataFrame())
+        if selected.empty or sym_pred.get("ca_review"):
+            st.info("Seven-session price estimate unavailable for this stock.")
+        else:
+            row = swing_prediction_table(selected, session_dt, amount).iloc[0]
+            target = row["price_p50_7d"]
+            if pd.isna(target):
+                st.info("Seven-session estimate unavailable: awaiting matching, completed historical outcomes.")
+            else:
+                change = 100.0 * (target / row["close"] - 1.0)
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Last close", f"₹{row['close']:,.2f}")
+                c2.metric("7D median exit price", f"₹{target:,.2f}", f"{change:+.2f}% vs close")
+                c3.metric("Mean net return", f"{row['net_return_7d_pct']:+.2f}%",
+                          f"₹{row['mean_pnl_inr_7d']:+,.2f}")
+                c4.metric("P(net profit)", f"{row['prob_net_profit_7d_pct']:.1f}%")
+                st.caption(
+                    f"Historical exit price range (P10–P90): ₹{row['price_p10_7d']:,.2f}–₹{row['price_p90_7d']:,.2f} · "
+                    f"Net downside P10: {row['net_p10_7d_pct']:+.2f}% · "
+                    f"{int(row['dates_7d'])} distinct historical dates."
+                )
+                st.caption(
+                    "Next session open to the open seven trading sessions later. V3.1 determines relative rank; "
+                    "the price estimate uses actual comparable seven-session outcomes, not a trained 7D XGBoost model. "
+                    f"Dhan fees use ₹{amount:,.2f} per stock; slippage is excluded."
+                )
     elif sym_key:
         st.caption(f"No swing prediction for {sym_key} in the {session_dt} snapshot.")
 
@@ -3268,209 +3298,61 @@ if interface_mode == "Live Test":
             if not selected_symbol:
                 return
 
-            with st.spinner(f"Loading 7-session outlook for {selected_root}..."):
-                try:
-                    ohlc_history = _cached_daily_ohlc_history(selected_symbol, refresh_revision)
-                except Exception:
-                    ohlc_history = pd.DataFrame()
-                try:
-                    ohlc_forecast = _cached_7day_ohlc_forecast(selected_symbol, refresh_revision)
-                except Exception as exc:
-                    ohlc_forecast = {
-                        "status": "ERROR",
-                        "reason": f"{type(exc).__name__}: {exc}",
-                        "forecasts": [],
-                    }
-                try:
-                    delivery = _cached_watch_delivery_prediction(selected_symbol, refresh_revision)
-                except Exception as exc:
-                    delivery = {
-                        "prediction_status": "ERROR",
-                        "signal": "UNAVAILABLE",
-                        "reason": f"{type(exc).__name__}: {exc}",
-                    }
-
-            as_of = ohlc_forecast.get("as_of_date")
-            expected_reference = latest_completed_nse_session(now_ist.to_pydatetime())
-            candidate_target_dates = (
-                _next_nse_session_dates(as_of, len(ohlc_forecast.get("forecasts", []) or []) or 7)
-                if as_of else []
-            )
-            ohlc_forecast = guard_daily_forecast_for_display(
-                ohlc_forecast,
-                expected_latest_session=expected_reference,
-                now_ist=now_ist,
-                target_sessions=candidate_target_dates,
-            )
-            forecast_status = str(ohlc_forecast.get("status", "UNKNOWN")).upper()
-            as_of = ohlc_forecast.get("as_of_date")
-            session_dates = [
-                pd.Timestamp(value).date()
-                for value in (ohlc_forecast.get("target_sessions", []) or [])
-            ]
-
-            delivery_status = str(delivery.get("prediction_status") or "UNAVAILABLE").upper()
-            p_up = pd.to_numeric(delivery.get("prior_close_probability_up", delivery.get("p")), errors="coerce")
-            predicted_delivery_close = pd.to_numeric(delivery.get("predicted_price"), errors="coerce")
-            if delivery_status not in {"PASS", "IN_PROGRESS"}:
-                p_up = predicted_delivery_close = None
-            overall_skill = pd.to_numeric(ohlc_forecast.get("overall_mean_mae_skill_vs_median"), errors="coerce")
-            validation_status = str(ohlc_forecast.get("validation_status") or "NOT_EVALUATED")
-
-            close_col = (
-                next((col for col in ("close", "Close") if col in ohlc_history.columns), None)
-                if isinstance(ohlc_history, pd.DataFrame) and not ohlc_history.empty
-                else None
-            )
-            latest_close = (
-                float(pd.to_numeric(ohlc_history[close_col], errors="coerce").dropna().iloc[-1])
-                if close_col is not None
-                else pd.to_numeric(ohlc_forecast.get("anchor_close"), errors="coerce")
-            )
-            latest_close = float(latest_close) if latest_close is not None and pd.notna(latest_close) else None
-            d7_close = (
-                float(pd.to_numeric(ohlc_forecast["forecasts"][-1].get("close"), errors="coerce"))
-                if forecast_status == "CALCULATED" and (ohlc_forecast.get("forecasts") or [])
-                else None
-            )
-            d7_delta_pct = ((d7_close - latest_close) / latest_close * 100.0) if (d7_close and latest_close) else None
-
-            st.markdown(
-                f"""
-                <div class="terminal-card terminal-card-info" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.75rem;">
-                  <div>
-                    <div class="terminal-label">{html.escape(selected_root)} · Delivery 7-Session Outlook</div>
-                    <div style="display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;">
-                      <span class="pill pill-closed">Prior-close forecast · {html.escape(delivery_status.replace('_', ' ').title())}</span>
-                      <span class="pill pill-closed">As of {html.escape(str(as_of or '—'))}</span>
-                      <span class="terminal-sub">{html.escape(validation_status.replace('_', ' ').title())}</span>
-                    </div>
-                  </div>
-                  <div style="min-width:220px;">
-                    {render_probability_gauge_html(float(p_up) if pd.notna(p_up) else None, "P(outperform median)")}
-                  </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Last Close", f"₹{latest_close:,.2f}" if latest_close is not None else "—")
-            m2.metric("Next Close Est.", f"₹{float(predicted_delivery_close):,.2f}" if pd.notna(predicted_delivery_close) else "—")
-            m3.metric(
-                "7-Session Target",
-                f"₹{d7_close:,.2f}" if d7_close is not None else "—",
-                delta=f"{d7_delta_pct:+.2f}%" if d7_delta_pct is not None else None,
-            )
-            m4.metric("Holdout MAE Skill", f"{float(overall_skill):+.1%}" if pd.notna(overall_skill) else "—")
-
-            if ohlc_forecast.get("active_session_target_omitted"):
-                st.caption(f"Live session ({ohlc_forecast['active_session_target_omitted']}) omitted; showing remaining forward sessions.")
-
-            if forecast_status != "CALCULATED":
-                st.warning(str(ohlc_forecast.get("reason") or f"7-session OHLC outlook unavailable ({forecast_status})."))
-            else:
-                candle_chart = build_delivery_candlestick_forecast_chart(ohlc_history, ohlc_forecast)
-                if candle_chart is not None:
-                    st.markdown("#### Price Action & 7-Session Forecast Range")
-                    st.altair_chart(candle_chart, width="stretch")
-
-                rows = []
-                for index, prediction in enumerate(ohlc_forecast.get("forecasts", []) or []):
-                    if index >= len(session_dates):
-                        break
-                    session_date = session_dates[index]
-                    c_val = pd.to_numeric(prediction.get("close"), errors="coerce")
-                    p_up_day = pd.to_numeric(prediction.get("probability_up"), errors="coerce")
-                    skill = pd.to_numeric(prediction.get("mean_mae_skill_vs_median"), errors="coerce")
-                    delta_pct = ((float(c_val) - latest_close) / latest_close * 100.0) if (pd.notna(c_val) and latest_close) else None
-                    rows.append({
-                        "Horizon": f"Day +{prediction.get('horizon', index + 1)}",
-                        "Session": session_date.strftime("%a, %d %b"),
-                        "Open": float(prediction["open"]),
-                        "High": float(prediction["high"]),
-                        "Low": float(prediction["low"]),
-                        "Close": float(prediction["close"]),
-                        "Move vs Spot": delta_pct,
-                        "P(up)": float(p_up_day) * 100.0 if pd.notna(p_up_day) else None,
-                        "Skill": float(skill) * 100.0 if pd.notna(skill) else None,
-                    })
-
-                st.dataframe(
-                    pd.DataFrame(rows),
-                    width="stretch",
-                    hide_index=True,
-                    height=min(320, 44 + 35 * max(1, len(rows))),
-                    column_config={
-                        "Open": st.column_config.NumberColumn(format="₹%.2f"),
-                        "High": st.column_config.NumberColumn(format="₹%.2f"),
-                        "Low": st.column_config.NumberColumn(format="₹%.2f"),
-                        "Close": st.column_config.NumberColumn(format="₹%.2f"),
-                        "Move vs Spot": st.column_config.NumberColumn(format="%+.2f%%"),
-                        "P(up)": st.column_config.NumberColumn(format="%.1f%%"),
-                        "Skill": st.column_config.NumberColumn(format="%+.1f%%"),
-                    },
-                )
-
-                with st.expander("Advanced model audit & rolling backtest", expanded=False):
-                    st.caption(
-                        f"Model: {ohlc_forecast.get('model', '—')} · "
-                        f"Holdout: {ohlc_forecast.get('validation_start', '—')} → {ohlc_forecast.get('validation_end', '—')} · "
-                        f"Eligibility: {str(ohlc_forecast.get('trade_eligibility') or 'NOT_ELIGIBLE').replace('_', ' ')}"
-                    )
-                    if st.button("Run rolling-origin OHLC audit", key=f"run_rolling_ohlc_audit::{selected_root}"):
-                        with st.spinner(f"Running rolling-origin audit for {selected_root}..."):
-                            try:
-                                audit_history = _cached_daily_ohlc_history(selected_symbol, refresh_revision)
-                                from cross_sectional_daily_ohlc_audit import load_daily_history
-                                calendar_frame, calendar_source = load_daily_history("^NSEI", "900d")
-                                if calendar_frame is None or calendar_frame.empty:
-                                    raise RuntimeError("Could not load NIFTY session calendar.")
-                                calendar = pd.DatetimeIndex(calendar_frame.index).normalize().unique().sort_values()
-                                audit_report, audit_predictions, audit_metrics = run_rolling_origin_audit(
-                                    audit_history, calendar, symbol=selected_root,
-                                    min_train_origins=160, step_sessions=5, max_origins=24,
-                                    min_evaluation_origins=10,
-                                )
-                                audit_report["calendar_source"] = calendar_source
-                                st.session_state["rolling_ohlc_audit_result"] = {
-                                    "symbol": selected_root,
-                                    "report": audit_report,
-                                    "predictions": audit_predictions,
-                                    "metrics": audit_metrics,
-                                }
-                            except Exception as exc:
-                                st.session_state["rolling_ohlc_audit_result"] = {
-                                    "symbol": selected_root,
-                                    "report": {"status": "AUDIT_ERROR", "reason": f"{type(exc).__name__}: {exc}"},
-                                    "predictions": pd.DataFrame(),
-                                    "metrics": pd.DataFrame(),
-                                }
-
-                    audit_state = st.session_state.get("rolling_ohlc_audit_result", {})
-                    if isinstance(audit_state, dict) and audit_state.get("symbol") == selected_root:
-                        rolling_report = audit_state.get("report", {}) or {}
-                        rolling_predictions = audit_state.get("predictions", pd.DataFrame())
-                        rolling_metrics = audit_state.get("metrics", pd.DataFrame())
-                        if rolling_report.get("status") == "COMPLETE":
-                            summary = rolling_report.get("aggregate_close_metric", {}) or {}
-                            a1, a2, a3, a4 = st.columns(4)
-                            a1.metric("Origins", str(rolling_report.get("rolling_origin_count", 0)))
-                            a2.metric("Model MAE", f"{float(summary.get('coherent_mae_bps', float('nan'))):.1f} bps")
-                            a3.metric("Baseline MAE", f"{float(summary.get('median_baseline_mae_bps', float('nan'))):.1f} bps")
-                            a4.metric("Dir Accuracy", f"{float(summary.get('coherent_directional_accuracy_pct', float('nan'))):.1f}%")
-                        elif rolling_report.get("status"):
-                            st.warning(f"Audit status: {rolling_report.get('status')} — {rolling_report.get('reason', '')}")
-                        if not rolling_metrics.empty:
-                            st.dataframe(rolling_metrics, width="stretch", hide_index=True, height=280)
-                        if not rolling_predictions.empty:
-                            st.download_button(
-                                "Download audit CSV",
-                                data=rolling_predictions.to_csv(index=False).encode("utf-8"),
-                                file_name=f"{selected_root.lower()}_rolling_ohlc_predictions.csv",
-                                mime="text/csv",
-                                key=f"download_rolling_ohlc_predictions::{selected_root}",
+            with st.expander("Legacy OHLC research audit (not used for live forecasts)", expanded=False):
+                st.caption("Independent rolling-origin research; does not affect the V3.1 rank or seven-session price estimate.")
+                if st.button("Run rolling-origin OHLC audit", key=f"run_rolling_ohlc_audit::{selected_root}"):
+                    with st.spinner(f"Running rolling-origin audit for {selected_root}..."):
+                        try:
+                            audit_history = _cached_daily_ohlc_history(selected_symbol, refresh_revision)
+                            from cross_sectional_daily_ohlc_audit import load_daily_history
+                            calendar_frame, calendar_source = load_daily_history("^NSEI", "900d")
+                            if calendar_frame is None or calendar_frame.empty:
+                                raise RuntimeError("Could not load NIFTY session calendar.")
+                            calendar = pd.DatetimeIndex(calendar_frame.index).normalize().unique().sort_values()
+                            audit_report, audit_predictions, audit_metrics = run_rolling_origin_audit(
+                                audit_history, calendar, symbol=selected_root,
+                                min_train_origins=160, step_sessions=5, max_origins=24,
+                                min_evaluation_origins=10,
                             )
+                            audit_report["calendar_source"] = calendar_source
+                            st.session_state["rolling_ohlc_audit_result"] = {
+                                "symbol": selected_root,
+                                "report": audit_report,
+                                "predictions": audit_predictions,
+                                "metrics": audit_metrics,
+                            }
+                        except Exception as exc:
+                            st.session_state["rolling_ohlc_audit_result"] = {
+                                "symbol": selected_root,
+                                "report": {"status": "AUDIT_ERROR", "reason": f"{type(exc).__name__}: {exc}"},
+                                "predictions": pd.DataFrame(),
+                                "metrics": pd.DataFrame(),
+                            }
+
+                audit_state = st.session_state.get("rolling_ohlc_audit_result", {})
+                if isinstance(audit_state, dict) and audit_state.get("symbol") == selected_root:
+                    rolling_report = audit_state.get("report", {}) or {}
+                    rolling_predictions = audit_state.get("predictions", pd.DataFrame())
+                    rolling_metrics = audit_state.get("metrics", pd.DataFrame())
+                    if rolling_report.get("status") == "COMPLETE":
+                        summary = rolling_report.get("aggregate_close_metric", {}) or {}
+                        a1, a2, a3, a4 = st.columns(4)
+                        a1.metric("Origins", str(rolling_report.get("rolling_origin_count", 0)))
+                        a2.metric("Model MAE", f"{float(summary.get('coherent_mae_bps', float('nan'))):.1f} bps")
+                        a3.metric("Baseline MAE", f"{float(summary.get('median_baseline_mae_bps', float('nan'))):.1f} bps")
+                        a4.metric("Dir Accuracy", f"{float(summary.get('coherent_directional_accuracy_pct', float('nan'))):.1f}%")
+                    elif rolling_report.get("status"):
+                        st.warning(f"Audit status: {rolling_report.get('status')} — {rolling_report.get('reason', '')}")
+                    if not rolling_metrics.empty:
+                        st.dataframe(rolling_metrics, width="stretch", hide_index=True, height=280)
+                    if not rolling_predictions.empty:
+                        st.download_button(
+                            "Download audit CSV",
+                            data=rolling_predictions.to_csv(index=False).encode("utf-8"),
+                            file_name=f"{selected_root.lower()}_rolling_ohlc_predictions.csv",
+                            mime="text/csv",
+                            key=f"download_rolling_ohlc_predictions::{selected_root}",
+                        )
 
         _render_delivery_7day_panel()
 
