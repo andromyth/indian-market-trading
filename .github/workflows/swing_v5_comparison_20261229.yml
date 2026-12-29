@@ -25,7 +25,6 @@ jobs:
       OPENBLAS_NUM_THREADS: "4"
       MKL_NUM_THREADS: "4"
       HORIZON: ${{ matrix.horizon }}
-      PYTHONPATH: ${{ github.workspace }}:${{ runner.temp }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,6 +46,7 @@ jobs:
           from delivery_swing_engine import augment_swing_features, build_swing_targets, CalibratedStackedSwingEnsemble
           from probability_calibration import logit
           from persistent_store import GoogleDriveStore, download_drive_file_with_retry
+          sys.path.insert(0, os.environ['RUNNER_TEMP'])
           import swing_v31_engine as prior
           
           H = int(os.environ["HORIZON"])
