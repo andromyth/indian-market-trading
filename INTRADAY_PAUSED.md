@@ -40,6 +40,16 @@ Paused with original `schedule:` (and `workflow_run:`) commented out inline:
 ## What remains active (no Cloud Run intraday cost)
 Delivery, swing, EOD, F&O, news, OAuth sync, and Stage 2/3 Drive-only pipelines remain active on their existing schedules.
 
+## Streamlit display pause (29 December 2026)
+
+`INTRADAY_UI_PAUSED = True` in [ui_charts.py](ui_charts.py) opens the dashboard on Swing forecasts. The Top 20 table and its 1D, 5D, 7D and 10D rank changes are unchanged.
+
+- Stock Finder uses the delivery basket for search and CSV exports. Market overview, Momentum basket, Prediction history and delivery Paper trading remain available.
+- Selection, five-minute snapshots, intraday forecasts, Champion Predictions and the mixed Research & Dev Tools menu are hidden. Old workspace selections are ignored when they point to a paused screen. The Champion page also stops on standalone launch.
+- Paper trading shows the delivery book only. Existing fills, account valuation, quote feeds and allocations are preserved, including the separate ₹5,000 default reserve. Reset and wipe controls still affect the entire paper account, including hidden books.
+
+To restore the original screens, set `INTRADAY_UI_PAUSED = False`, restart the Streamlit process with `streamlit run app.py` and open a fresh session. Check that Selection and Champion Predictions are visible again. The display switch leaves model code, saved data and cloud schedules untouched. Resume automation separately only if needed.
+
 ## How to resume intraday later
 1. **Recreate Artifact Registry** (automatically created by `gcloud run deploy --source`, or explicitly):
    ```bash

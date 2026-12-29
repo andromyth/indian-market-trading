@@ -23,7 +23,7 @@ from forecast_identity import dedupe_exact_prediction_identity
 from market_session_guard import CLOSE, OPEN, is_nse_trading_day
 from persistent_store import GoogleDriveStore
 from prediction_universe import authoritative_roster
-from ui_charts import build_market_breadth_chart, inject_terminal_theme_css, signal_pill_html
+from ui_charts import INTRADAY_UI_PAUSED, build_market_breadth_chart, inject_terminal_theme_css, signal_pill_html
 
 GITHUB_REPO = os.getenv("GITHUB_REPO", "andromyth/indian-market-trading")
 RETRAIN_WORKFLOW = "retrain_to_close.yml"
@@ -317,6 +317,10 @@ def _dispatch_github_workflow(workflow_file: str, inputs: dict[str, str]) -> tup
         return True, f"https://github.com/{GITHUB_REPO}/actions"
     return False, f"HTTP {resp.status_code}: {resp.text[:300]}"
 
+
+if INTRADAY_UI_PAUSED:
+    # Also guard a standalone launch of this file, before any reads or admin controls.
+    st.stop()
 
 st.set_page_config(page_title="Champion Screener · NSE", page_icon="⚡", layout="wide")
 inject_terminal_theme_css()

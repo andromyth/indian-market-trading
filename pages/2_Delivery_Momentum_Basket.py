@@ -31,6 +31,7 @@ from monitor_blend_ma10_mom60_health import (
 )
 from nse_corporate_actions_layer import DEFAULT_CACHE_DIR
 from persistent_store import GoogleDriveStore
+from ui_charts import INTRADAY_UI_PAUSED
 
 LOCAL_TARGETS_LATEST = DEFAULT_CACHE_DIR / "targets_blend_ma10_mom60_latest.csv"
 LOCAL_TRADES_LATEST = DEFAULT_CACHE_DIR / "trades_blend_ma10_mom60_latest.csv"
@@ -271,6 +272,8 @@ with tab_paper:
     paper_account = paper_trading.get_account()
     if paper_account is None:
         st.info(
+            f"Create a paper account with ₹{capital_inr:,.0f} for delivery and ₹5,000 held separately."
+            if INTRADAY_UI_PAUSED else
             "No local/Drive paper-trading account exists yet. Initialize one below using your chosen sidebar capital "
             f"(₹{capital_inr:,.0f} Delivery + ₹5,000 Intraday reserve), or open the **Paper Trading** page."
         )
@@ -320,7 +323,8 @@ with tab_paper:
             wipe_choice = st.radio(
                 "Restart mode after wipe",
                 [
-                    f"Restart fresh (₹{capital_inr:,.0f} Delivery + ₹5,000 Intraday)",
+                    f"Restart fresh (₹{capital_inr:,.0f} delivery + ₹5,000 held separately)"
+                    if INTRADAY_UI_PAUSED else f"Restart fresh (₹{capital_inr:,.0f} Delivery + ₹5,000 Intraday)",
                     "Leave uninitialized",
                 ],
                 key="basket_wipe_mode",

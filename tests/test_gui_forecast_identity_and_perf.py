@@ -447,7 +447,7 @@ def test_local_capture_multi_slot_ist_and_atomic_write(tmp_path):
     assert hist["target_ts"].dt.strftime("%H:%M").tolist() == ["15:30", "15:30"]
 
 
-def test_streamlit_apptest_live_desk_and_champion_page():
+def test_streamlit_apptest_live_desk_and_champion_page(monkeypatch):
     """Headless AppTest verifies app.py and Champion page render without exceptions."""
     from streamlit.testing.v1 import AppTest
 
@@ -457,6 +457,8 @@ def test_streamlit_apptest_live_desk_and_champion_page():
     toggle_keys = {t.key for t in app_at.toggle if t.key}
     assert "desk_live_polling_toggle" in toggle_keys
 
+    # The standalone Champion controls are available only after resuming.
+    monkeypatch.setattr("ui_charts.INTRADAY_UI_PAUSED", False)
     champ_at = AppTest.from_file(str(REPO_ROOT / "pages" / "1_Champion_Predictions.py"), default_timeout=30)
     champ_at.run()
     assert list(champ_at.exception) == []

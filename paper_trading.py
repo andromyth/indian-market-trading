@@ -2874,6 +2874,7 @@ def render_paper_trading(
     intraday_chart_loader=None,
     daily_history_loader=None,
     intraday_slot_prediction_loader=None,
+    delivery_only: bool = False,
 ) -> None:
     """Render a broker-style two-column NSE cash-equity paper trading terminal."""
     init_db()
@@ -2882,13 +2883,15 @@ def render_paper_trading(
         # all devices converge on the same account, fills, and daily history.
         hydrate_account_memory(force=_drive_sync_enabled())
         st.session_state["paper_memory_hydrated"] = True
+    subtitle = ("Delivery portfolio · Simulated fills" if delivery_only
+                else "Real-time fallback quotes · Isolated Intraday &amp; Delivery books")
     st.markdown(
-        """
+        f"""
         <div class="trading-hero">
           <div>
             <div class="trading-eyebrow">NSE Cash Equity · Simulated Terminal</div>
             <div class="trading-title">Paper Trading <span style="color:#5eead4">Desk</span></div>
-            <div class="trading-subtitle">Real-time fallback quotes · Isolated Intraday &amp; Delivery books</div>
+            <div class="trading-subtitle">{subtitle}</div>
           </div>
           <div>
             <span class="hero-status-chip">SIMULATION ONLY · NO REAL ORDERS</span>
@@ -2907,12 +2910,17 @@ def render_paper_trading(
             c1, c2, c3 = st.columns(3)
             fee = c1.number_input("Brokerage (bps)", min_value=0.0, max_value=500.0, value=DEFAULT_FEE_BPS, step=1.0)
             slippage = c2.number_input("Slippage (bps)", min_value=0.0, max_value=500.0, value=DEFAULT_SLIPPAGE_BPS, step=1.0)
-            initial_margin = c3.selectbox(
-                "Intraday Margin (Groww)",
-                options=list(reversed(INTRADAY_MARGIN_OPTIONS)),
-                index=0,
-                format_func=lambda v: "5x (Groww Intraday)" if v == 5.0 else (f"{int(v)}x (Cash Only)" if v == 1.0 else f"{int(v)}x"),
-            )
+            if delivery_only:
+                initial_margin = DEFAULT_INTRADAY_MARGIN_MULTIPLIER
+                c3.caption(f"Delivery capital · ₹{max(0, capital - DEFAULT_INTRADAY_ALLOCATION):,.0f} "
+                           f"after a separate reserve of up to ₹{DEFAULT_INTRADAY_ALLOCATION:,.0f}.")
+            else:
+                initial_margin = c3.selectbox(
+                    "Intraday Margin (Groww)",
+                    options=list(reversed(INTRADAY_MARGIN_OPTIONS)),
+                    index=0,
+                    format_func=lambda v: "5x (Groww Intraday)" if v == 5.0 else (f"{int(v)}x (Cash Only)" if v == 1.0 else f"{int(v)}x"),
+                )
             submitted = st.form_submit_button("Open Paper Account", type="primary")
         if submitted:
             try:
@@ -2961,19 +2969,23 @@ def render_paper_trading(
     # Top track switcher + refresh + wipe memory controls
     track_col, refresh_col, wipe_col = st.columns([2.9, 0.95, 0.95])
     with track_col:
-        segment = st.segmented_control(
-            "Trading track",
-            ["INTRADAY", "DELIVERY"],
-            default="INTRADAY",
-            key="paper_trading_segment",
-            label_visibility="collapsed",
-            width="stretch",
-            format_func=lambda value: (
-                "⚡ Intraday · 5m Session-Close"
-                if value == "INTRADAY"
-                else "📦 Delivery · blend_ma10_mom60 Top-50"
-            ),
-        ) or "INTRADAY"
+        if delivery_only:
+            segment = "DELIVERY"
+            st.markdown("**Delivery portfolio**")
+        else:
+            segment = st.segmented_control(
+                "Trading track",
+                ["INTRADAY", "DELIVERY"],
+                default="INTRADAY",
+                key="paper_trading_segment",
+                label_visibility="collapsed",
+                width="stretch",
+                format_func=lambda value: (
+                    "⚡ Intraday · 5m Session-Close"
+                    if value == "INTRADAY"
+                    else "📦 Delivery · blend_ma10_mom60 Top-50"
+                ),
+            ) or "INTRADAY"
     with refresh_col:
         refresh_pressed = st.button("↻ Refresh Quotes", type="primary", use_container_width=True)
     with wipe_col:
@@ -3121,13 +3133,15 @@ def render_paper_trading(
     bar_color = "#dc2626" if util["utilization_pct"] >= 85 else ("#d97706" if util["utilization_pct"] >= 60 else "#10b981")
 
     kpi1, kpi2, kpi3, kpi4 = st.columns(4)
+    equity_note = "" if delivery_only else f" · Combined ₹{state['equity']:,.2f}"
+    exposure_note = "" if delivery_only else f" · All P&amp;L ₹{combined_pnl:+,.0f} ({combined_return:+.1f}%)"
     with kpi1:
         st.markdown(
             f"""
             <div class="terminal-card terminal-card-info">
               <div class="terminal-label">{html.escape(segment.title())} Net Equity {leverage_badge}</div>
               <div class="terminal-value">₹{selected_book_state['equity']:,.2f}</div>
-              <div class="terminal-sub">Book Cap ₹{selected_book_capital:,.0f} · Combined ₹{state['equity']:,.2f}</div>
+              <div class="terminal-sub">Book Cap ₹{selected_book_capital:,.0f}{equity_note}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -3165,9 +3179,9 @@ def render_paper_trading(
         st.markdown(
             f"""
             <div class="terminal-card">
-              <div class="terminal-label">Open Exposure &amp; Combined</div>
+              <div class="terminal-label">{'Open exposure' if delivery_only else 'Open Exposure &amp; Combined'}</div>
               <div class="terminal-value">₹{util['gross_exposure']:,.2f}</div>
-              <div class="terminal-sub">Long ₹{selected_book_state['long_market_value']:,.0f} · Short ₹{selected_book_state['short_liability']:,.0f} · All P&amp;L ₹{combined_pnl:+,.0f} ({combined_return:+.1f}%)</div>
+              <div class="terminal-sub">Long ₹{selected_book_state['long_market_value']:,.0f} · Short ₹{selected_book_state['short_liability']:,.0f}{exposure_note}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -3256,7 +3270,8 @@ def render_paper_trading(
                         st.error(f"Could not update margin: {exc}")
             else:
                 st.caption("Delivery Margin")
-                st.info("Delivery uses 1x cash (5x Groww leverage applies to Intraday).")
+                st.info("Delivery uses 1x cash." if delivery_only else
+                        "Delivery uses 1x cash (5x Groww leverage applies to Intraday).")
 
     if margin_status == "CALL":
         if active_leverage > 1.0:
@@ -3398,7 +3413,9 @@ def render_paper_trading(
                     + str(snapshot.get("price_freshness_reason") or "Fresh stock and benchmark inputs required for live Intraday gating.")
                 )
             else:
-                st.caption("Intraday quote is unverified/stale; Delivery forecasts use completed daily OHLC bars.")
+                st.caption("Quote stale or unverified. Delivery forecasts use completed daily OHLC bars."
+                           if delivery_only else
+                           "Intraday quote is unverified/stale; Delivery forecasts use completed daily OHLC bars.")
         elif snapshot and (price is None or price <= 0):
             st.warning("No market quote currently available. Enter a manual limit/reference price in the Order Ticket.")
 
@@ -3768,6 +3785,7 @@ def render_paper_trading(
                 key="paper_enforce_friction_filter",
             )
             allow_stale = st.checkbox(
+                "Allow a stale or after-hours quote" if delivery_only else
                 "Allow stale / after-hours LTP if live 5m bar is closed",
                 key="paper_allow_stale",
             )
@@ -3826,14 +3844,17 @@ def render_paper_trading(
     # ---- Bottom Broker Workspace Tabs ----
     st.divider()
     delivery_book_state = state["segments"]["DELIVERY"]
+    # Filter the view only after the full account has been valued and synced.
+    if delivery_only:
+        fills = [row for row in fills if row.get("segment") == "DELIVERY"]
     tab_positions, tab_delivery, tab_history, tab_ledger, tab_watchlist, tab_settings = st.tabs(
         [
             f"Positions ({len(selected_book_state['positions'])})",
             f"Delivery Strategy & Charts ({len(delivery_book_state['positions'])})",
-            f"Daily History ({len(combined_daily_history)}d)",
+            "Daily history" if delivery_only else f"Daily History ({len(combined_daily_history)}d)",
             f"Order Book / Ledger ({len(fills)})",
             "Live Watchlist",
-            "Allocations & Settings",
+            "Settings" if delivery_only else "Allocations & Settings",
         ]
     )
 
@@ -3893,45 +3914,46 @@ def render_paper_trading(
                     st.markdown("**Cumulative Execution Activity**")
                     st.altair_chart(turn_fig, width="stretch")
 
-        with st.expander("Combined Account & Cross-Book Comparison", expanded=False):
-            c1, c2, c3, c4, c5, c6 = st.columns(6)
-            c1.metric("Combined Cash", f"₹{state['cash']:,.2f}")
-            c2.metric("Combined Free Cash", f"₹{state['available_cash']:,.2f}")
-            c3.metric("Long Value", f"₹{state['long_market_value']:,.2f}")
-            c4.metric("Short Liability", f"₹{state['short_liability']:,.2f}")
-            c5.metric("Net Equity", f"₹{state['equity']:,.2f}")
-            c6.metric("Combined P&L", f"₹{combined_pnl:,.2f}", f"{combined_return:.2f}%")
+        if not delivery_only:
+            with st.expander("Combined Account & Cross-Book Comparison", expanded=False):
+                c1, c2, c3, c4, c5, c6 = st.columns(6)
+                c1.metric("Combined Cash", f"₹{state['cash']:,.2f}")
+                c2.metric("Combined Free Cash", f"₹{state['available_cash']:,.2f}")
+                c3.metric("Long Value", f"₹{state['long_market_value']:,.2f}")
+                c4.metric("Short Liability", f"₹{state['short_liability']:,.2f}")
+                c5.metric("Net Equity", f"₹{state['equity']:,.2f}")
+                c6.metric("Combined P&L", f"₹{combined_pnl:,.2f}", f"{combined_return:.2f}%")
 
-            book_summary_rows = []
-            for bname in TRADING_SEGMENTS:
-                bs = state["segments"][bname]
-                bpnl = _money(float(bs["realised_pnl"]) + float(bs["unrealised_pnl"]))
-                book_summary_rows.append(
-                    {
-                        "Book": bname,
-                        "Leverage": f"{float(segment_margins[bname]):g}x",
-                        "Allocated (₹)": float(segment_capitals[bname]),
-                        "Cash (₹)": float(bs["cash"]),
-                        "Available Margin (₹)": float(bs["available_cash"]),
-                        "Buying Power (₹)": float(bs["buying_power"]),
-                        "Long Value (₹)": float(bs["long_market_value"]),
-                        "Short Liability (₹)": float(bs["short_liability"]),
-                        "Realised P&L (₹)": float(bs["realised_pnl"]),
-                        "Unrealised P&L (₹)": float(bs["unrealised_pnl"]),
-                        "Total P&L (₹)": float(bpnl),
-                        "Equity (₹)": float(bs["equity"]),
-                    }
+                book_summary_rows = []
+                for bname in TRADING_SEGMENTS:
+                    bs = state["segments"][bname]
+                    bpnl = _money(float(bs["realised_pnl"]) + float(bs["unrealised_pnl"]))
+                    book_summary_rows.append(
+                        {
+                            "Book": bname,
+                            "Leverage": f"{float(segment_margins[bname]):g}x",
+                            "Allocated (₹)": float(segment_capitals[bname]),
+                            "Cash (₹)": float(bs["cash"]),
+                            "Available Margin (₹)": float(bs["available_cash"]),
+                            "Buying Power (₹)": float(bs["buying_power"]),
+                            "Long Value (₹)": float(bs["long_market_value"]),
+                            "Short Liability (₹)": float(bs["short_liability"]),
+                            "Realised P&L (₹)": float(bs["realised_pnl"]),
+                            "Unrealised P&L (₹)": float(bs["unrealised_pnl"]),
+                            "Total P&L (₹)": float(bpnl),
+                            "Equity (₹)": float(bs["equity"]),
+                        }
+                    )
+                st.dataframe(
+                    pd.DataFrame(book_summary_rows),
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        col: st.column_config.NumberColumn(format="₹%.2f")
+                        for col in book_summary_rows[0]
+                        if "(₹)" in col
+                    },
                 )
-            st.dataframe(
-                pd.DataFrame(book_summary_rows),
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    col: st.column_config.NumberColumn(format="₹%.2f")
-                    for col in book_summary_rows[0]
-                    if "(₹)" in col
-                },
-            )
 
     with tab_delivery:
         deliv_cap = float(segment_capitals["DELIVERY"])
@@ -4064,17 +4086,20 @@ def render_paper_trading(
         with st.expander("Danger zone · Wipe paper-trading memory & restart fresh", expanded=False):
             _render_wipe_memory_controls(account, key_prefix="paper_delete_memory")
 
-        hist_filter = st.radio(
-            "Daily history scope",
-            ["COMBINED", "ACTIVE", "INTRADAY", "DELIVERY", "LEGACY"],
-            horizontal=True,
-            format_func=lambda v: (
-                "Combined Account"
-                if v == "COMBINED"
-                else (f"Active ({segment})" if v == "ACTIVE" else v.title())
-            ),
-            key="paper_daily_history_scope",
-        )
+        if delivery_only:
+            hist_filter = "DELIVERY"
+        else:
+            hist_filter = st.radio(
+                "Daily history scope",
+                ["COMBINED", "ACTIVE", "INTRADAY", "DELIVERY", "LEGACY"],
+                horizontal=True,
+                format_func=lambda v: (
+                    "Combined Account"
+                    if v == "COMBINED"
+                    else (f"Active ({segment})" if v == "ACTIVE" else v.title())
+                ),
+                key="paper_daily_history_scope",
+            )
         hist_segment = segment if hist_filter == "ACTIVE" else hist_filter
         history_rows = get_daily_history(segment=hist_segment, consolidate=False)
         if history_rows:
@@ -4157,13 +4182,16 @@ def render_paper_trading(
             st.info("No daily trading history consolidated yet.")
 
     with tab_ledger:
-        filter_track = st.radio(
-            "Filter ledger by book",
-            ["ACTIVE", "ALL", "INTRADAY", "DELIVERY", "LEGACY"],
-            horizontal=True,
-            format_func=lambda v: f"Active ({segment})" if v == "ACTIVE" else ("All Books" if v == "ALL" else v.title()),
-            key="paper_ledger_track_filter",
-        )
+        if delivery_only:
+            filter_track = "DELIVERY"
+        else:
+            filter_track = st.radio(
+                "Filter ledger by book",
+                ["ACTIVE", "ALL", "INTRADAY", "DELIVERY", "LEGACY"],
+                horizontal=True,
+                format_func=lambda v: f"Active ({segment})" if v == "ACTIVE" else ("All Books" if v == "ALL" else v.title()),
+                key="paper_ledger_track_filter",
+            )
         target_track = segment if filter_track == "ACTIVE" else filter_track
         filtered_fills = (
             fills
@@ -4239,33 +4267,36 @@ def render_paper_trading(
                 )
 
     with tab_settings:
-        st.markdown("**Increase or Decrease Individual Book Cap Values**")
-        st.caption(
-            "Adjust Intraday or Delivery Book Cap independently without erasing trade history. "
-            f"Combined starting capital is currently ₹{float(account['initial_cash']):,.2f}."
-        )
-        cap_set1, cap_set2 = st.columns(2)
-        with cap_set1:
-            with st.form("paper_update_intraday_cap"):
-                new_intraday_cap = st.number_input(
-                    "Intraday Book Cap (₹)",
-                    min_value=0.0,
-                    value=float(segment_capitals["INTRADAY"]),
-                    step=1_000.0,
-                )
-                save_intraday_cap = st.form_submit_button("Update Intraday Book Cap", type="primary")
-            if save_intraday_cap:
-                try:
-                    updated_caps = update_book_capital(
-                        "INTRADAY", new_intraday_cap, market_prices=market_prices
+        if delivery_only:
+            cap_set2 = st.container()
+        else:
+            st.markdown("**Increase or Decrease Individual Book Cap Values**")
+            st.caption(
+                "Adjust Intraday or Delivery Book Cap independently without erasing trade history. "
+                f"Combined starting capital is currently ₹{float(account['initial_cash']):,.2f}."
+            )
+            cap_set1, cap_set2 = st.columns(2)
+            with cap_set1:
+                with st.form("paper_update_intraday_cap"):
+                    new_intraday_cap = st.number_input(
+                        "Intraday Book Cap (₹)",
+                        min_value=0.0,
+                        value=float(segment_capitals["INTRADAY"]),
+                        step=1_000.0,
                     )
-                    st.session_state["paper_desk_feedback"] = (
-                        "success",
-                        f"Intraday Book Cap updated to ₹{updated_caps['INTRADAY']:,.2f}.",
-                    )
-                    st.rerun(scope="fragment")
-                except Exception as exc:
-                    st.error(f"Could not update Intraday Book Cap: {type(exc).__name__}: {exc}")
+                    save_intraday_cap = st.form_submit_button("Update Intraday Book Cap", type="primary")
+                if save_intraday_cap:
+                    try:
+                        updated_caps = update_book_capital(
+                            "INTRADAY", new_intraday_cap, market_prices=market_prices
+                        )
+                        st.session_state["paper_desk_feedback"] = (
+                            "success",
+                            f"Intraday Book Cap updated to ₹{updated_caps['INTRADAY']:,.2f}.",
+                        )
+                        st.rerun(scope="fragment")
+                    except Exception as exc:
+                        st.error(f"Could not update Intraday Book Cap: {type(exc).__name__}: {exc}")
         with cap_set2:
             with st.form("paper_update_delivery_cap"):
                 new_delivery_cap = st.number_input(
@@ -4289,37 +4320,38 @@ def render_paper_trading(
                     st.error(f"Could not update Delivery Book Cap: {type(exc).__name__}: {exc}")
 
         st.divider()
-        st.markdown("**Rebalance Strategy Cash Allocations (Fixed Total)**")
-        st.caption(
-            f"Reallocate ₹{float(account['initial_cash']):,.2f} across Intraday, Delivery, and Legacy. "
-            "Amounts must sum exactly to starting capital without erasing fill history."
-        )
-        with st.form("paper_capital_allocations"):
-            alloc1, alloc2, alloc3 = st.columns(3)
-            intraday_allocation = alloc1.number_input(
-                "Intraday starting cash (₹)", min_value=0.0,
-                value=float(segment_capitals["INTRADAY"]), step=500.0,
+        if not delivery_only:
+            st.markdown("**Rebalance Strategy Cash Allocations (Fixed Total)**")
+            st.caption(
+                f"Reallocate ₹{float(account['initial_cash']):,.2f} across Intraday, Delivery, and Legacy. "
+                "Amounts must sum exactly to starting capital without erasing fill history."
             )
-            delivery_allocation = alloc2.number_input(
-                "Delivery starting cash (₹)", min_value=0.0,
-                value=float(segment_capitals["DELIVERY"]), step=1_000.0,
-            )
-            legacy_allocation = alloc3.number_input(
-                "Legacy starting cash (₹)", min_value=0.0,
-                value=float(segment_capitals["LEGACY"]), step=500.0,
-            )
-            save_allocations = st.form_submit_button("Save cash allocations")
-        if save_allocations:
-            try:
-                update_segment_capital_allocations(
-                    intraday_allocation, delivery_allocation, legacy_allocation
+            with st.form("paper_capital_allocations"):
+                alloc1, alloc2, alloc3 = st.columns(3)
+                intraday_allocation = alloc1.number_input(
+                    "Intraday starting cash (₹)", min_value=0.0,
+                    value=float(segment_capitals["INTRADAY"]), step=500.0,
                 )
-                st.success("Strategy cash allocations saved.")
-                st.rerun(scope="fragment")
-            except Exception as exc:
-                st.error(f"Could not save cash allocations: {type(exc).__name__}: {exc}")
+                delivery_allocation = alloc2.number_input(
+                    "Delivery starting cash (₹)", min_value=0.0,
+                    value=float(segment_capitals["DELIVERY"]), step=1_000.0,
+                )
+                legacy_allocation = alloc3.number_input(
+                    "Legacy starting cash (₹)", min_value=0.0,
+                    value=float(segment_capitals["LEGACY"]), step=500.0,
+                )
+                save_allocations = st.form_submit_button("Save cash allocations")
+            if save_allocations:
+                try:
+                    update_segment_capital_allocations(
+                        intraday_allocation, delivery_allocation, legacy_allocation
+                    )
+                    st.success("Strategy cash allocations saved.")
+                    st.rerun(scope="fragment")
+                except Exception as exc:
+                    st.error(f"Could not save cash allocations: {type(exc).__name__}: {exc}")
 
-        st.divider()
+            st.divider()
         left_set, right_set = st.columns(2)
         with left_set:
             with st.form("paper_cost_settings"):
@@ -4347,7 +4379,10 @@ def render_paper_trading(
                     "New starting capital (₹)", min_value=1_000.0,
                     value=float(account["initial_cash"]), step=10_000.0,
                 )
-                confirm_reset = st.checkbox("Permanently clear Intraday, Delivery, and Legacy paper fills.")
+                confirm_reset = st.checkbox(
+                    "Permanently clear all paper fills, including hidden books." if delivery_only else
+                    "Permanently clear Intraday, Delivery, and Legacy paper fills."
+                )
                 reset = st.form_submit_button("Reset paper account")
             if reset:
                 if not confirm_reset:
@@ -4364,6 +4399,10 @@ def render_paper_trading(
         st.markdown("**Danger zone · Wipe paper-trading memory & restart fresh**")
         _render_wipe_memory_controls(account, key_prefix="paper_settings_wipe")
 
+    if delivery_only:
+        st.caption(f"Delivery simulation · Brokerage {float(account['fee_bps']):g} bps + "
+                   f"slippage {float(account['slippage_bps']):g} bps + NSE statutory charges.")
+        return
     intraday_margin_note = (
         f"Intraday margin: {segment_margins['INTRADAY']:g}x ({100.0 / segment_margins['INTRADAY']:.0f}% initial / "
         f"{50.0 / segment_margins['INTRADAY']:.0f}% maintenance)"
