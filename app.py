@@ -2186,7 +2186,7 @@ def _swing_table_html(table: pd.DataFrame, pairs: list, details: list) -> str:
     .swing-picks {container-type:inline-size; font-variant-numeric:tabular-nums; font-size:.89rem}
     .swing-picks table {width:100%; table-layout:fixed; border-collapse:collapse; color:inherit}
     .swing-picks td, .swing-picks th {padding:0; border:0; text-align:left; font-size:inherit}
-    .swing-picks .line {display:grid; grid-template-columns: minmax(13rem,2.2fr) repeat(4,minmax(0,1fr));
+    .swing-picks .line {display:grid; grid-template-columns: minmax(16rem,2.2fr) repeat(4,minmax(0,1fr));
         align-items:center; gap:.5rem; padding:.48rem .65rem; overflow-wrap:anywhere}
     .swing-picks .line > span:not(:first-child) {text-align:right}
     .swing-picks .line small {display:block; font-size:.77rem; opacity:.82}
@@ -2197,9 +2197,9 @@ def _swing_table_html(table: pd.DataFrame, pairs: list, details: list) -> str:
     .swing-picks summary:focus-visible {outline:2px solid #0d9488; outline-offset:-2px}
     .swing-picks summary b:before {content:"▸ "; color:#0d9488}
     .swing-picks details[open] summary b:before {content:"▾ "}
-    .swing-picks .moves {display:flex; flex-wrap:wrap; gap:.2rem .45rem; font-size:.77rem}
-    .swing-picks .moves span {white-space:nowrap}
-    .swing-picks .moves strong {font-size:1rem; font-weight:800; line-height:1}
+    .swing-picks .moves {display:flex; white-space:nowrap; gap:.4rem; font-size:.77rem}
+    .swing-picks .moves strong {font-size:1.1em; font-weight:800}
+    .swing-picks .moves strong span {font-size:1.6em; line-height:0; vertical-align:-.08em}
     .swing-picks .up {color:#159447}
     .swing-picks .down {color:#dc3843}
     .swing-picks .fields {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(10rem,100%),1fr));
@@ -2217,6 +2217,9 @@ def _swing_table_html(table: pd.DataFrame, pairs: list, details: list) -> str:
     @container (max-width: 33rem) {
         .swing-picks .line {grid-template-columns:repeat(2,minmax(0,1fr))}
         .swing-picks .moves {flex-basis:100%}
+    }
+    @container (max-width: 18rem) {
+        .swing-picks .moves {font-size:4.2cqi; gap:1cqi}
     }
     </style>
     """
@@ -2237,7 +2240,7 @@ def _swing_table_html(table: pd.DataFrame, pairs: list, details: list) -> str:
             move = html.escape(row[f"rank_move_{days}d"])
             if move.startswith(("↑", "↓")):
                 tone = "up" if move[0] == "↑" else "down"
-                move = f'<strong class="{tone}">{move[0]}</strong>{move[1:]}'
+                move = f'<strong class="{tone}"><span>{move[0]}</span>{move[1:]}</strong>'
             moves.append(f"<span>{days}D {move}</span>")
         stock = (f'<b>#{int(row["eligible_rank"])} {html.escape(str(row["symbol"]))}</b> '
                  f'<strong title="Opening price source">{html.escape(row["open_source_code"])}</strong>'
