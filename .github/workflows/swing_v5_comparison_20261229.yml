@@ -1,0 +1,311 @@
+name: Swing V5 versus V3.1 historical holdout comparison
+on:
+  push:
+    branches:
+      - research/swing-v5-cpu-20261229
+    paths:
+      - .github/workflows/swing_v5_comparison_20261229.yml
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        horizon: [5, 10]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      PYTHONUNBUFFERED: "1"
+      OMP_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      HORIZON: ${{ matrix.horizon }}
+      PYTHONPATH: ${{ github.workspace }}:${{ runner.temp }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install research dependencies
+        run: pip install "numpy<3" "pandas>=2.2,<3" pyarrow scikit-learn==1.6.1 joblib "xgboost==3.0.2" google-api-python-client google-auth google-auth-oauthlib
+      - name: Recover historical V3.1 engine
+        run: git show 64a4efb:delivery_swing_engine.py > "$RUNNER_TEMP/swing_v31_engine.py"
+      - name: Compare purged historical refits
+        run: |
+          python -u - <<'PY'
+          import gc, hashlib, json, os, sys, time
+          from pathlib import Path
+          import joblib, numpy as np, pandas as pd, pyarrow.parquet as pq
+          from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score, balanced_accuracy_score
+          from delivery_swing_engine import augment_swing_features, build_swing_targets, CalibratedStackedSwingEnsemble
+          from probability_calibration import logit
+          from persistent_store import GoogleDriveStore, download_drive_file_with_retry
+          import swing_v31_engine as prior
+          
+          H = int(os.environ["HORIZON"])
+          TAG = f"swing_{H}d"
+          ROOT = "models/all_nse_delivery_multifactor_replacement_2026"
+          RUN = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+          REMOTE = ROOT + "/swing_v5_cpu_comparisons/" + RUN
+          TEMP = Path(os.environ["RUNNER_TEMP"])
+          PANEL = TEMP / "panel.parquet"
+          STORE = GoogleDriveStore()
+          COST = 30.0
+          ids = {5: ("1uYWxgXe_hw1sXIIi-et7MImwcHK70eVe", "1rUcC_0cPfRr1pzS7GFH_dP7Flg0wlWrm"),
+                 10: ("1Ay-SfR2Vf-5KLc78kbEx5N2LuylgNu6q", "1-37bDwBuD9K4m1OmLwK4ZVLGG6XNEahe")}
+          hashes = {5: "27ecf0a639fcf7998e8409cee1bc10cee4b48820a4d5148aa7451b8e332d1966",
+                    10: "af18b03afc5d5561bdd5f2f8461a1cfac8a145415c4764bfc285a0c36a1ee32d"}
+          def download(id, path):
+              meta = STORE.service.files().get(fileId=id, fields="id,name,size,md5Checksum,modifiedTime", supportsAllDrives=True).execute()
+              download_drive_file_with_retry(STORE.service, id, path, meta["name"])
+              assert path.stat().st_size == int(meta["size"])
+              return meta
+          def sha256(path):
+              with path.open("rb") as f:
+                  return hashlib.file_digest(f, "sha256").hexdigest()
+          panel_meta = download("10zbu2JKQ1-niGpGW8NmIxAwWFIu0QVwg", PANEL)
+          panel_hash = sha256(PANEL)
+          manifest_path = TEMP / "v5_manifest.json"
+          download("1ZTDr9KKVLxO9jnl9kqqVaF6Tfu0IFlyD", manifest_path)
+          manifest = json.loads(manifest_path.read_text())
+          assert manifest["panel_sha256"] == panel_hash, "Panel changed since V5 training"
+          configs = {}
+          for version, file_id in zip(("v3.1","v5"), ids[H]):
+              path = TEMP / (version + ".joblib")
+              download(file_id, path)
+              if version == "v5":
+                  assert sha256(path) == hashes[H], "V5 model SHA mismatch"
+              bundle = joblib.load(path)
+              m = bundle["model"]
+              configs[version] = {"features": list(bundle["features"]),
+                  "params": {"horizon": H, "hgb_weight": float(m.hgb_weight), "oof_folds": int(m.oof_folds),
+                             "random_state": int(m.random_state), "tree_backend": "xgb_cpu"},
+                  "saved_model_id": file_id}
+              if version == "v5":
+                  configs[version]["params"].update(use_ranker=bool(m.use_ranker), ranker_weight=float(m.ranker_weight),
+                                                      recency_half_life_days=float(m.recency_half_life_days))
+              del bundle, m
+          assert len(configs["v3.1"]["features"]) == 64 and len(configs["v5"]["features"]) == 72
+          
+          def load_panel():
+              chunks = []
+              for batch in pq.ParquetFile(PANEL).iter_batches(batch_size=65536):
+                  c = batch.to_pandas()
+                  c["date"] = pd.to_datetime(c["date"], errors="coerce")
+                  c = c.loc[c["date"] >= "2023-01-01"]
+                  if not c.empty:
+                      chunks.append(c)
+              if not chunks:
+                  raise ValueError("Empty panel")
+              return pd.concat(chunks, ignore_index=True)
+          
+          ret, net, up, z, exc = [f"target_{x}_{TAG}" for x in ("return","net_return","up","z_return","excess_return")]
+          predictions, fits = {}, {}
+          for version in ("v5","v3.1"):
+              df = load_panel()
+              sessions = pd.DatetimeIndex(sorted(pd.to_datetime(df.date.unique())))
+              # Same 150 decision sessions for 5D and 10D, with enough future bars for both.
+              if len(sessions) < 200:
+                  raise ValueError("Insufficient sessions")
+              test_dates = sessions[-161:-11]
+              start, end = test_dates[0], test_dates[-1]
+              if version == "v5":
+                  print("Holdout:", start, end, "sessions", len(test_dates))
+                  aug = augment_swing_features(df)
+              else:
+                  aug = prior.augment_swing_features(df)
+              del df
+              gc.collect()
+              feat = configs[version]["features"]
+              assert set(feat).issubset(aug.columns), f"{version}: missing saved features"
+              # Keep only columns that the target builder and fitted models need.
+              label_cols = ["date","symbol","decision_timestamp","open","high","low","close","adj_open","adj_high","adj_low","adj_close","atr14_pct","sigma_daily","ca_review","is_tradable_swing"]
+              aug = aug[list(dict.fromkeys(feat+[c for c in label_cols if c in aug.columns]))].copy()
+              gc.collect()
+              # Faithful training: filter tradable bars before labels, as used by the saved V5 job.
+              # Restrict all training input to dates before holdout, so even old gap semantics cannot cross it.
+              train_bars = aug.loc[(aug.date < start) & aug.is_tradable_swing].copy()
+              labeler = build_swing_targets if version == "v5" else prior.build_swing_targets
+              tr = labeler(train_bars, horizon=H, name=TAG, round_trip_cost_bps=COST).dropna(subset=[up,z])
+              del train_bars
+              assert not tr.empty and tr.date.max() < start and tr[up].nunique() == 2
+              X, y, yz, dates = tr[feat], tr[up].to_numpy(int), tr[z].to_numpy(float), tr.date.copy()
+              del tr
+              gc.collect()
+              model_cls = CalibratedStackedSwingEnsemble if version == "v5" else prior.CalibratedStackedSwingEnsemble
+              print("Refitting", version, H, len(X), "rows")
+              t = time.monotonic()
+              m = model_cls(**configs[version]["params"]).fit(X,y,yz,dates=dates)
+              assert m.oof_rows_ > 0
+              assert m.classifier_.active_tree_backend_ == m.regressor_.active_tree_backend_ == "xgb_cpu"
+              if version=="v5":
+                  assert m.ranker_.active_tree_backend_ == "xgb_cpu"
+              fits[version] = {"training_rows": len(X), "max_train_decision_date": str(dates.max()),
+                               "oof_rows": int(m.oof_rows_), "platt_applied": m.platt_spec_ is not None,
+                               "fit_seconds": round(time.monotonic()-t,1)}
+              del X,y,yz,dates
+              gc.collect()
+              # Common, fixed-session evaluation labels built BEFORE applying eligibility.
+              if version == "v5":
+                  ev = build_swing_targets(aug.loc[aug.date >= start].copy(), horizon=H, name=TAG, round_trip_cost_bps=COST)
+                  ev = ev.loc[ev.date.isin(test_dates) & ev.is_tradable_swing].copy()
+                  actual = ev[["date","symbol",ret,net,up,exc]].dropna().copy()
+                  assert not actual.duplicated(["date","symbol"]).any()
+                  del ev
+              test = aug.loc[aug.date.isin(test_dates) & aug.is_tradable_swing, ["date","symbol"]+feat].copy()
+              del aug
+              gc.collect()
+              assert not test.duplicated(["date","symbol"]).any()
+              p = m.predict_proba(test[feat])[:,1]
+              zh = m.predict_z(test[feat])
+              score = .5*logit(p) + .5*np.clip(zh,-4,4)
+              if version=="v5":
+                  rank = m.predict_rank_score(test[feat])
+                  score = (1-m.ranker_weight)*score+m.ranker_weight*np.clip(rank,-4,4)
+              assert np.isfinite(p).all() and np.isfinite(score).all()
+              pred = test[["date","symbol"]].copy()
+              pred["p"] = p
+              pred["score"] = score
+              predictions[version] = pred
+              del test, pred, p, zh, score, m
+              gc.collect()
+          
+          # Identical realized sample for both models; missing label/signal rows are not silently counted as winners.
+          common = actual.merge(predictions["v3.1"], on=["date","symbol"], validate="one_to_one")
+          common = common.merge(predictions["v5"], on=["date","symbol"], suffixes=("_v31","_v5"), validate="one_to_one")
+          assert len(common)>0 and common[up].nunique()==2
+          assert common.date.nunique()==150
+          def metrics(suffix):
+              d = common.copy()
+              d["p"] = d["p_"+suffix];d["score"] = d["score_"+suffix]
+              d = d.sort_values(["date","score","symbol"],ascending=[True,False,True])
+              top = d.groupby("date",sort=True).head(20)
+              daily = top.groupby("date")[net].mean().reindex(test_dates)
+              # Strict fixed holding periods, no overlapping entries, equal weight and full 30bp per stock per holding.
+              periods = daily.iloc[::H].to_numpy(float)
+              assert np.isfinite(periods).all()
+              eq = np.r_[1., np.cumprod(1+periods)]
+              dd = float(np.min(eq / np.maximum.accumulate(eq)-1))
+              selected = d[d.p>=.60]
+              rank_ic = d.groupby("date").apply(lambda g: g.score.corr(g[ret],method="spearman"), include_groups=False)
+              universe = d.groupby("date")[net].mean().reindex(test_dates)
+              result = {"rows":len(d),"base_rate_relative_outperformance":float(d[up].mean()),
+                  "auc_relative":float(roc_auc_score(d[up],d.p)),"brier_relative":float(brier_score_loss(d[up],d.p)),
+                  "log_loss_relative":float(log_loss(d[up],d.p)),
+                  "balanced_accuracy_relative":float(balanced_accuracy_score(d[up],d.p>=.5)),
+                  "p_ge_60_count":len(selected),"p_ge_60_relative_precision":float(selected[up].mean()) if len(selected) else None,
+                  "p_ge_60_net_positive_rate":float((selected[net]>0).mean()) if len(selected) else None,
+                  "mean_daily_spearman_ic":float(rank_ic.mean()),
+                  "top20_count":len(top),"top20_mean_net_return_pct":100*float(top[net].mean()),
+                  "top20_net_positive_rate":float((top[net]>0).mean()),
+                  "top20_relative_hit_rate":float(top[up].mean()),
+                  "top20_mean_daily_alpha_pct_points":100*float((daily-universe).mean()),
+                  "nonoverlap_periods":len(periods),"nonoverlap_mean_net_return_pct":100*float(periods.mean()),
+                  "nonoverlap_compounded_return_pct":100*float(eq[-1]-1),"nonoverlap_max_drawdown_pct":100*dd,
+                  "nonoverlap_positive_period_rate":float((periods>0).mean())}
+              return result, daily
+          v31, a = metrics("v31");v5,b = metrics("v5")
+          delta = (b-a).to_numpy(float)*100
+          # Moving-block bootstrap paired daily top20 return gap; 10-day blocks to reflect dependence.
+          rng=np.random.default_rng(42)
+          block=10
+          draws=[]
+          for i in range(2000):
+              starts=rng.integers(0,len(delta)-block+1,size=int(np.ceil(len(delta)/block)))
+              sample=np.concatenate([delta[s:s+block] for s in starts])[:len(delta)]
+              draws.append(float(sample.mean()))
+          report={"horizon":H,"panel":panel_meta,"panel_sha256":panel_hash,"holdout_start":str(start.date()),"holdout_end":str(end.date()),
+              "holdout_sessions":len(test_dates),"common_rows":len(common),"current_eligible_realized_rows":len(actual),
+              "v31_prediction_rows":len(predictions["v3.1"]),"v5_prediction_rows":len(predictions["v5"]),
+              "cost_bps":COST,"model_configs":configs,"fit":fits,"v3.1":v31,"v5":v5,
+              "paired_top20_daily_net_delta_pct_points":float(delta.mean()),
+              "paired_block_bootstrap_95pct_ci_pct_points":[float(x) for x in np.quantile(draws,[.025,.975])],
+              "limitations":["Historical refits, not a forward test of the frozen December artifacts.",
+                "Same 150 held-out sessions and realized rows; missing outcomes excluded, so survivorship/execution bias may remain.",
+                "V3.1 uses the historical engine; V5 uses its exact pre-label tradability filtering. V3.1 original notebook is not recovered; its filter-before-label recipe is inferred from manifest counts.",
+                "Each horizon tested independently; no blended 5D/10D production portfolio, no intraday drawdown, no market impact beyond 30bps.",
+                "Probability target is relative outperformance, not an absolute profitable trade."]}
+          path=TEMP/f"comparison_{H}d.json"
+          path.write_text(json.dumps(report,indent=2,allow_nan=False))
+          u=STORE.upload_or_update(path,REMOTE+"/"+path.name,mime_type="application/json")
+          assert u["status"]=="OK" and int(u["size"])==path.stat().st_size
+          print("COMPARISON_RESULT", json.dumps(report,allow_nan=False))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write(f"## {H}-day historical holdout: {start.date()} to {end.date()}\n\n")
+              f.write("|Metric|V3.1|V5|\n|---|---:|---:|\n")
+              for key in ("auc_relative","brier_relative","log_loss_relative","top20_net_positive_rate","top20_mean_net_return_pct","nonoverlap_compounded_return_pct","nonoverlap_max_drawdown_pct"):
+                  f.write(f"|{key}|{v31[key]:.4f}|{v5[key]:.4f}|\n")
+              f.write(f"\nDrive: {REMOTE}/{path.name}\n")
+          PY
+  report:
+    needs: compare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      PYTHONUNBUFFERED: "1"
+      OMP_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install report dependencies
+        run: pip install "numpy<3" "pandas<3" google-api-python-client google-auth google-auth-oauthlib
+      - name: Save combined comparison report
+        run: |
+          python -u - <<'PY'
+          import json, os
+          from pathlib import Path
+          from persistent_store import GoogleDriveStore, download_drive_file_with_retry
+          store=GoogleDriveStore()
+          run=os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]
+          remote="models/all_nse_delivery_multifactor_replacement_2026/swing_v5_cpu_comparisons/"+run
+          parent=store.root_id
+          for part in remote.split("/"):
+              item=store._find_child(parent,part)
+              if not item: raise FileNotFoundError(part)
+              parent=item["id"]
+          reports=[]
+          for h in (5,10):
+              name=f"comparison_{h}d.json"
+              item=store._find_child(parent,name)
+              if not item: raise FileNotFoundError(name)
+              path=Path(os.environ["RUNNER_TEMP"])/name
+              download_drive_file_with_retry(store.service,item["id"],path,name)
+              reports.append(json.loads(path.read_text()))
+          lines=["# Swing V3.1 versus V5 — historical holdout report","",
+                 "Method: historical refits using saved configurations, chronological pre-holdout training; same realized evaluation rows, 30 bps round trip. Frozen December models have not been prospectively tested.",""]
+          for r in reports:
+              lines += [f"## {r['horizon']}-day horizon",f"Holdout: {r['holdout_start']} to {r['holdout_end']}; {r['holdout_sessions']} sessions; {r['common_rows']:,} common rows.","","| Metric | V3.1 | V5 |","|---|---:|---:|"]
+              metrics=[("ROC AUC (relative outperformance)","auc_relative",False),("Brier score","brier_relative",False),("Log loss","log_loss_relative",False),("Balanced accuracy (relative)","balanced_accuracy_relative",False),("Daily rank IC","mean_daily_spearman_ic",False),("Probability ≥ 60% signals","p_ge_60_count",False),("Probability ≥ 60% relative precision","p_ge_60_relative_precision",True),("Probability ≥ 60% profitable net","p_ge_60_net_positive_rate",True),("Top 20 net-positive trades","top20_net_positive_rate",True),("Top 20 mean net return (%)","top20_mean_net_return_pct",False),("Top 20 relative hit rate","top20_relative_hit_rate",True),("Top 20 daily alpha (pp)","top20_mean_daily_alpha_pct_points",False),("Non-overlap periods","nonoverlap_periods",False),("Non-overlap compounded return (%)","nonoverlap_compounded_return_pct",False),("Non-overlap maximum drawdown (%)","nonoverlap_max_drawdown_pct",False)]
+              def fmt(x,pct):
+                  if x is None:return "N/A"
+                  if isinstance(x,int):return f"{x:,}"
+                  return f"{x*100:.2f}%" if pct else f"{x:.4f}"
+              for name,k,pct in metrics:
+                  lines.append(f"| {name} | {fmt(r['v3.1'][k],pct)} | {fmt(r['v5'][k],pct)} |")
+              lo,hi=r["paired_block_bootstrap_95pct_ci_pct_points"]
+              lines += ["",f"V5 minus V3.1 daily Top-20 mean net return: {r['paired_top20_daily_net_delta_pct_points']:+.4f} pp (paired moving-block 95% interval {lo:+.4f} to {hi:+.4f} pp).",
+                        f"Training Platt status: V3.1={'applied' if r['fit']['v3.1']['platt_applied'] else 'not applied'}; V5={'applied' if r['fit']['v5']['platt_applied'] else 'not applied'}.",""]
+          lines+=["## Limitations",""]+["- "+s for s in reports[0]["limitations"]]+["","Do not promote solely on these historical results. A forward, frozen-model comparison and execution/coverage audit remain necessary."]
+          report="\n".join(lines)+"\n"
+          path=Path(os.environ["RUNNER_TEMP"])/"SWING_V5_VS_V3_1_REPORT.md"
+          path.write_text(report)
+          r=store.upload_or_update(path,remote+"/"+path.name,mime_type="text/markdown")
+          assert r["status"]=="OK" and int(r["size"])==path.stat().st_size
+          print("REPORT_FILE_ID",r["file_id"])
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write(report+"\nDrive: "+remote+"/"+path.name+"\n")
+          PY
