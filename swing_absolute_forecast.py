@@ -14,12 +14,12 @@ from sklearn.neighbors import KDTree
 from delivery_swing_engine import MIN_ADV20_INR_DEFAULT, MIN_PRICE_INR_DEFAULT
 from nse_corporate_actions_layer import MANUAL_CA_OVERRIDES
 
-HORIZONS = (5, 10)
+HORIZONS = (5, 10, 7)  # Preserve the existing 5D/10D CSV column order; append 7D.
 FEATURES = ["log_vol", "log_turnover", "momentum_5", "momentum_20"]
 NEIGHBORS = 1000
 MIN_DATES = 100
 HISTORY_DAYS = 3 * 365
-MODEL_VERSION = "swing-analogs-1"
+MODEL_VERSION = "swing-analogs-2"
 DEFAULT_TRADE_INR = 10_000.0
 
 
@@ -67,20 +67,25 @@ def historical_windows(master: Path, actions: pd.DataFrame, as_of: date,
                        ln(close / lag(close,20) OVER w) AS r20,
                        lead(open,1) OVER w AS entry_price,
                        lead(date,6) OVER w AS end_5, lead(date,11) OVER w AS end_10,
+                       lead(date,8) OVER w AS end_7,
                        IF(lead(sid,6) OVER w = sid+6 AND NOT bool_or(changed) OVER f5,
                           lead(open,6) OVER w, NULL) AS exit_5,
                        IF(lead(sid,11) OVER w = sid+11 AND NOT bool_or(changed) OVER f10,
-                          lead(open,11) OVER w, NULL) AS exit_10
+                          lead(open,11) OVER w, NULL) AS exit_10,
+                       IF(lead(sid,8) OVER w = sid+8 AND NOT bool_or(changed) OVER f7,
+                          lead(open,8) OVER w, NULL) AS exit_7
                 FROM bars
                 WINDOW w AS (PARTITION BY symbol, isin ORDER BY sid),
                        w20 AS (w ROWS BETWEEN 19 PRECEDING AND CURRENT ROW),
                        f5 AS (w ROWS BETWEEN 1 FOLLOWING AND 6 FOLLOWING),
+                       f7 AS (w ROWS BETWEEN 1 FOLLOWING AND 8 FOLLOWING),
                        f10 AS (w ROWS BETWEEN 1 FOLLOWING AND 11 FOLLOWING)
             )
             SELECT symbol, date, close, ln(vol) AS log_vol, ln(adv) AS log_turnover,
                    r5/(vol*sqrt(5)) AS momentum_5, r20/(vol*sqrt(20)) AS momentum_20,
                    end_5, 100*(exit_5/entry_price-1) AS ret_5, exit_5/close AS price_factor_5,
-                   end_10, 100*(exit_10/entry_price-1) AS ret_10, exit_10/close AS price_factor_10
+                   end_10, 100*(exit_10/entry_price-1) AS ret_10, exit_10/close AS price_factor_10,
+                   end_7, 100*(exit_7/entry_price-1) AS ret_7, exit_7/close AS price_factor_7
             FROM panel
             WHERE date >= ? AND lookback=20 AND NOT broken AND vol>0 AND high>low
               AND adv>=? AND close>=?
@@ -89,7 +94,8 @@ def historical_windows(master: Path, actions: pd.DataFrame, as_of: date,
               MIN_ADV20_INR_DEFAULT, MIN_PRICE_INR_DEFAULT]).df()
 
 
-def matched_outlooks(panel: pd.DataFrame, as_of: date, symbols: list[str]) -> pd.DataFrame:
+def matched_outlooks(panel: pd.DataFrame, as_of: date, symbols: list[str],
+                     *, horizons: tuple[int, ...] = HORIZONS) -> pd.DataFrame:
     """Match trailing volatility, traded value and standardized 5/20-day momentum."""
     cutoff = pd.Timestamp(as_of)
     query = panel.loc[panel.date.eq(cutoff) & panel.symbol.isin(symbols)]
@@ -98,7 +104,7 @@ def matched_outlooks(panel: pd.DataFrame, as_of: date, symbols: list[str]) -> pd
         return pd.DataFrame()
     result = query[["symbol", "close"]].copy().reset_index(drop=True)
     result["outlook_date"] = cutoff.date().isoformat()
-    for h in HORIZONS:
+    for h in horizons:
         # Every match must have a known exit. The query itself is never in the fit.
         fit = panel.loc[
             (panel.date >= cutoff - pd.Timedelta(days=HISTORY_DAYS))
@@ -152,12 +158,21 @@ def load_outlook_history(store, as_of: date) -> pd.DataFrame:
 
 def attach_outlooks(universe: pd.DataFrame, picks: pd.DataFrame, panel: pd.DataFrame,
                     as_of: date, top_n: int) -> pd.DataFrame:
-    """Store only the scenarios needed for the two delivery-filter settings."""
+    """Keep 5D/10D coverage unchanged; publish 7D scenarios for the entire supported NSE universe."""
     from all_nse_delivery_model import _rank_swing_predictions
 
     relaxed = _rank_swing_predictions(universe, require_delivery_pct=False)
     symbols = relaxed.loc[relaxed.eligible_rank.le(top_n), "symbol"].tolist() + picks.symbol.tolist()
-    matched = matched_outlooks(panel, as_of, symbols)
+    matched = matched_outlooks(panel, as_of, symbols, horizons=(5, 10))
+    # A selected stock need not be in the Top 20 to receive a seven-session
+    # price estimate. Unresolved corporate actions must never receive a band.
+    safe = universe.loc[~universe["ca_review"].fillna(True).astype(bool), "symbol"].tolist()
+    seven = matched_outlooks(panel, as_of, safe, horizons=(7,))
+    if matched.empty:
+        matched = seven
+    elif not seven.empty:
+        matched = matched.merge(seven, how="outer", on=["symbol", "close", "outlook_date"],
+                                validate="one_to_one")
     if matched.empty:
         raise ValueError("No matching as-of cash history")
     # Never join a price band to a different quote or a different share basis.
