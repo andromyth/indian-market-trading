@@ -2126,6 +2126,56 @@ def _cached_swing_v3_1_universe(refresh_rev: int, require_delivery_pct: bool = T
                                      top_n=20, require_delivery_pct=True, published_only=True)
 
 
+def _swing_rank_movement(top_df: pd.DataFrame, session_date: str, horizon: int,
+                        refresh_rev: int) -> dict[str, str]:
+    """Compare current eligible ranks with the published Top 20 from N sessions earlier."""
+    from all_nse_delivery_model import SWING_V3_1_DRIVE_DIR
+    from nse_trading_calendar import previous_trading_day
+
+    current = {}
+    for row in top_df[["symbol", "eligible_rank"]].itertuples(index=False):
+        try:
+            if pd.notna(row.eligible_rank):
+                current[str(row.symbol).upper()] = int(row.eligible_rank)
+        except (TypeError, ValueError):
+            continue
+    if not current:
+        return {}
+
+    target = pd.Timestamp(session_date).date()
+    for _ in range(horizon):
+        target = previous_trading_day(target)
+    archive_name = "LIVE_TOP20_SWING_PICKS_{}.csv".format(target.isoformat())
+    folder = _cached_drive_folder_id(tuple(SWING_V3_1_DRIVE_DIR.split("/")))
+    if not folder:
+        return {}
+    files = _cached_drive_children(folder, refresh_rev)
+    archived = next((item for item in files if item.get("name") == archive_name), None)
+    if not archived:
+        return {}
+    try:
+        payload = _cached_drive_file_bytes(archived["id"], archived.get("modifiedTime", ""))
+        prior_df = pd.read_csv(io.BytesIO(payload), usecols=["symbol", "eligible_rank"])
+    except Exception:
+        return {}
+
+    prior = {}
+    for row in prior_df.itertuples(index=False):
+        try:
+            if pd.notna(row.eligible_rank):
+                prior[str(row.symbol).upper()] = int(row.eligible_rank)
+        except (TypeError, ValueError):
+            continue
+    movement = {}
+    for symbol, rank in current.items():
+        if symbol not in prior:
+            movement[symbol] = "NEW"
+            continue
+        change = prior[symbol] - rank
+        movement[symbol] = "↑ {}".format(change) if change > 0 else "↓ {}".format(abs(change)) if change < 0 else "→ 0"
+    return movement
+
+
 def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     """Show the highest-ranked swing forecasts before the selected symbol's outlook."""
     from swing_v3_1_preopen_scoring import DEFAULT_TRADE_INR, swing_prediction_table
@@ -2195,10 +2245,16 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
         else:
             st.info("Absolute estimates unavailable. The next successful pre-open history update will refresh them.")
         table = swing_prediction_table(top_df, session_dt, amount)
+        for horizon in (5, 7, 10):
+            movement = _swing_rank_movement(top_df, session_dt, horizon, refresh_rev)
+            table["rank_move_{}d".format(horizon)] = table["symbol"].astype(str).str.upper().map(movement).fillna("—")
         number = st.column_config.NumberColumn
         config = {
             "eligible_rank": number("Rank", width="small", pinned=True),
             "symbol": st.column_config.TextColumn("Symbol", pinned=True),
+            "rank_move_5d": "5D rank move",
+            "rank_move_7d": "7D rank move",
+            "rank_move_10d": "10D rank move",
             **guards,
         }
         if mode == "Relative ranking":
