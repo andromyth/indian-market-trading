@@ -2207,25 +2207,28 @@ VETO = "VETO_GIANT_HOUSE_NEG"
 
 
 def apply_morning_gap_guard(scored: pd.DataFrame, live_quotes: dict | None = None, *,
-                            max_gap_down_pct: float = -4., max_gap_up_pct: float = 6.) -> pd.DataFrame:
+                            max_gap_down_pct: float = -4., max_gap_up_pct: float = 6.,
+                            require_actual_open: bool = False) -> pd.DataFrame:
     """Use only supplied session quotes. The EOD bar's open/ltp is never a live price."""
     if not (np.isfinite([max_gap_down_pct, max_gap_up_pct]).all() and max_gap_down_pct < 0 < max_gap_up_pct):
         raise ValueError("Gap limits must be finite and straddle zero")
     out = scored.copy()
     if out.empty:
-        return out.assign(live_open_price=np.nan, live_price_source="", live_gap_pct=np.nan,
+        return out.assign(live_open_price=np.nan, live_price_source="", live_open_provider="", live_gap_pct=np.nan,
                           gap_guard_status="NO_LIVE_QUOTE", price_band_status="UNVERIFIED")
-    prices, sources = {}, {}
+    prices, sources, providers = {}, {}, {}
     for symbol, raw in (live_quotes or {}).items():
         quote = raw if isinstance(raw, dict) else {"open": raw}
-        for field in ("open", "pre_open", "ltp"):
+        for field in (("open",) if require_actual_open else ("open", "pre_open", "ltp")):
             price = _safe_float(quote.get(field))
             if price > 0:
                 prices[_normalize_symbol(symbol)], sources[_normalize_symbol(symbol)] = price, field.upper()
+                providers[_normalize_symbol(symbol)] = quote.get("provider", "")
                 break
     close = pd.to_numeric(out["close"], errors="coerce").astype(float)
     out["live_open_price"] = out.symbol.map(prices).astype(float)
     out["live_price_source"] = out.symbol.map(sources).fillna("")
+    out["live_open_provider"] = out.symbol.map(providers).fillna("")
     gap = ((out.live_open_price / close.where(close.gt(0) & np.isfinite(close)) - 1) * 100).round(8)
     out["live_gap_pct"] = gap
     out["gap_guard_status"] = np.select(
@@ -2265,11 +2268,44 @@ def _morning_quotes(now: pd.Timestamp) -> dict:
                 quote = quotes.setdefault(symbol, {})
                 if "metadata" in row:
                     quote["pre_open"] = meta.get("iep") or book.get("IEP") or meta.get("finalPrice")
-                else:
-                    quote.update(open=meta.get("open"), ltp=meta.get("lastPrice"))
+                elif ts.time() >= time(9, 15):
+                    quote.update(open=meta.get("open"), ltp=meta.get("lastPrice"), provider="NSE")
         except (ValueError, RuntimeError, KeyError, TypeError, AttributeError, RequestException):
             continue
     return quotes
+
+
+
+def _yahoo_session_opens(symbols: list[str], now: pd.Timestamp) -> dict:
+    """Unadjusted current-session daily Open; never substitute a prior bar or LTP."""
+    if not symbols or now.time() < time(9, 15):
+        return {}
+    import yfinance as yf
+
+    tickers = [f"{s}.NS" for s in symbols]
+    try:
+        bars = yf.download(tickers, start=now.date().isoformat(),
+                           end=(now.date() + timedelta(days=1)).isoformat(),
+                           interval="1d", auto_adjust=False, group_by="ticker",
+                           progress=False, threads=True, timeout=10)
+    except Exception:
+        return {}
+    result = {}
+    for symbol, ticker in zip(symbols, tickers):
+        try:
+            frame = bars[ticker] if isinstance(bars.columns, pd.MultiIndex) else bars
+            if not isinstance(bars.columns, pd.MultiIndex) and len(tickers) != 1:
+                continue
+            for stamp, row in frame.iterrows():
+                ts = pd.Timestamp(stamp)
+                if ts.tz is not None:
+                    ts = ts.tz_convert("Asia/Kolkata")
+                price = _safe_float(row.get("Open"))
+                if ts.date() == now.date() and price > 0 and _safe_float(row.get("Volume")) > 0:
+                    result[symbol] = {"open": price, "provider": "YAHOO_FINANCE"}
+        except (KeyError, ValueError, TypeError):
+            continue
+    return result
 
 
 def _swing_news() -> pd.DataFrame | None:
@@ -2372,7 +2408,8 @@ def apply_giant_house_guard(scored: pd.DataFrame, news: pd.DataFrame | None, dec
     return out
 
 
-def _rank_swing_predictions(scored: pd.DataFrame, *, require_delivery_pct: bool = True) -> pd.DataFrame:
+def _rank_swing_predictions(scored: pd.DataFrame, *, require_delivery_pct: bool = True,
+                            require_actual_open: bool = False) -> pd.DataFrame:
     """Rank eligible forecasts by the 60/40 blend, independent of any portfolio."""
     # Also accept the corporate-action-adjusted universe published before the
     # switch to predictions. Its portfolio columns must never reach live users.
@@ -2403,6 +2440,9 @@ def _rank_swing_predictions(scored: pd.DataFrame, *, require_delivery_pct: bool 
             eligible &= ~df[flag].eq(True)
     if "gap_guard_status" in df:
         eligible &= ~df.gap_guard_status.isin(["BLOCKED_GAP_DOWN", "BLOCKED_GAP_UP"])
+    if require_actual_open:
+        eligible &= (df.gap_guard_status.eq("PASS") & df.live_price_source.eq("OPEN")
+                     & df.news_guard_status.eq("PASS"))
     if "news_guard_status" in df:
         eligible &= df.news_guard_status.ne(VETO)
     if "adv20_inr" in df:
@@ -2477,6 +2517,8 @@ def _load_precomputed_swing_v3_universe() -> tuple[pd.DataFrame, dict[str, Any]]
         status = json.loads(status_local.read_text(encoding="utf-8"))
     except Exception:
         status = {}
+    if status.get("universe_sha256") and hashlib.sha256(univ_local.read_bytes()).hexdigest() != status["universe_sha256"]:
+        raise ValueError("Swing publication revision mismatch")
     return pd.read_parquet(univ_local), status
 
 
@@ -2491,6 +2533,8 @@ def predict_swing_v3_universe(
     enable_giant_house_boost: bool = False,
     live_quotes: dict | None = None,
     pit_news: pd.DataFrame | None = None,
+    require_actual_open: bool = False,
+    published_only: bool = False,
 ) -> dict[str, Any]:
     """Return all swing forecasts and the highest-ranked eligible predictions."""
     from market_session_guard import latest_completed_nse_session
@@ -2509,6 +2553,8 @@ def predict_swing_v3_universe(
     if entry == now.date():
         cutoff = now
     cache_key = f"{SWING_DEFAULT_MODEL_VERSION}:{SWING_SELECTION_VERSION}:{expected}"
+    if require_actual_open and (entry != now.date() or now.time() < time(9, 15)):
+        return {"status": "UNAVAILABLE", "reason": "Awaiting current-session actual opening prices"}
 
     try:
         scored = pd.DataFrame()
@@ -2518,7 +2564,7 @@ def predict_swing_v3_universe(
 
         if prefer_precomputed:
             try:
-                cached = _SWING_V3_UNIVERSE_CACHE.get(cache_key)
+                cached = None if published_only else _SWING_V3_UNIVERSE_CACHE.get(cache_key)
                 pre_df, status_meta = cached or _load_precomputed_swing_v3_universe()
                 if (not pre_df.empty and status_meta.get("status") == "READY"
                         and status_meta.get("session_date") == expected.isoformat()
@@ -2537,6 +2583,11 @@ def predict_swing_v3_universe(
             except Exception:
                 scored = pd.DataFrame()
 
+        if published_only and (scored.empty or manifest.get("publication_status") != "OPEN_VERIFIED"
+                               or not manifest.get("news_checked_at_utc") or not manifest.get("universe_sha256")
+                               or manifest.get("entry_session_date") != entry.isoformat()
+                               or entry != now.date()):
+            return {"status": "UNAVAILABLE", "reason": "Awaiting news collection and verified session opens"}
         if scored.empty:
             b5, b10, manifest = _load_swing_v3_models()
             recent_pit, latest_iso = _recent_drive_pit_snapshots(expected, n_days=60)
@@ -2552,25 +2603,59 @@ def predict_swing_v3_universe(
         if scored.empty:
             return {"status": "UNAVAILABLE", "reason": "no_tradable_pit_rows"}
 
-        if pit_news is None:
-            pit_news = _swing_news()
-        scored = apply_giant_house_guard(
-            scored, pit_news, cutoff,
-            enable_giant_house_boost=enable_giant_house_boost and GIANT_HOUSE_BOOST_VALIDATED)
-        if live_quotes is None and entry == now.date():
-            live_quotes = _morning_quotes(now)
-            # The runner may have observed the open even when the UI feed is down.
-            observed = pd.to_datetime(manifest.get("decision_timestamp"), errors="coerce", utc=True)
-            if (pd.notna(observed) and observed <= now and observed.tz_convert("Asia/Kolkata").date() == entry
-                    and {"live_open_price", "live_price_source"}.issubset(scored)):
-                for row in scored.loc[scored.live_open_price.notna()].itertuples():
-                    source = row.live_price_source.lower()
-                    if source in ("open", "pre_open", "ltp"):
-                        live_quotes.setdefault(row.symbol, {}).setdefault(source, row.live_open_price)
-        scored = apply_morning_gap_guard(scored, live_quotes, max_gap_down_pct=max_gap_down_pct,
-                                         max_gap_up_pct=max_gap_up_pct)
-        scored = _rank_swing_predictions(scored, require_delivery_pct=require_delivery_pct)
+        if published_only:
+            # A published list is frozen to its verified decision and cannot be
+            # replaced in Streamlit by an unchecked quote or stale news archive.
+            cutoff = pd.Timestamp(manifest["decision_timestamp"])
+            if cutoff > now or cutoff.tz_convert("Asia/Kolkata").date() != entry:
+                return {"status": "UNAVAILABLE", "reason": "Invalid verified decision timestamp"}
+            top_n = min(top_n, int(manifest["top_n"]))
+            scored = _rank_swing_predictions(scored, require_delivery_pct=require_delivery_pct,
+                                             require_actual_open=True)
+        else:
+            if pit_news is None:
+                pit_news = _swing_news()
+            scored = apply_giant_house_guard(
+                scored, pit_news, cutoff,
+                enable_giant_house_boost=enable_giant_house_boost and GIANT_HOUSE_BOOST_VALIDATED)
+            if require_actual_open:
+                now = pd.Timestamp.now(tz="Asia/Kolkata")
+            if live_quotes is None and entry == now.date():
+                live_quotes = _morning_quotes(now)
+                # The runner may have observed the open even when the UI feed is down.
+                observed = pd.to_datetime(manifest.get("decision_timestamp"), errors="coerce", utc=True)
+                if (pd.notna(observed) and observed <= now and observed.tz_convert("Asia/Kolkata").date() == entry
+                        and {"live_open_price", "live_price_source"}.issubset(scored)):
+                    for row in scored.loc[scored.live_open_price.notna()].itertuples():
+                        source = row.live_price_source.lower()
+                        if source in ("open", "pre_open", "ltp"):
+                            live_quotes.setdefault(row.symbol, {}).setdefault(source, row.live_open_price)
+            scored = apply_morning_gap_guard(scored, live_quotes, max_gap_down_pct=max_gap_down_pct,
+                                             max_gap_up_pct=max_gap_up_pct, require_actual_open=require_actual_open)
+            if require_actual_open:
+                # Only query candidates that can contend for the official list.
+                candidates = _rank_swing_predictions(scored, require_delivery_pct=require_delivery_pct)
+                candidates = candidates.loc[candidates.eligible_rank.notna()]
+                quotes = dict(live_quotes or {})
+                pending = []
+                verified = 0
+                for row in candidates.itertuples():
+                    if row.gap_guard_status == "PASS":
+                        verified += 1
+                    elif row.gap_guard_status == "NO_LIVE_QUOTE":
+                        pending.append(row.symbol)
+                    if verified >= top_n + 10 or len(pending) >= 60:
+                        break
+                quotes.update(_yahoo_session_opens(pending, now))
+                scored = apply_morning_gap_guard(scored, quotes, max_gap_down_pct=max_gap_down_pct,
+                                                 max_gap_up_pct=max_gap_up_pct, require_actual_open=True)
+            scored = _rank_swing_predictions(scored, require_delivery_pct=require_delivery_pct,
+                                             require_actual_open=require_actual_open)
+            if require_actual_open:
+                cutoff = pd.Timestamp.now(tz="Asia/Kolkata")
         suppressed = (scored.gap_guard_status.str.startswith("BLOCKED_") | scored.news_guard_status.eq(VETO))
+        if require_actual_open or published_only:
+            suppressed |= scored.gap_guard_status.eq("NO_LIVE_QUOTE")
         for flag in ("is_lower_circuit", "is_upper_circuit"):
             if flag in scored:
                 suppressed |= scored[flag].eq(True)

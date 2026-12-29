@@ -88,7 +88,9 @@ def test_precomputed_selection_toggle_and_workflow_syntax():
     root = Path(__file__).resolve().parent.parent
     py_compile.compile(str(root / "swing_v3_1_preopen_scoring.py"), doraise=True)
     wf_text = (root / ".github/workflows/nse_delivery_swing_v3_1_preopen.yml").read_text(encoding="utf-8")
-    assert 'cron: "0 2 * * 1-5"' in wf_text
+    assert 'cron: "5 4 * * 1-5"' in wf_text
+    assert wf_text.index("market_news_pit_collector.py") < wf_text.index("swing_v3_1_preopen_scoring.py")
+    assert "--news-dir" in wf_text
     assert "swing_v3_1_preopen_scoring.py" in wf_text
 
     sample = pd.DataFrame({
@@ -378,3 +380,80 @@ def test_precomputed_guards_backfill_and_refresh(monkeypatch):
     view = swing_prediction_table(result["top_picks"], meta["session_date"])
     assert view.iloc[0].brokerage_target_price == 130
     assert adm.predict_swing_v3_universe(**kwargs, live_quotes={"A": 99})["top_picks"].symbol.tolist() == ["A", "C"]
+
+
+def test_verified_open_requires_actual_open_and_backfills():
+    frame = pd.DataFrame({"symbol": list("ABCDE"), "close": 100., "blend_score": [5., 4., 3., 2., 1.],
+                          "prob_up_5d": .55, "sigma_daily_pct": 2., "delivery_pct": 50.,
+                          "news_guard_status": "PASS"})
+    guarded = adm.apply_morning_gap_guard(frame, {
+        "A": {"pre_open": 99, "ltp": 100}, "B": {"open": 95.5, "provider": "NSE"},
+        "C": {"open": 106}, "D": {"open": 98.5, "provider": "YAHOO_FINANCE"},
+        "E": {"open": 102}}, require_actual_open=True)
+    ranked = adm._rank_swing_predictions(guarded, require_actual_open=True)
+    assert ranked.loc[ranked.eligible_rank.notna(), "symbol"].tolist() == ["D", "E"]
+    assert ranked.gap_guard_status.tolist() == ["NO_LIVE_QUOTE", "BLOCKED_GAP_DOWN", "BLOCKED_GAP_UP", "PASS", "PASS"]
+    assert ranked.iloc[3].live_open_provider == "YAHOO_FINANCE"
+    assert ranked.iloc[4].price_band_status == "STALE_EOD"
+
+
+def test_yahoo_only_accepts_today_traded_unadjusted_open(monkeypatch):
+    import yfinance as yf
+    now = pd.Timestamp("2026-12-29 09:35", tz="Asia/Kolkata")
+    bars = pd.DataFrame({("A.NS", "Open"): [50., 95.5], ("A.NS", "Volume"): [100, 200],
+                         ("B.NS", "Open"): [50., 100.], ("B.NS", "Volume"): [100, 0],
+                         ("C.NS", "Open"): [50., np.nan], ("C.NS", "Volume"): [100, 0]},
+                        index=pd.to_datetime(["2026-12-28", "2026-12-29"]))
+    def download(tickers, **kwargs):
+        assert kwargs["auto_adjust"] is False and kwargs["start"] == "2026-12-29"
+        return bars
+    monkeypatch.setattr(yf, "download", download)
+    assert adm._yahoo_session_opens(list("ABC"), now) == {"A": {"open": 95.5, "provider": "YAHOO_FINANCE"}}
+    assert adm._yahoo_session_opens(["A"], now.replace(hour=8)) == {}
+
+
+def test_verified_publication_requires_fresh_news_and_open(monkeypatch, tmp_path):
+    import json
+    from datetime import date
+    import swing_v3_1_preopen_scoring as preopen
+    from unittest.mock import MagicMock
+    now = pd.Timestamp("2026-12-29 09:35", tz="Asia/Kolkata")
+    news = pd.DataFrame({"symbol": ["A"], "available_at_utc": [now]})
+    news.to_parquet(tmp_path / "website_news_pit_2026.parquet")
+    path = tmp_path / "website_news_manifest_2026.json"
+    path.write_text(json.dumps({"collection_status": "PASS", "coverage_complete": True, "checked_at_utc": now.isoformat()}))
+    pit, checked = preopen.load_verified_news(tmp_path, now.date(), now)
+    assert len(pit) == 1 and checked
+    with pytest.raises(RuntimeError, match="fresh successful"):
+        preopen.load_verified_news(tmp_path, now.date(), now + pd.Timedelta(hours=2))
+    with pytest.raises(RuntimeError, match="opening session"):
+        preopen.load_verified_news(tmp_path, now.date(), now.replace(hour=8))
+    store = MagicMock()
+    monkeypatch.setattr(preopen, "GoogleDriveStore", lambda: store)
+    with pytest.raises(RuntimeError, match="verified local PIT news"):
+        preopen.run_preopen_scoring(output_dir=tmp_path)
+    monkeypatch.setattr(preopen, "load_verified_news", lambda *a: (pit, checked))
+    frame = pd.DataFrame({"symbol": ["A"], "gap_guard_status": ["NO_LIVE_QUOTE"],
+                          "live_price_source": [""], "news_guard_status": ["PASS"]})
+    def predict(**kwargs):
+        assert kwargs["require_actual_open"] and kwargs["pit_news"] is pit
+        return {"status": "READY", "universe": frame, "top_picks": frame, "session_date": "2026-12-28"}
+    monkeypatch.setattr(preopen, "predict_swing_v3_universe", predict)
+    with pytest.raises(RuntimeError, match="Insufficient news-cleared"):
+        preopen.run_preopen_scoring(as_of_date=date(2026, 12, 29), news_dir=tmp_path, top_n=1, output_dir=tmp_path)
+    assert not store.upload_or_update.called
+    # The same publisher may write all four artifacts only after both gates pass.
+    frame = frame.assign(gap_guard_status="PASS", live_price_source="OPEN", live_open_price=98.5,
+                         live_open_provider="YAHOO_FINANCE", live_gap_pct=-1.5, price_band_status="EOD",
+                         eligible_rank=1, rank=1, close=100., blend_score=.2,
+                         prob_up_5d=.55, prob_up_10d=.6)
+    monkeypatch.setattr(preopen, "predict_swing_v3_universe", lambda **kwargs: {
+        **predict(**kwargs), "selection_version": adm.SWING_SELECTION_VERSION, "eligible_count": 1,
+        "decision_timestamp": now.isoformat(),
+    })
+    monkeypatch.setattr(preopen, "load_outlook_history", lambda *args: pd.DataFrame())
+    store.upload_or_update.return_value = {"status": "OK"}
+    status = preopen.run_preopen_scoring(as_of_date=date(2026, 12, 29), news_dir=tmp_path, top_n=1, output_dir=tmp_path)
+    assert status["publication_status"] == "OPEN_VERIFIED"
+    assert len(store.upload_or_update.call_args_list) == 4
+    assert pd.read_csv(tmp_path / "LIVE_TOP20_SWING_PICKS_LATEST.csv").iloc[0].live_gap_pct == -1.5

@@ -1,11 +1,9 @@
-name: NSE Delivery Swing v3.1 Pre-Open Scoring
+name: NSE Delivery Swing v3.1 Open-Verified Scoring
 
 on:
   schedule:
-    # 07:30 IST (02:00 UTC) Mon-Fri: runs after the 06:45 IST PIT snapshot refresh and before 09:15 IST open
-    - cron: "0 2 * * 1-5"
-    # Refresh the published list after opening quotes become available (09:20 IST).
-    - cron: "50 3 * * 1-5"
+    # 09:35 IST: allow delayed public opening quotes to arrive before final ranking.
+    - cron: "5 4 * * 1-5"
   workflow_dispatch:
     inputs:
       as_of_date:
@@ -22,19 +20,21 @@ on:
         default: "10000"
 
 concurrency:
-  group: nse-delivery-swing-v3-1-preopen
+  group: market-news-pit-collector
   cancel-in-progress: false
 
 jobs:
   swing-v3-1-preopen:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     env:
       INDIAN_MARKET_RESEARCH_ROOT: ${{ github.workspace }}/.market_data
       GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
       GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
       GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
 
     steps:
       - uses: actions/checkout@v4
@@ -62,7 +62,7 @@ jobs:
           manual = os.environ.get("MANUAL_DATE", "").strip()
           target = datetime.fromisoformat(manual).date() if manual else datetime.now(IST).date()
 
-          if not manual and (target.weekday() >= 5 or target in HOLIDAYS):
+          if target != datetime.now(IST).date() or target.weekday() >= 5 or target in HOLIDAYS or datetime.now(IST).strftime("%H:%M") < "09:15":
               print(f"NO_TRADING_SESSION: {target}")
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
                   out.write("run_scoring=false\n")
@@ -86,6 +86,10 @@ jobs:
               raise SystemExit("Google Drive read/write preflight failed: " + str(status.get("reason", "unknown")))
           PY
 
+      - name: Collect and persist current PIT news before ranking
+        if: steps.session.outputs.run_scoring == 'true'
+        run: python -u market_news_pit_collector.py --drive-root /tmp/swing_verified_news
+
       - name: Score v3.1 5D & 10D Swing Ensemble and publish to Drive
         if: steps.session.outputs.run_scoring == 'true'
         env:
@@ -94,5 +98,6 @@ jobs:
           set -euo pipefail
           python -u swing_v3_1_preopen_scoring.py \
             --as-of-date "${{ steps.session.outputs.as_of_date }}" \
+            --news-dir /tmp/swing_verified_news/processed/live_news \
             --trade-inr "$DHAN_TRADE_INR" \
             --top-n "${{ inputs.top_n || '20' }}"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Daily pre-open v3.1 Swing Ensemble (5D & 10D XGBoost) scoring & Drive publisher.
 
-Runs after the morning PIT snapshot refresh and before the 09:15 IST NSE open:
+Runs after the morning PIT snapshot refresh, news collection and the 09:15 IST NSE open:
 1. Loads the saved v3.1 5D & 10D dual-head XGBoost bundles from Google Drive.
 2. Adjusts up to 60 sessions for NSE actions, then scores the latest 30 sessions.
 3. Estimates absolute 5D, 7D and 10D outcomes independently from the cash and corporate action archives.
@@ -12,6 +12,7 @@ Runs after the morning PIT snapshot refresh and before the 09:15 IST NSE open:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from datetime import date, datetime, timezone
@@ -33,7 +34,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 GUARD_COLUMNS = [
     "is_lower_circuit", "is_upper_circuit", "is_circuit_locked", "ret_1d_pct", "swing_filter_reason",
-    "live_open_price", "live_price_source", "live_gap_pct", "gap_guard_status", "price_band_status",
+    "live_open_price", "live_price_source", "live_open_provider", "live_gap_pct", "gap_guard_status", "price_band_status",
     "news_guard_status", "brokerage_house", "brokerage_tier", "brokerage_action", "brokerage_target_price",
     "brokerage_implied_upside_pct", "giant_house_signal", "brokerage_headline", "brokerage_available_at_utc",
 ]
@@ -84,6 +85,25 @@ def swing_prediction_table(top_picks: pd.DataFrame, session_date: str,
     })
 
 
+
+def load_verified_news(news_dir: Path, ref_date: date, now: pd.Timestamp) -> tuple[pd.DataFrame, str]:
+    """Require the fresh successful local collector output, not a stale Drive copy."""
+    from nse_trading_calendar import is_nse_trading_day
+
+    if ref_date != now.date() or not is_nse_trading_day(ref_date) or now.hour * 60 + now.minute < 555:
+        raise RuntimeError("Official swing publication requires today's NSE opening session")
+    meta = json.loads((news_dir / "website_news_manifest_2026.json").read_text())
+    checked = pd.to_datetime(meta.get("checked_at_utc"), utc=True, errors="coerce")
+    if (meta.get("collection_status") != "PASS" or meta.get("coverage_complete") is not True
+            or pd.isna(checked) or checked.tz_convert("Asia/Kolkata").date() != ref_date
+            or not pd.Timedelta(0) <= now - checked <= pd.Timedelta(minutes=60)):
+        raise RuntimeError("Missing fresh successful PIT news collection; Top 20 not published")
+    pit = pd.read_parquet(news_dir / "website_news_pit_2026.parquet")
+    if pit.empty or not {"symbol", "available_at_utc"}.issubset(pit):
+        raise RuntimeError("Missing PIT news rows or availability timestamps")
+    return pit, checked.isoformat()
+
+
 def run_preopen_scoring(
     *,
     as_of_date: date | None = None,
@@ -93,16 +113,22 @@ def run_preopen_scoring(
     max_gap_down_pct: float = -4.,
     max_gap_up_pct: float = 6.,
     trade_inr: float = DEFAULT_TRADE_INR,
+    news_dir: Path | None = None,
 ) -> dict:
     if not math.isfinite(trade_inr) or trade_inr < 1:
         raise ValueError("Trade value must be at least one rupee")
     ref_date = as_of_date or datetime.now(IST).date()
+    if upload and news_dir is None:
+        raise RuntimeError("Official publication requires verified local PIT news")
+    pit_news, news_checked = (load_verified_news(news_dir, ref_date, pd.Timestamp.now(tz="Asia/Kolkata"))
+                              if news_dir is not None else (None, None))
     res = predict_swing_v3_universe(
         as_of_date=ref_date,
         top_n=top_n,
         require_delivery_pct=True,
         prefer_precomputed=False,
         max_gap_down_pct=max_gap_down_pct, max_gap_up_pct=max_gap_up_pct,
+        require_actual_open=news_dir is not None, pit_news=pit_news,
     )
     if res.get("status") != "READY":
         raise RuntimeError(f"v3.1 pre-open scoring failed: {res.get('reason', 'unknown')}")
@@ -110,6 +136,11 @@ def run_preopen_scoring(
     universe: pd.DataFrame = res["universe"]
     top_picks: pd.DataFrame = res["top_picks"]
     session_date = str(res["session_date"])
+    if news_dir is not None and (len(top_picks) < top_n
+            or not top_picks.gap_guard_status.eq("PASS").all()
+            or not top_picks.live_price_source.eq("OPEN").all()
+            or not top_picks.news_guard_status.eq("PASS").all()):
+        raise RuntimeError("Insufficient news-cleared actual-open picks; Top 20 not published")
 
     outlook_status = "UNAVAILABLE"
     if not universe.empty:
@@ -127,6 +158,8 @@ def run_preopen_scoring(
     output_dir.mkdir(parents=True, exist_ok=True)
     univ_cols = [c for c in UNIVERSE_COLUMNS if c in universe.columns]
     predictions = swing_prediction_table(top_picks, session_date, trade_inr)
+    predictions["entry_session_date"] = ref_date.isoformat()
+    predictions["publication_status"] = "OPEN_VERIFIED" if news_dir is not None else "DRY_RUN"
     available = predictions[[f"prob_net_profit_{h}d_pct" for h in HORIZONS]].notna()
     if available.any().any():
         outlook_status = "READY" if available.all().all() else "PARTIAL"
@@ -144,6 +177,10 @@ def run_preopen_scoring(
 
     status = {
         "status": "READY",
+        "publication_status": "OPEN_VERIFIED" if news_dir is not None else "DRY_RUN",
+        "entry_session_date": ref_date.isoformat(),
+        "news_checked_at_utc": news_checked,
+        "universe_sha256": hashlib.sha256(univ_path.read_bytes()).hexdigest(),
         "decision_timestamp": res.get("decision_timestamp"),
         "gap_down_pct": max_gap_down_pct, "gap_up_pct": max_gap_up_pct,
         "selection_version": res["selection_version"],
@@ -173,7 +210,9 @@ def run_preopen_scoring(
             (status_path, f"{SWING_V3_1_DRIVE_DIR}/{status_path.name}", "application/json"),
         ]
         for local_p, remote_p, mime in uploads:
-            store.upload_or_update(local_p, remote_p, mime_type=mime)
+            result = store.upload_or_update(local_p, remote_p, mime_type=mime)
+            if str(result.get("status", "")).upper() != "OK":
+                raise RuntimeError(f"Swing artifact upload not confirmed: {remote_p}")
 
     print(f"Swing session {session_date} ({res['eligible_count']:,} eligible of {len(universe):,} scored)")
     print(predictions.to_string(index=False))
@@ -187,11 +226,12 @@ def main() -> int:
     parser.add_argument("--trade-inr", type=float, default=DEFAULT_TRADE_INR, help="Illustrative Dhan entry turnover per stock in INR")
     parser.add_argument("--max-gap-down-pct", type=float, default=-4.)
     parser.add_argument("--max-gap-up-pct", type=float, default=6.)
+    parser.add_argument("--news-dir", type=Path, help="Fresh local PIT collector artifact directory (required for upload)")
     parser.add_argument("--no-upload", action="store_true", help="Skip Google Drive upload (dry run)")
     args = parser.parse_args()
     ref = date.fromisoformat(args.as_of_date.strip()) if args.as_of_date.strip() else None
     run_preopen_scoring(as_of_date=ref, top_n=args.top_n, upload=not args.no_upload, trade_inr=args.trade_inr,
-                        max_gap_down_pct=args.max_gap_down_pct, max_gap_up_pct=args.max_gap_up_pct)
+                        max_gap_down_pct=args.max_gap_down_pct, max_gap_up_pct=args.max_gap_up_pct, news_dir=args.news_dir)
     return 0
 
 
