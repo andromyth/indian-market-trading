@@ -2126,6 +2126,9 @@ def _cached_swing_v3_1_universe(refresh_rev: int, require_delivery_pct: bool = T
                                      top_n=20, require_delivery_pct=True, published_only=True)
 
 
+_SWING_RANK_SESSIONS = (1, 5, 7, 10)
+
+
 def _swing_rank_movement(top_df: pd.DataFrame, session_date: str, horizon: int,
                         refresh_rev: int) -> dict[str, str]:
     """Compare current eligible ranks with the published Top 20 from N sessions earlier."""
@@ -2194,7 +2197,8 @@ def _swing_table_html(table: pd.DataFrame, pairs: list, details: list) -> str:
     .swing-picks summary:focus-visible {outline:2px solid #0d9488; outline-offset:-2px}
     .swing-picks summary b:before {content:"▸ "; color:#0d9488}
     .swing-picks details[open] summary b:before {content:"▾ "}
-    .swing-picks .moves {display:flex; flex-wrap:wrap; gap:.2rem .7rem; font-size:.77rem}
+    .swing-picks .moves {display:flex; flex-wrap:wrap; gap:.2rem .45rem; font-size:.77rem}
+    .swing-picks .moves span {white-space:nowrap}
     .swing-picks .up {color:#087458; background:#def7ec}
     .swing-picks .down {color:#a12c37; background:#ffe8e9}
     .swing-picks .fields {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(10rem,100%),1fr));
@@ -2228,7 +2232,7 @@ def _swing_table_html(table: pd.DataFrame, pairs: list, details: list) -> str:
     rows = []
     for row in table.to_dict("records"):
         moves = []
-        for days in (5, 7, 10):
+        for days in _SWING_RANK_SESSIONS:
             move = row[f"rank_move_{days}d"]
             tone = "up" if move.startswith("↑") else "down" if move.startswith("↓") else ""
             moves.append(f'<span class="{tone}">{days}D {html.escape(move)}</span>')
@@ -2320,7 +2324,7 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
         else:
             st.info("Absolute estimates unavailable. The next successful pre-open history update will refresh them.")
         table = swing_prediction_table(top_df, session_dt, amount)
-        for horizon in (5, 7, 10):
+        for horizon in _SWING_RANK_SESSIONS:
             try:
                 movement = _swing_rank_movement(top_df, session_dt, horizon, refresh_rev)
             except Exception:
@@ -2335,7 +2339,7 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
                 return "{}{}D {}".format(direction, period, count)
             table["rank_label_{}d".format(horizon)] = values.map(movement_label)
         table["stock_display"] = table["symbol"].astype(str) + "\n" + table[
-            ["rank_label_5d", "rank_label_7d", "rank_label_10d"]
+            [f"rank_label_{days}d" for days in _SWING_RANK_SESSIONS]
         ].agg(" · ".join, axis=1)
         provider = top_df.get("live_open_provider", pd.Series(index=top_df.index, dtype=object))
         provider = provider.fillna("").astype(str).str.lower()
@@ -2379,7 +2383,8 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
         with st.popover("Sort & table key"):
             st.markdown("**N** = NSE · **Y** = Yahoo Finance · **—** = unavailable or unidentified. "
                         "Open a stock for the full source and checks.")
-            st.write("5D, 7D and 10D compare eligible ranks with earlier NSE sessions. "
+            st.write("1D compares with the previous NSE session. 5D, 7D and 10D compare with "
+                     "the rank that many trading sessions ago. "
                      "↑ 3 means up three places, ↓ 3 means down three, → 0 means unchanged. "
                      "NEW means absent from that day's Top 20. A dash means no usable archive.")
             st.write("The v4 rank uses 60% of the five-session score and 40% of the ten-session score.")
