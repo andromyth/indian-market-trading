@@ -2247,14 +2247,28 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
         table = swing_prediction_table(top_df, session_dt, amount)
         for horizon in (5, 7, 10):
             movement = _swing_rank_movement(top_df, session_dt, horizon, refresh_rev)
-            table["rank_move_{}d".format(horizon)] = table["symbol"].astype(str).str.upper().map(movement).fillna("—")
+            values = table["symbol"].astype(str).str.upper().map(movement).fillna("—")
+            table["rank_move_{}d".format(horizon)] = values
+            def movement_label(value, period=horizon):
+                if value == "NEW" or value == "—":
+                    return "{} {}D".format(value, period)
+                direction, count = value.split(maxsplit=1)
+                return "{}{}D {}".format(direction, period, count)
+            table["rank_label_{}d".format(horizon)] = values.map(movement_label)
+        table["stock_display"] = table["symbol"].astype(str) + "\n" + table[
+            ["rank_label_5d", "rank_label_7d", "rank_label_10d"]
+        ].agg(" · ".join, axis=1)
+        provider = top_df.get("live_open_provider", pd.Series(index=top_df.index, dtype=object))
+        provider = provider.fillna("").astype(str).str.lower()
+        table["open_source_code"] = np.select(
+            [provider.str.contains("nse"), provider.str.contains("yahoo|yfinance")],
+            ["N", "Y"], default="—",
+        )
+
         number = st.column_config.NumberColumn
         config = {
-            "eligible_rank": number("Rank", width="small", pinned=True),
-            "symbol": st.column_config.TextColumn("Symbol", pinned=True),
-            "rank_move_5d": "5D rank move",
-            "rank_move_7d": "7D rank move",
-            "rank_move_10d": "10D rank move",
+            "eligible_rank": number("Rank", width="small"),
+            "symbol": st.column_config.TextColumn("Symbol", width="small"),
             **guards,
         }
         if mode == "Relative ranking":
@@ -2301,8 +2315,48 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
                 "of historical scenarios. One in ten scenarios ended below the P10 net return. "
                 "Losses during the holding period can be larger."
             )
-        st.dataframe(table[list(config)], column_config=config, width="stretch",
-                     hide_index=True, height=42 + 35 * len(table))
+
+        summary_config = {
+            "eligible_rank": number("Rank", width="small"),
+            "stock_display": st.column_config.TextColumn(
+                "Stock · rank movement", width="medium",
+                help="The three lines show movement over 5, 7, and 10 sessions.",
+            ),
+            "open_source_code": st.column_config.TextColumn(
+                "Open", width="small", help="Click Source key for N/Y meanings.",
+            ),
+        }
+        if mode == "Relative ranking":
+            summary_columns = [
+                "eligible_rank", "stock_display", "open_source_code",
+                "prob_beat_median_5d_pct", "pred_excess_5d_pp",
+                "prob_beat_median_10d_pct", "pred_excess_10d_pp",
+            ]
+            summary_config.update({
+                "prob_beat_median_5d_pct": number("5D beat", width="small", format="%.1f%%"),
+                "pred_excess_5d_pp": number("5D excess", width="small", format="%+.1f"),
+                "prob_beat_median_10d_pct": number("10D beat", width="small", format="%.1f%%"),
+                "pred_excess_10d_pp": number("10D excess", width="small", format="%+.1f"),
+            })
+        else:
+            summary_columns = [
+                "eligible_rank", "stock_display", "open_source_code",
+                f"prob_net_profit_{h}d_pct", f"net_return_{h}d_pct",
+                f"net_p10_{h}d_pct", f"price_p50_{h}d",
+            ]
+            summary_config.update({
+                f"prob_net_profit_{h}d_pct": number("P(profit)", width="small", format="%.0f%%"),
+                f"net_return_{h}d_pct": number("Mean net", width="small", format="%+.1f%%"),
+                f"net_p10_{h}d_pct": number("Downside P10", width="small", format="%+.1f%%"),
+                f"price_p50_{h}d": number("Median price", width="small", format="₹%.0f"),
+            })
+        st.dataframe(table[summary_columns], column_config=summary_config, width="stretch",
+                     hide_index=True, height=42 + 56 * len(table), row_height=56)
+        with st.popover("Source key"):
+            st.markdown("**N** = NSE opening-price source  ·  **Y** = Yahoo Finance opening-price source  ·  **—** = source not identified")
+        with st.expander("More forecast data and checks"):
+            st.dataframe(table[list(config)], column_config=config, width="stretch",
+                         hide_index=True, height=min(360, 42 + 35 * len(table)))
         if mode != "Relative ranking":
             with st.expander("How to interpret these estimates"):
                 st.write(
