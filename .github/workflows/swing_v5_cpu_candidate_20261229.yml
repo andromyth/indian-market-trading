@@ -123,8 +123,12 @@ jobs:
                       use_ranker=True, ranker_weight=0.35, recency_half_life_days=365.0).fit(X, y, z, dates=dates)
               if any(getattr(head, "active_tree_backend_", None) != "xgb_cpu" for head in (model.classifier_, model.regressor_, model.ranker_)):
                   raise RuntimeError(f"{tag}: one or more heads fell back from XGBoost CPU")
-              if model.oof_rows_ == 0 or model.platt_spec_ is None:
-                  raise RuntimeError(f"{tag}: OOF calibration did not complete")
+              if model.oof_rows_ < 50:
+                  raise RuntimeError(f"{tag}: insufficient OOF rows ({model.oof_rows_})")
+              # fit_platt intentionally returns None when calibration is not beneficial.
+              # Preserve the engine's existing stacked probability fallback.
+              calibration = "platt_applied" if model.platt_spec_ is not None else "platt_not_applied"
+              print(tag, "OOF rows:", model.oof_rows_, "calibration:", calibration, "stacker:", model.stacker_ is not None)
               path = OUT / f"{tag}_v5_xgb_cpu.joblib"
               joblib.dump({"model": model, "features": feats, "horizon": horizon, "version": version}, path, compress=3)
               restored = joblib.load(path)
@@ -134,7 +138,9 @@ jobs:
               if p.shape != (len(sample), 2) or not np.isfinite(p).all() or not np.allclose(p.sum(axis=1), 1) or not np.isfinite(ranks).all():
                   raise RuntimeError(f"{tag}: serialization/prediction smoke test failed")
               stats = {"rows": len(X), "date_min": str(dates.min()), "date_max": str(dates.max()),
-                       "oof_rows": model.oof_rows_, "sha256": checksum(path, "sha256"),
+                       "oof_rows": model.oof_rows_, "calibration": calibration,
+                       "platt_spec": model.platt_spec_, "stacker_applied": model.stacker_ is not None,
+                       "sha256": checksum(path, "sha256"),
                        "seconds": round(time.monotonic() - t, 1), "file": path.name}
               uploaded = store.upload_or_update(path, REMOTE + "/" + path.name)
               if uploaded["status"] != "OK" or int(uploaded["size"]) != path.stat().st_size:
