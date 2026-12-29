@@ -1,0 +1,20 @@
+name: Verify V3.1 seven-session outlook
+on:
+  push:
+    branches: [ops/test-v31-seven-session-20261229]
+    paths: [.github/workflows/test_v31_seven_session_20261229.yml]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 48b3f755ca89ab179643759709bc6608abda64f3
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt pytest
+      - name: Verify absolute return and serving regressions
+        run: PYTHONPATH="$GITHUB_WORKSPACE" pytest tests/test_swing_absolute_forecast.py tests/test_delivery_swing_v3_1_serving.py tests/test_delivery_swing_upgrades.py
