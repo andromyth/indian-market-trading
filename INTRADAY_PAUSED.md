@@ -48,11 +48,22 @@ Delivery, swing, EOD, F&O, news, OAuth sync, and Stage 2/3 Drive-only pipelines 
 - Selection, five-minute snapshots, intraday forecasts, Champion Predictions and the mixed Research & Dev Tools menu are hidden. Old workspace selections are ignored when they point to a paused screen. The Champion page also stops on standalone launch.
 - Paper trading shows the delivery book only. Existing fills, account valuation, quote feeds and allocations are preserved, including the separate ₹5,000 default reserve. Reset and wipe controls still affect the entire paper account, including hidden books.
 
-To restore the original screens, set `INTRADAY_UI_PAUSED = False`, restart the Streamlit process with `streamlit run app.py` and open a fresh session. Check that Selection and Champion Predictions are visible again. The display switch leaves model code, saved data and cloud schedules untouched. Resume automation separately only if needed.
+To restore the original screens, set `INTRADAY_UI_PAUSED = False` in `ui_charts.py` and `showSidebarNavigation = true` under `[client]` in [.streamlit/config.toml](.streamlit/config.toml). Restart the Streamlit process with `streamlit run app.py` and open a fresh session. Check that Selection and Champion Predictions are visible again. Resume automation separately only if needed.
 
-### Swing-only dashboard (29 December 2026)
+### Swing Trading dashboard (29 December 2026)
 
-Momentum Basket is a separate delivery strategy. Its page, direct launch, rebalance controls and benchmark charts are hidden while `SWING_ONLY_UI` is active. The basket scripts, data and schedules are preserved.
+The home page and browser tab are named **Swing Trading**. The links at the top are **Swing Trading**, **History** (prediction history) and **Paper trading**. The home page keeps Swing forecasts, Stock Finder and Market overview together.
+
+The `showSidebarNavigation = false` setting in `.streamlit/config.toml` prevents Streamlit from briefly listing the old pages at startup. The app registers the active routes with `st.navigation(position="hidden")` and uses `st.page_link` above the content so a phone screen does not move the links into a left sidebar. No sidebar arrow is needed.
+
+The two hidden pages serve separate strategies. Neither supplies the Swing v3.1 Top 20 rankings.
+
+- **Champion Predictions** ranks intraday moves to the same session's close. Its charts and manual retraining and promotion controls stay hidden during the intraday pause.
+- **Delivery Momentum Basket** manages a separate Top 50 portfolio based on delivery strength and 60-session momentum. Its rebalance controls and benchmark charts stay hidden while `SWING_ONLY_UI` is active.
+
+Both pages are excluded from navigation and stop on standalone launch. The display changes preserve their code, data and existing workflow settings.
+
+### Swing data in the dashboard
 
 - Stock Finder reads the published Swing v3.1 Top 20 or all eligible stocks. Search and CSV export preserve the published ranks.
 - Paper trading shows Swing ranks on positions and supports 5, 7 and 10 sessions. The order ticket uses the same historical estimates as the dashboard. The optional friction check uses the mean gross return as a fraction, then applies paper costs. A missing estimate or excluded stock supplies no expected return. A rank or a probability of beating the median is never treated as a probability of profit.

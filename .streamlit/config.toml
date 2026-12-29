@@ -8,3 +8,5 @@ font = "sans serif"
 
 [client]
 toolbarMode = "minimal"
+# Suppress auto-discovered pages before app.py finishes loading.
+showSidebarNavigation = false
