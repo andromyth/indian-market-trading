@@ -244,3 +244,94 @@ def test_collector_includes_regional_open_web_and_nse_announcement_sources():
     # Verify custom non-live failure doesn't raise
     res = fetch_source({**nse_src, "url": "http://127.0.0.1:9/unreachable"}, now_utc=datetime(2026, 10, 16, 4, 0, tzinfo=timezone.utc))
     assert res["status"] in {"ERROR", "NO_RECENT_ARTICLES"}
+
+
+def test_tier_one_calls_and_strict_pit_veto():
+    from market_news_pit_collector import classify_financial_news
+    from all_nse_delivery_model import apply_giant_house_guard
+
+    now = datetime(2026, 12, 28, 4, tzinfo=timezone.utc)
+    aliases = {"STATE BANK OF INDIA": {"symbol": "SBIN"}, "INFOSYS": {"symbol": "INFY"}}
+    headlines = [
+        "JPMorgan maintains Underweight on State Bank of India, target price of ₹1,200.50",
+        "Kotak Securities maintains Sell rating on Infosys, cuts target to Rs 980",
+        "UBS upgrades to buy State Bank of India, target ₹1,500",
+        "Goldman Sachs downgrades Infosys, target ₹800",
+    ]
+    articles = pd.DataFrame([dict(_article(now), title=h, article_id=str(i), close=1000,
+                                  first_seen_at_utc=now, available_at_utc=now + timedelta(seconds=int(i == 3)))
+                             for i, h in enumerate(headlines)])
+    pit = build_pit_layer(articles, aliases, now_utc=now)
+    assert len(pit) == 2
+    stocks = pd.DataFrame({"symbol": ["SBIN", "INFY"], "close": [1000, 1000], "blend_score": [.1, .2]})
+    checked = apply_giant_house_guard(stocks, pit, now)
+    assert checked.brokerage_house.tolist() == ["JPMorgan", "Kotak Securities"]
+    assert checked.brokerage_tier.tolist() == ["GIANT_GLOBAL", "GIANT_DOMESTIC"]
+    assert checked.brokerage_target_price.tolist() == [1200.5, 980]
+    assert checked.giant_house_signal.tolist() == [-1, -1]
+    assert checked.news_guard_status.tolist() == ["VETO_GIANT_HOUSE_NEG"] * 2
+    assert apply_giant_house_guard(stocks, pit, now - timedelta(seconds=1)).brokerage_house.eq("").all()
+    assert build_pit_layer(articles.assign(first_seen_at_utc=now + timedelta(seconds=1)),
+                           aliases, now_utc=now).empty
+    assert classify_financial_news("Citi cuts revenue guidance")["giant_house_signal"] == -1
+    assert classify_financial_news("CLSA flags ED search")["giant_house_signal"] == -1
+    assert classify_financial_news("Nomura issues profit warning")["giant_house_signal"] == -1
+    assert classify_financial_news("New cities report fraud")["brokerage_tier"] == "NONE"
+    assert classify_financial_news("JP Morgan overweight, target Rs. 1,150", close=1000)[
+        "brokerage_implied_upside_pct"] > 14.99
+
+
+def test_news_window_holidays_conflicts_bounds_and_future():
+    from all_nse_delivery_model import apply_giant_house_guard
+
+    now = pd.Timestamp("2026-12-28T04:00:00Z")
+    stocks = pd.DataFrame({"symbol": list("ABCD"), "close": 100, "blend_score": [.1, .11, .12, .14]})
+    # Dec 25 is a holiday. Dec 18 after 04:00 UTC is still inside the rolling window.
+    news = pd.DataFrame({
+        "symbol": list("AABCDE"),
+        "news_title": ["HSBC sell", "BofA upgrades to buy target ₹150", "Bank of America buy target ₹115",
+                       "ICICI Securities buy target ₹125", "UBS buy target ₹114.99", "Citi sell"],
+        "available_at_utc": [pd.Timestamp("2026-12-18T05:00Z")] + [now] * 5,
+    })
+    news.loc[5, "symbol"] = "B"
+    news.loc[5, "available_at_utc"] = now + pd.Timedelta(seconds=1)
+    base = apply_giant_house_guard(stocks, news, now)
+    assert base.blend_score.equals(stocks.blend_score)
+    assert base.loc[0, "brokerage_house"] == "HSBC"
+    assert base.loc[1, "brokerage_house"] == "BofA"
+    enhanced = apply_giant_house_guard(stocks, news, now, enable_giant_house_boost=True)
+    import numpy as np
+    np.testing.assert_allclose(enhanced.giant_house_boost, [0, .004, .0034, 0])
+    wide = apply_giant_house_guard(stocks.assign(blend_score=[0., 1., 2., 3.]), news, now,
+                                   enable_giant_house_boost=True)
+    assert wide.giant_house_boost.max() == .015
+    tied = apply_giant_house_guard(stocks.assign(blend_score=.2), news, now, enable_giant_house_boost=True)
+    assert tied.giant_house_boost.eq(0).all()
+    news.loc[0, "available_at_utc"] = pd.Timestamp("2026-12-18T03:59Z")
+    assert apply_giant_house_guard(stocks, news, now).loc[0, "giant_house_signal"] == 1
+
+
+def test_brokerage_target_and_neutral_examples():
+    from market_news_pit_collector import classify_financial_news
+
+    assert classify_financial_news("Kotak Sell rating on Infy")["brokerage_tier"] == "GIANT_DOMESTIC"
+    assert classify_financial_news("Kotak Mahindra Bank reports results")["brokerage_tier"] == "NONE"
+    assert classify_financial_news("Citi cuts target from ₹1,700 to ₹1,300.")["brokerage_target_price"] == 1300
+    assert pd.isna(classify_financial_news("CLSA guidance cut, growth target 15%")["brokerage_target_price"])
+    assert classify_financial_news("HSBC no evidence of fraud")["giant_house_signal"] == 0
+
+
+def test_issuer_denial_and_block_sale_do_not_trigger_legacy_veto():
+    from all_nse_delivery_model import apply_giant_house_guard
+
+    now = pd.Timestamp("2026-12-29 09:15", tz="Asia/Kolkata")
+    stocks = pd.DataFrame({"symbol": ["IIFL", "PAYTM"], "close": 100., "blend_score": .1})
+    news = pd.DataFrame({
+        "symbol": stocks.symbol, "decision_timestamp": now,
+        "news_title": ["No income-tax order imposing any penalty, clarifies IIFL Finance",
+                       "Investors sell shares in Paytm block deal. Morgan Stanley participates"],
+        "news_event_category": ["FRAUD_REGULATORY", "GENERAL_MARKET"],
+    })
+    result = apply_giant_house_guard(stocks, news, now)
+    assert result.news_guard_status.eq("PASS").all()
+    assert result.giant_house_signal.eq(0).all()

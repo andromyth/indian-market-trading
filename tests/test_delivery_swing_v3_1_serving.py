@@ -282,3 +282,99 @@ def test_reject_candidate_unknown_or_old_precomputed_rankings(monkeypatch, versi
     monkeypatch.setattr(adm, "_load_swing_v3_models", missing)
     res = adm.predict_swing_v3_universe(date(2026, 12, 28))
     assert res["status"] == "UNAVAILABLE" and "production v3.1 unavailable" in res["reason"]
+
+
+def test_intraday_circuits_shocks_and_backfill():
+    from delivery_swing_engine import apply_liquidity_and_circuit_filter
+
+    panel = pd.DataFrame([
+        ("CYIENTDLM", 931.25, 760, 760, 745, 745),
+        ("UP", 100, 101, 120, 100, 120),
+        ("BANDHAN", 100, 98, 100, 80, 84),
+        ("UNPINNED", 100, 100, 107, 99, 105),
+        ("SPIKE", 100, 105, 125, 102, 115),
+        ("FLAT", 100, 100, 100, 100, 100),
+        ("PIN", 100, 100, 100, 94.8, 95),
+        ("SPLIT", 200, 100, 102, 98, 100),
+    ], columns=["symbol", "prev", "open", "high", "low", "close"])
+    panel["date"] = "2026-12-28"
+    prior = panel.assign(date="2026-12-24", close=panel.prev)
+    bars = pd.concat([panel, prior]).assign(adv20_inr=1e8)
+    bars["adj_close"] = bars.close.where(bars.symbol.ne("SPLIT"), 100.)
+    result = apply_liquidity_and_circuit_filter(bars)
+    assert result.index.equals(bars.index)
+    day = result.iloc[:len(panel)].set_index("symbol")
+    assert day.loc[day.is_lower_circuit].index.tolist() == ["CYIENTDLM", "BANDHAN", "PIN"]
+    assert day.loc[day.is_upper_circuit].index.tolist() == ["UP", "SPIKE"]
+    assert day.at["CYIENTDLM", "ret_1d_pct"] == pytest.approx(-20)
+    assert "LOWER_CIRCUIT" in day.at["BANDHAN", "swing_filter_reason"]
+    assert "UPPER_CIRCUIT" in day.at["UP", "swing_filter_reason"]
+    assert result.iloc[len(panel):].ret_1d_pct.isna().all()
+    assert day.loc[day.is_tradable_swing].index.tolist() == ["UNPINNED", "SPLIT"]
+    ranked = adm._rank_swing_predictions(day.reset_index().assign(
+        blend_score=np.arange(8, 0, -1), prob_up_5d=.55, sigma_daily_pct=2., delivery_pct=50))
+    assert ranked.loc[ranked.eligible_rank.le(2), "symbol"].tolist() == ["UNPINNED", "SPLIT"]
+    assert set(["is_lower_circuit", "is_upper_circuit", "ret_1d_pct"]) <= set(
+        apply_liquidity_and_circuit_filter(pd.DataFrame()))
+
+
+def test_gap_limits_quote_priority_and_stale_targets():
+    from swing_v3_1_preopen_scoring import swing_prediction_table
+
+    frame = pd.DataFrame({"symbol": list("ABCDEFGH"), "close": [100.] * 7 + [0.],
+                          "open": 120., "ltp": 80., "prob_up_5d": .5, "prob_up_10d": .6})
+    result = adm.apply_morning_gap_guard(frame, {
+        "A": 95.5, "B": {"open": 98.5, "ltp": 90}, "C": 96, "D": 106,
+        "E": {"open": 0, "pre_open": 102}, "F": {"ltp": 98}, "G": np.inf, "H": 109})
+    assert result.gap_guard_status.tolist() == [
+        "BLOCKED_GAP_DOWN", "PASS", "BLOCKED_GAP_DOWN", "BLOCKED_GAP_UP",
+        "PASS", "PASS", "NO_LIVE_QUOTE", "NO_LIVE_QUOTE"]
+    assert result.live_gap_pct.iloc[:6].tolist() == [-4.5, -1.5, -4, 6, 2, -2]
+    assert result.price_band_status.tolist()[4:7] == ["STALE_EOD", "STALE_EOD", "UNVERIFIED"]
+    assert result.live_price_source.tolist()[4:6] == ["PRE_OPEN", "LTP"]
+    table = swing_prediction_table(result, "2026-12-28")
+    assert table.loc[0, "close"] == 100 and table.loc[0, "live_open_price"] == 95.5
+    assert {"brokerage_house", "brokerage_target_price", "news_guard_status", "gap_guard_status"} <= set(table)
+    assert adm.apply_morning_gap_guard(frame, {"A": 95.5}, max_gap_down_pct=-5).iloc[0].gap_guard_status == "PASS"
+
+
+def test_morning_bulk_quotes_reject_wrong_day_and_future(monkeypatch):
+    import nse_data_layer
+
+    now = pd.Timestamp("2026-12-29 09:20", tz="Asia/Kolkata")
+    def response(path, **kwargs):
+        if "pre-open" in path:
+            return SimpleNamespace(json=lambda: {"data": [{"metadata": {"symbol": "P", "iep": 105},
+                "detail": {"preOpenMarket": {"lastUpdateTime": "29-Dec-2026 09:08:00"}}}]})
+        return SimpleNamespace(json=lambda: {"data": [
+            {"symbol": sym, "open": 95, "lastUpdateTime": stamp}
+            for sym, stamp in zip("ABC", ["28-Dec-2026 15:30", "29-Dec-2026 09:16", "29-Dec-2026 09:25"])]})
+    monkeypatch.setattr(nse_data_layer, "_request", response)
+    assert set(adm._morning_quotes(now)) == {"P", "B"}
+    assert adm._morning_quotes(now.replace(hour=7)) == {}
+
+
+def test_precomputed_guards_backfill_and_refresh(monkeypatch):
+    from datetime import date
+    from swing_v3_1_preopen_scoring import swing_prediction_table
+
+    base = pd.DataFrame({"symbol": list("ABCD"), "close": 100., "blend_score": [.5, .4, .3, .2],
+                         "prob_up_5d": .6, "prob_up_10d": .6, "delivery_pct": 51., "ca_review": False,
+                         "is_lower_circuit": False, "is_upper_circuit": False, "is_tradable_swing": True,
+                         "sigma_daily_pct": 2., "pred_ret_5d_pct": 1., "pred_ret_10d_pct": 2.,
+                         "returns_7d": None})
+    meta = dict(status="READY", version=adm.SWING_DEFAULT_MODEL_VERSION, session_date="2026-12-24",
+                selection_version=adm.SWING_SELECTION_VERSION, outlook_status="READY")
+    monkeypatch.setattr(adm, "_SWING_V3_UNIVERSE_CACHE", {})
+    monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (base, meta))
+    news = pd.DataFrame({"symbol": ["B", "C"], "available_at_utc": "2026-12-24T11:00Z",
+                         "news_title": ["JPMorgan underweight target ₹80", "CLSA buy target ₹130"]})
+    kwargs = dict(as_of_date=date(2026, 12, 28), top_n=2, pit_news=news, enable_giant_house_boost=True)
+    result = adm.predict_swing_v3_universe(**kwargs, live_quotes={"A": 95.5})
+    assert result["top_picks"].symbol.tolist() == ["C", "D"]
+    assert result["suppressed"].symbol.tolist() == ["A", "B"]
+    assert result["by_symbol"]["B"]["news_guard_status"] == adm.VETO
+    assert result["top_picks"].blend_score.tolist() == [.3, .2]
+    view = swing_prediction_table(result["top_picks"], meta["session_date"])
+    assert view.iloc[0].brokerage_target_price == 130
+    assert adm.predict_swing_v3_universe(**kwargs, live_quotes={"A": 99})["top_picks"].symbol.tolist() == ["A", "C"]

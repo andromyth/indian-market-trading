@@ -31,7 +31,15 @@ from swing_absolute_forecast import (
 
 IST = ZoneInfo("Asia/Kolkata")
 
+GUARD_COLUMNS = [
+    "is_lower_circuit", "is_upper_circuit", "is_circuit_locked", "ret_1d_pct", "swing_filter_reason",
+    "live_open_price", "live_price_source", "live_gap_pct", "gap_guard_status", "price_band_status",
+    "news_guard_status", "brokerage_house", "brokerage_tier", "brokerage_action", "brokerage_target_price",
+    "brokerage_implied_upside_pct", "giant_house_signal", "brokerage_headline", "brokerage_available_at_utc",
+]
+
 UNIVERSE_COLUMNS = [
+    *GUARD_COLUMNS,
     "rank",
     "eligible_rank",
     "ca_last_ex_date",
@@ -62,7 +70,7 @@ def swing_prediction_table(top_picks: pd.DataFrame, session_date: str,
                            trade_inr: float = DEFAULT_TRADE_INR) -> pd.DataFrame:
     """Use the same rank and units in Streamlit and the published CSV."""
     table = top_picks.reindex(columns=[
-        "eligible_rank", "symbol", "blend_score", "close",
+        "eligible_rank", "symbol", "blend_score", "close", *GUARD_COLUMNS,
         "prob_up_5d", "pred_ret_5d_pct", "prob_up_10d", "pred_ret_10d_pct",
         "sigma_daily_pct", "delivery_pct", "ca_last_ex_date", "fno_available",
     ]).copy()
@@ -82,6 +90,8 @@ def run_preopen_scoring(
     top_n: int = 20,
     output_dir: Path = Path("/tmp/swing_v3_1_preopen"),
     upload: bool = True,
+    max_gap_down_pct: float = -4.,
+    max_gap_up_pct: float = 6.,
     trade_inr: float = DEFAULT_TRADE_INR,
 ) -> dict:
     if not math.isfinite(trade_inr) or trade_inr < 1:
@@ -92,6 +102,7 @@ def run_preopen_scoring(
         top_n=top_n,
         require_delivery_pct=True,
         prefer_precomputed=False,
+        max_gap_down_pct=max_gap_down_pct, max_gap_up_pct=max_gap_up_pct,
     )
     if res.get("status") != "READY":
         raise RuntimeError(f"v3.1 pre-open scoring failed: {res.get('reason', 'unknown')}")
@@ -106,7 +117,9 @@ def run_preopen_scoring(
         try:
             session = date.fromisoformat(session_date)
             history = load_outlook_history(GoogleDriveStore(), session)
-            universe = attach_outlooks(universe, top_picks, history, session, top_n)
+            # Keep a reserve of analog estimates for live replacements after the pre-open run.
+            reserve = universe.loc[universe.eligible_rank.le(top_n + 10)]
+            universe = attach_outlooks(universe, reserve, history, session, top_n + 10)
             top_picks = universe.loc[universe.eligible_rank.le(top_n)].copy()
         except Exception as exc:
             print(f"::warning::Absolute swing estimates unavailable ({type(exc).__name__})")
@@ -131,6 +144,8 @@ def run_preopen_scoring(
 
     status = {
         "status": "READY",
+        "decision_timestamp": res.get("decision_timestamp"),
+        "gap_down_pct": max_gap_down_pct, "gap_up_pct": max_gap_up_pct,
         "selection_version": res["selection_version"],
         "universe_count": len(universe),
         "eligible_count": res["eligible_count"],
@@ -170,10 +185,13 @@ def main() -> int:
     parser.add_argument("--as-of-date", default="", help="Optional YYYY-MM-DD override")
     parser.add_argument("--top-n", type=int, default=20, help="Maximum number of eligible swing predictions")
     parser.add_argument("--trade-inr", type=float, default=DEFAULT_TRADE_INR, help="Illustrative Dhan entry turnover per stock in INR")
+    parser.add_argument("--max-gap-down-pct", type=float, default=-4.)
+    parser.add_argument("--max-gap-up-pct", type=float, default=6.)
     parser.add_argument("--no-upload", action="store_true", help="Skip Google Drive upload (dry run)")
     args = parser.parse_args()
     ref = date.fromisoformat(args.as_of_date.strip()) if args.as_of_date.strip() else None
-    run_preopen_scoring(as_of_date=ref, top_n=args.top_n, upload=not args.no_upload, trade_inr=args.trade_inr)
+    run_preopen_scoring(as_of_date=ref, top_n=args.top_n, upload=not args.no_upload, trade_inr=args.trade_inr,
+                        max_gap_down_pct=args.max_gap_down_pct, max_gap_up_pct=args.max_gap_up_pct)
     return 0
 
 

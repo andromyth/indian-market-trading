@@ -39,7 +39,7 @@ ARTICLES_REMOTE = "processed/live_news/website_news_articles_2026.parquet"
 PIT_REMOTE = "processed/live_news/website_news_pit_2026.parquet"
 MANIFEST_REMOTE = "processed/live_news/website_news_manifest_2026.json"
 MAX_ARTICLE_AGE_HOURS = 24 * 30
-PIT_FRESHNESS_DAYS = 7
+PIT_FRESHNESS_DAYS = 14  # span five NSE sessions including holiday weeks
 MIN_HEALTHY_FEEDS = 3
 USER_AGENT = "IndianMarketTradingNewsCollector/1.0 (+RSS headline attribution; personal research)"
 
@@ -487,7 +487,7 @@ def _sentiment_analyzer():
 
 # Explainable finance-news classifier; the strength score is not a calibrated probability.
 NEWS_CATEGORY_RULES = (
-    ("FRAUD_REGULATORY", ("fraud", "accounting irregularit", "forensic audit", "default", "insolvency", "bankruptcy", "penalty", "regulatory action", "chargesheet", "charge sheet", "money laundering", "bribery", "investigation", "probe", "raid"), 0.95),
+    ("FRAUD_REGULATORY", ("ed search", "ed raid", "fraud", "accounting irregularit", "forensic audit", "default", "insolvency", "bankruptcy", "penalty", "regulatory action", "chargesheet", "charge sheet", "money laundering", "bribery", "investigation", "probe", "raid"), 0.95),
     ("EARNINGS_RESULTS", ("quarterly result", "quarterly earnings", "financial results", "net profit", "profit after tax", "revenue", "earnings", "ebitda", "margin", "misses estimates", "beats estimates", "profit warning"), 0.80),
     ("ORDER_CONTRACT", ("order win", "wins order", "wins contract", "bags order", "secures order", "work order", "letter of award", "contract awarded", "order cancellation", "contract cancelled", "cancels order"), 0.78),
     ("RATING_BROKERAGE", ("rating upgrade", "rating downgrade", "upgrades", "downgrades", "price target", "target price", "buy rating", "sell rating", "outperform", "underperform"), 0.72),
@@ -506,9 +506,13 @@ POSITIVE_FINANCIAL_CUES = (
     "wins approval", "debt reduction", "debt repaid", "deleveraging", "margin expands",
     "capacity expansion", "production resumes", "guidance raised", "outlook improved",
     "cash flow improves", "cleared of wrongdoing", "charges dismissed", "probe dropped",
-    "acquitted",
+    "acquitted", "overweight", "buy rating", "outperform", "upgrades to buy",
+    "raises target", "hikes target", "initiates with buy", "raises guidance",
 )
 NEGATIVE_FINANCIAL_CUES = (
+    "underweight", "sell rating", "reduce rating", "maintains sell", "maintains underweight",
+    "cuts target", "slashes target", "cuts eps", "trims eps", "lowers margin guidance",
+    "cuts revenue guidance", "profit warning", "ed search", "ed raid",
     "misses estimates", "missed estimates", "earnings miss", "profit falls",
     "profit declines", "profit plunges", "profit drops", "loss widens", "revenue falls",
     "revenue declines", "weak results", "guidance cut", "dividend cut",
@@ -524,6 +528,7 @@ SEVERE_NEGATIVE_CUES = (
     "chargesheet", "charge sheet",
 )
 NEGATION_OR_EXONERATION_PATTERNS = (
+    r"\bno\b[^.]{0,50}\bpenalt(?:y|ies)\b",
     r"\bno\s+(?:evidence\s+of\s+)?(?:fraud|default|wrongdoing|irregularit\w*)\b",
     r"\bnot\s+(?:guilty|responsible|in\s+default)\b",
     r"\b(?:cleared|acquitted|exonerated)\s+(?:of|from)\b",
@@ -532,8 +537,68 @@ NEGATION_OR_EXONERATION_PATTERNS = (
 )
 
 
+TIER1_BROKERAGE_HOUSES = {
+    **{name: ("GIANT_GLOBAL", 1.0) for name in (
+        "JPMorgan", "Goldman Sachs", "Morgan Stanley", "BofA", "Jefferies", "Citi",
+        "CLSA", "Nomura", "UBS", "HSBC", "Macquarie", "Bernstein", "BNP Paribas", "Societe Generale",
+    )},
+    **{name: ("GIANT_DOMESTIC", .85) for name in (
+        "Kotak Institutional Equities", "Kotak Securities", "Motilal Oswal", "ICICI Securities",
+        "HDFC Securities", "Axis Capital", "Nuvama", "Edelweiss", "Emkay", "IIFL", "JM Financial",
+        "Ambit", "Antique", "Elara", "Prabhudas Lilladher",
+    )},
+}
+_HOUSE_ALIASES = {
+    "jp morgan": "JPMorgan", "j.p. morgan": "JPMorgan", "bank of america": "BofA",
+    "citigroup": "Citi", "société générale": "Societe Generale",
+    **{name.casefold(): name for name in TIER1_BROKERAGE_HOUSES},
+}
+_HOUSE = re.compile(r"\b(?:" + "|".join(map(re.escape, _HOUSE_ALIASES)) + r")\b", re.I)
+_NEGATIVE_CALL = re.compile(
+    r"\b(?:underweight|underperform|sell|reduce|downgrade[ds]?|cuts? (?:price )?(?:target|eps)|"
+    r"slashes (?:price )?target|trims eps|(?:price target|target price) cut|profit warning|"
+    r"guidance cut|(?:cuts?|lowers?|trims?) (?:\w+ ){0,3}guidance)\b")
+_POSITIVE_CALL = re.compile(
+    r"\b(?:overweight|outperform|buy|upgrade[ds]?|(?:raises|hikes) (?:price )?target|"
+    r"(?:price target|target price) raised|raises guidance)\b")
+_TARGET = re.compile(
+    r"\b(?:price target|target(?: price)?|tp)\b\s*(?:of|at|to|is|:|=|-)?\s*"
+    r"(?:from\s*(?:₹|rs\.?|inr)?\s*[\d,.]+\s+to\s*)?"
+    r"(?:₹|rs\.?|inr)?\s*(\d+(?:,\d{2,3})*(?:\.\d+)?)(?!\d|\.\d|\s*%)")
+BROKERAGE_COLUMNS = ("brokerage_house", "brokerage_tier", "brokerage_action", "brokerage_target_price",
+                     "brokerage_implied_upside_pct", "giant_house_signal")
+
+
+def _brokerage_call(text: str, category: str, exonerating: bool, close=None) -> dict[str, Any]:
+    # "Kotak Mahindra Bank" alone refers to an issuer.
+    text = re.sub(r"\bkotak(?= (?:sell|buy|maintains|downgrades|upgrades)\b)", "kotak securities", text)
+    text = re.sub(r"\bbuy[, ]+(?:sell (?:or )?hold|or sell)\b", "", text)
+    text = re.sub(r"\biifl finance\b|\b(?:buy|sell)(?:-off| shares?\b)|\bblock deal\b", "", text)
+    match = _HOUSE.search(text)
+    house = _HOUSE_ALIASES[match.group().casefold()] if match else ""
+    tier = TIER1_BROKERAGE_HOUSES[house][0] if house else "NONE"
+    target = _TARGET.search(text) if house else None
+    price = float(target.group(1).replace(",", "")) if target else np.nan
+    if not np.isfinite(price) or price <= 0:
+        price = np.nan
+    reference = _finite_score(close, 0, np.inf)
+    signal = 0
+    if house:
+        if _NEGATIVE_CALL.search(text) or (category == "FRAUD_REGULATORY" and not exonerating):
+            signal = -1
+        elif _POSITIVE_CALL.search(text):
+            signal = 1
+    return {
+        "brokerage_house": house, "brokerage_tier": tier,
+        "brokerage_action": {-1: "DOWNGRADE_OR_SELL", 0: "NEUTRAL", 1: "UPGRADE_OR_BUY"}[signal],
+        "brokerage_target_price": price,
+        "brokerage_implied_upside_pct": (price / reference - 1) * 100 if reference else np.nan,
+        "giant_house_signal": signal,
+    }
+
+
 def classify_financial_news(
-    text: object, sentiment_score: object = None, source_weight: float = 0.8
+    text: object, sentiment_score: object = None, source_weight: float = 0.8, *, close=None
 ) -> dict[str, Any]:
     """Produce an explainable news-direction bias from VADER and finance cues."""
     lowered = re.sub(r"\s+", " ", _clean_text(text, 1600).casefold())
@@ -587,7 +652,11 @@ def classify_financial_news(
         reasons.append("high_impact_negative_event")
     if exonerating:
         reasons.append("negation_or_exoneration_detected")
+    call = _brokerage_call(lowered, category, exonerating, close)
+    if call["giant_house_signal"] and category == "GENERAL_MARKET":
+        category = "RATING_BROKERAGE"
     return {
+        **call,
         "news_event_category": category,
         "event_impact_score": float(impact),
         "news_direction_score": score,
@@ -940,10 +1009,15 @@ def build_pit_layer(
             "news_signal", "news_signal_strength", "news_signal_reason",
             "news_analysis_method", "news_semantic_confidence", "news_semantic_relevance",
             "news_semantic_summary", "news_semantic_model",
-            "published_at_utc", "first_seen_at_utc",
+            "published_at_utc", "first_seen_at_utc", "available_at_utc", *BROKERAGE_COLUMNS,
         ])
     now = (now_utc or datetime.now(UTC)).astimezone(UTC)
     rows = []
+    # Generic words can also be listed symbols. Require the full company alias
+    # or explicit exchange notation to assign a brokerage call to one of them.
+    ambiguous = {"CURRENT", "RETAIL", "FOCUS", "SMALLCAP", "DIVIDEND", "IT", "DEFENCE",
+                 "HEALTHCARE", "PREMIUM", "CHANDAN"}
+    call_aliases = {name: info for name, info in aliases.items() if name not in ambiguous}
     freshness_cutoff = pd.Timestamp(now) - pd.Timedelta(days=PIT_FRESHNESS_DAYS)
     for _, article in articles.iterrows():
         available = pd.to_datetime(article.get("available_at_utc"), errors="coerce", utc=True)
@@ -952,7 +1026,9 @@ def build_pit_layer(
         if available < freshness_cutoff:
             continue
         pub = pd.to_datetime(article.get("published_at_utc"), errors="coerce", utc=True)
-        if pd.notna(pub) and pub > pd.Timestamp(now) + pd.Timedelta(hours=2):
+        seen = pd.to_datetime(article.get("first_seen_at_utc"), errors="coerce", utc=True)
+        available = max(t for t in (available, pub, seen) if pd.notna(t))
+        if available > pd.Timestamp(now):
             continue
         title = str(article.get("title") or "")
         summary = str(article.get("summary") or "")
@@ -978,7 +1054,7 @@ def build_pit_layer(
                 source_weight = 0.0
         except (TypeError, ValueError):
             source_weight = 0.0
-        news_analysis = classify_financial_news(text, score, source_weight)
+        news_analysis = classify_financial_news(text, score, source_weight, close=article.get("close"))
         semantic_status = str(article.get("semantic_analysis_status") or "").strip().upper()
         semantic_confidence = _finite_score(article.get("semantic_confidence"), 0.0, 1.0)
         semantic_relevance = _finite_score(article.get("semantic_relevance_score"), 0.0, 1.0)
@@ -1009,6 +1085,7 @@ def build_pit_layer(
             semantic_reason = _clean_text(article.get("semantic_reason"), 500)
             semantic_evidence = _clean_text(article.get("semantic_evidence"), 350)
             news_analysis = {
+                **news_analysis,
                 "news_event_category": semantic_category,
                 "event_impact_score": semantic_impact,
                 "news_direction_score": semantic_direction,
@@ -1025,8 +1102,16 @@ def build_pit_layer(
         elif semantic_status == "PASS":
             analysis_method = "HEURISTIC_FALLBACK_LOW_AI_CONFIDENCE"
         available = pd.Timestamp(available).tz_convert("UTC")
+        # Avoid attributing a call to the listed broker or unrelated names in a roundup.
+        subjects = []
+        if matched and news_analysis["brokerage_house"]:
+            subjects = extract_mentions(_HOUSE.sub(" ", text), call_aliases)
         for symbol in symbols:
+            analysis = news_analysis
+            if news_analysis["brokerage_house"] and subjects != [symbol]:
+                analysis = {**news_analysis, **_brokerage_call("", "", False)}
             rows.append({
+                "available_at_utc": available,
                 "symbol": str(symbol).strip().upper(),
                 "decision_timestamp": available,
                 "news_available": 1.0,
@@ -1035,7 +1120,7 @@ def build_pit_layer(
                 "news_article_count": 1,
                 "news_source_count": 1,
                 "news_source_weight": source_weight,
-                **news_analysis,
+                **analysis,
                 "news_analysis_method": analysis_method,
                 "news_semantic_confidence": semantic_confidence if semantic_status == "PASS" else np.nan,
                 "news_semantic_relevance": semantic_relevance if semantic_status == "PASS" else np.nan,
@@ -1054,12 +1139,17 @@ def build_pit_layer(
             "news_source_weight", "news_title", "news_url", "news_article_id",
             "news_event_category", "event_impact_score", "news_direction_score",
             "news_signal", "news_signal_strength", "news_signal_reason",
-            "published_at_utc", "first_seen_at_utc",
+            "published_at_utc", "first_seen_at_utc", "available_at_utc", *BROKERAGE_COLUMNS,
         ])
     out = pd.DataFrame(rows)
     out["decision_timestamp"] = pd.to_datetime(out["decision_timestamp"], utc=True).astype("datetime64[ns, UTC]")
     # One row per symbol/timestamp is necessary for deterministic backward as-of joins.
-    out = out.sort_values(["symbol", "decision_timestamp", "news_source_weight"], kind="mergesort")
+    # Keep one coherent call, headline and target. A simultaneous sell always wins.
+    out["_priority"] = np.select([out.giant_house_signal.eq(-1), out.giant_house_signal.eq(1),
+                                  out.brokerage_house.ne("")], [3, 2, 1], default=0)
+    keys = ["symbol", "decision_timestamp"]
+    out = out.sort_values([*keys, "_priority", "news_source_weight", "news_article_id"], kind="mergesort")
+    calls = out.drop_duplicates(keys, keep="last")[[*keys, "available_at_utc", *BROKERAGE_COLUMNS]]
     out = out.groupby(["symbol", "decision_timestamp"], as_index=False).agg(
         news_available=("news_available", "max"),
         news_source=("news_source", lambda s: ";".join(sorted(set(str(v) for v in s if v))[:8])),
@@ -1083,6 +1173,7 @@ def build_pit_layer(
         published_at_utc=("published_at_utc", "max"),
         first_seen_at_utc=("first_seen_at_utc", "max"),
     )
+    out = out.merge(calls, on=keys, validate="one_to_one")
     out["news_signal"] = np.select(
         [
             pd.to_numeric(out["news_direction_score"], errors="coerce").ge(0.18),

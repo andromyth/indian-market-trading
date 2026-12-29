@@ -2117,7 +2117,7 @@ def _cached_beta_status() -> dict:
     return beta_status()
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
 def _cached_swing_v3_1_universe(refresh_rev: int, require_delivery_pct: bool = True) -> dict[str, Any]:
     """Cache portfolio-independent v4 swing rankings and per-symbol predictions."""
     _ = refresh_rev
@@ -2157,7 +2157,35 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     )
     amount = res.get("dhan_entry_inr") or DEFAULT_TRADE_INR
     top_df = res.get("top_picks")
+    number = st.column_config.NumberColumn
+    guards = {
+        "gap_guard_status": "Gap check",
+        "live_gap_pct": number("Gap", format="%+.2f%%"),
+        "live_open_price": number("Live open / indicative / LTP", format="₹%.2f"),
+        "live_price_source": "Price source",
+        "close": number(f"Prev Close ({session_dt})", format="₹%.2f"),
+        "price_band_status": "EOD price bands",
+        "news_guard_status": "News check",
+        "brokerage_house": "Brokerage",
+        "brokerage_action": "Call",
+        "brokerage_target_price": number("Broker target", format="₹%.2f"),
+        "brokerage_headline": "Headline",
+    }
+    suppressed = res.get("suppressed")
+    if isinstance(suppressed, pd.DataFrame) and not suppressed.empty:
+        st.warning(f"{len(suppressed)} stocks suppressed across the universe. Eligible replacements fill the Top 20.")
+        warnings = {"rank": "Original rank", "symbol": "Symbol", "swing_filter_reason": "EOD filter",
+                    "ret_1d_pct": number("EOD move", format="%+.2f%%"), **guards}
+        with st.expander("Suppressed stocks and warnings", expanded=True):
+            st.dataframe(suppressed.reindex(columns=list(warnings)), column_config=warnings,
+                         hide_index=True, width="stretch", height=min(320, 42 + 35 * len(suppressed)))
     if isinstance(top_df, pd.DataFrame) and not top_df.empty:
+        if top_df.gap_guard_status.eq("NO_LIVE_QUOTE").any():
+            st.warning("NO_LIVE_QUOTE means the gap is unchecked. Verify the session open before using these rows.")
+        if top_df.news_guard_status.eq("NO_PIT_NEWS").any():
+            st.warning("Point-in-time news unavailable for this window. The brokerage check is incomplete.")
+        if top_df.price_band_status.eq("STALE_EOD").any():
+            st.warning("STALE_EOD marks gaps of 2% or more. All 5D, 7D and 10D price bands still use the previous close.")
         mode = "Relative ranking"
         if res.get("outlook_status") in {"READY", "PARTIAL"}:
             view, fees = st.columns([2, 1])
@@ -2175,7 +2203,7 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
         config = {
             "eligible_rank": number("Rank", width="small", pinned=True),
             "symbol": st.column_config.TextColumn("Symbol", pinned=True),
-            "close": number("Close", format="₹%.2f"),
+            **guards,
         }
         if mode == "Relative ranking":
             st.caption("Probability of beating the median stock return and forecast excess in "
@@ -2263,13 +2291,15 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
             st.info("Seven-session price estimate unavailable for this stock.")
         else:
             row = swing_prediction_table(selected, session_dt, amount).iloc[0]
+            if row["price_band_status"] == "STALE_EOD":
+                st.warning(f"Stale EOD bands · {row['live_gap_pct']:+.2f}% gap vs {session_dt} close.")
             target = row["price_p50_7d"]
             if pd.isna(target):
                 st.info("Seven-session estimate unavailable: awaiting matching, completed historical outcomes.")
             else:
                 change = 100.0 * (target / row["close"] - 1.0)
                 c1, c2, c3, c4 = st.columns(4)
-                c1.metric("Last close", f"₹{row['close']:,.2f}")
+                c1.metric(f"Prev Close ({session_dt})", f"₹{row['close']:,.2f}")
                 c2.metric("7D median exit price", f"₹{target:,.2f}", f"{change:+.2f}% vs close")
                 c3.metric("Mean net return", f"{row['net_return_7d_pct']:+.2f}%",
                           f"₹{row['mean_pnl_inr_7d']:+,.2f}")
