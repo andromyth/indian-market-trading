@@ -1,0 +1,158 @@
+name: Swing V5 candidate training (CPU)
+on:
+  push:
+    branches:
+      - research/swing-v5-cpu-20261229
+    paths:
+      - .github/workflows/swing_v5_cpu_candidate_20261229.yml
+permissions:
+  contents: read
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      PYTHONUNBUFFERED: "1"
+      OMP_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install training dependencies
+        run: pip install "numpy<3" "pandas<3" pyarrow scikit-learn==1.6.1 joblib "xgboost==3.0.2" google-api-python-client google-auth google-auth-oauthlib
+      - name: Train and verify both candidate models
+        run: |
+          free -h
+          nproc
+          python -u - <<'PY'
+          import gc, hashlib, json, os, time
+          from pathlib import Path
+          import joblib, numpy as np, pandas as pd, pyarrow.parquet as pq, sklearn, xgboost
+          from delivery_swing_engine import CalibratedStackedSwingEnsemble, SWING_V5_DERIVED_FEATURES, augment_swing_features, build_swing_targets, _resolve_tree_backend
+          from multifactor_data_layer_v2 import FEATURES_SWING_EXTENDED
+          from persistent_store import GoogleDriveStore, download_drive_file_with_retry, drive_status
+
+          MODEL_ROOT = "models/all_nse_delivery_multifactor_replacement_2026"
+          PANEL_NAME = "ALL_NSE_MULTIFACTOR_59_FEATURE_PIT_PANEL_2026.parquet"
+          run = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+          REMOTE = MODEL_ROOT + "/swing_v5_cpu_candidates/" + run
+          OUT = Path(os.environ["RUNNER_TEMP"]) / "swing_v5_cpu"
+          OUT.mkdir(parents=True, exist_ok=True)
+          PANEL = OUT / PANEL_NAME
+          version = "v5_xgb_ranker_cpu"
+          if _resolve_tree_backend("xgb_cpu") != "xgb_cpu":
+              raise RuntimeError("XGBoost CPU is unavailable; refusing HGB fallback")
+          status = drive_status(require_write=True)
+          if not status.get("configured") or status.get("reachable") is False:
+              raise RuntimeError("Drive preflight failed: " + str(status.get("reason")))
+          store = GoogleDriveStore()
+          parent = store.root_id
+          for part in (MODEL_ROOT + "/" + PANEL_NAME).split("/"):
+              item = store._find_child(parent, part)
+              if item is None:
+                  raise FileNotFoundError(part)
+              parent = item["id"]
+          if parent != "10zbu2JKQ1-niGpGW8NmIxAwWFIu0QVwg":
+              raise RuntimeError("Resolved panel ID differs from the verified requested input")
+          meta = store.service.files().get(fileId=parent, fields="id,name,size,modifiedTime,md5Checksum", supportsAllDrives=True).execute()
+          print("Downloading panel:", meta["name"], meta["size"], "bytes")
+          download_drive_file_with_retry(store.service, parent, PANEL, "swing_v5_cpu_panel")
+          if PANEL.stat().st_size != int(meta["size"]):
+              raise RuntimeError("Panel size mismatch")
+          def checksum(path, algorithm):
+              h = hashlib.new(algorithm)
+              with path.open("rb") as f:
+                  for block in iter(lambda: f.read(8 * 1024 * 1024), b""):
+                      h.update(block)
+              return h.hexdigest()
+          if meta.get("md5Checksum") and checksum(PANEL, "md5") != meta["md5Checksum"]:
+              raise RuntimeError("Panel integrity check failed")
+          panel_hash = checksum(PANEL, "sha256")
+          # Filter while loading batches to avoid materializing the pre-2023 panel in RAM.
+          batches = []
+          for batch in pq.ParquetFile(PANEL).iter_batches(batch_size=65536):
+              chunk = batch.to_pandas()
+              chunk["date"] = pd.to_datetime(chunk["date"], errors="coerce")
+              chunk = chunk.loc[chunk["date"] >= "2023-01-01"]
+              if not chunk.empty:
+                  batches.append(chunk)
+          if not batches:
+              raise ValueError("No panel rows on or after 2023-01-01")
+          df = pd.concat(batches, ignore_index=True)
+          del batches, chunk, batch
+          gc.collect()
+          print("Panel rows since 2023:", len(df), "columns:", len(df.columns), "last date:", df["date"].max())
+          aug = augment_swing_features(df)
+          del df
+          gc.collect()
+          aug = aug[aug["is_tradable_swing"]].copy()
+          feats = list(dict.fromkeys(c for c in list(FEATURES_SWING_EXTENDED) + list(SWING_V5_DERIVED_FEATURES) if c in aug.columns))
+          if aug.empty or not feats:
+              raise ValueError("No eligible training rows or features")
+          print("Eligible rows:", len(aug), "features:", len(feats))
+          manifest = {"version": version, "features": len(feats), "feature_names": feats,
+                      "tree_backend": "xgb_cpu", "ranker_weight": 0.35,
+                      "recency_half_life_days": 365.0, "round_trip_cost_bps": 30.0,
+                      "oof_folds": 3, "panel": meta, "panel_sha256": panel_hash,
+                      "github_sha": os.environ.get("GITHUB_SHA"),
+                      "sklearn": sklearn.__version__, "xgboost": xgboost.__version__,
+                      "models": {}, "candidate_only": True}
+          for horizon in (5, 10):
+              tag = f"swing_{horizon}d"
+              y_col, z_col = f"target_up_{tag}", f"target_z_return_{tag}"
+              print("Building", tag, "targets")
+              lab = build_swing_targets(aug, horizon=horizon, name=tag, round_trip_cost_bps=30.0).dropna(subset=[y_col, z_col])
+              if lab.empty or lab[y_col].nunique() != 2:
+                  raise ValueError(f"{tag}: no usable binary targets")
+              y = lab[y_col].to_numpy(int)
+              z = lab[z_col].to_numpy(float)
+              dates = lab["date"].copy()
+              X = lab[feats]
+              del lab
+              gc.collect()
+              print("Training", tag, len(X), "rows", len(feats), "features")
+              t = time.monotonic()
+              model = CalibratedStackedSwingEnsemble(horizon=horizon, oof_folds=3, tree_backend="xgb_cpu",
+                      use_ranker=True, ranker_weight=0.35, recency_half_life_days=365.0).fit(X, y, z, dates=dates)
+              if any(getattr(head, "active_tree_backend_", None) != "xgb_cpu" for head in (model.classifier_, model.regressor_, model.ranker_)):
+                  raise RuntimeError(f"{tag}: one or more heads fell back from XGBoost CPU")
+              if model.oof_rows_ == 0 or model.platt_spec_ is None:
+                  raise RuntimeError(f"{tag}: OOF calibration did not complete")
+              path = OUT / f"{tag}_v5_xgb_cpu.joblib"
+              joblib.dump({"model": model, "features": feats, "horizon": horizon, "version": version}, path, compress=3)
+              restored = joblib.load(path)
+              sample = X.iloc[:min(16, len(X))]
+              p = restored["model"].predict_proba(sample)
+              ranks = restored["model"].predict_rank_score(sample)
+              if p.shape != (len(sample), 2) or not np.isfinite(p).all() or not np.allclose(p.sum(axis=1), 1) or not np.isfinite(ranks).all():
+                  raise RuntimeError(f"{tag}: serialization/prediction smoke test failed")
+              stats = {"rows": len(X), "date_min": str(dates.min()), "date_max": str(dates.max()),
+                       "oof_rows": model.oof_rows_, "sha256": checksum(path, "sha256"),
+                       "seconds": round(time.monotonic() - t, 1), "file": path.name}
+              uploaded = store.upload_or_update(path, REMOTE + "/" + path.name)
+              if uploaded["status"] != "OK" or int(uploaded["size"]) != path.stat().st_size:
+                  raise RuntimeError(f"{tag}: output upload unverified")
+              stats["drive_file_id"] = uploaded["file_id"]
+              manifest["models"][tag] = stats
+              print("Saved and verified", tag, json.dumps(stats))
+              del model, restored, sample, p, ranks, X, y, z, dates
+              gc.collect()
+          path = OUT / "SWING_V5_MANIFEST.json"
+          path.write_text(json.dumps(manifest, indent=2))
+          uploaded = store.upload_or_update(path, REMOTE + "/" + path.name, mime_type="application/json")
+          if uploaded["status"] != "OK" or int(uploaded["size"]) != path.stat().st_size:
+              raise RuntimeError("Manifest upload unverified")
+          print("Completed both candidate models:", REMOTE, "manifest ID", uploaded["file_id"])
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## Swing V5 CPU candidate training completed\n\n")
+              f.write("Drive: `" + REMOTE + "`\n\n")
+              for name, stats in manifest["models"].items():
+                  f.write(f"- {name}: {stats['rows']:,} rows, {stats['oof_rows']:,} OOF rows, {stats['seconds']} seconds\n")
+          PY
