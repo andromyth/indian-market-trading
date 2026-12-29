@@ -126,7 +126,7 @@ def test_ambiguous_ratios_block_selection_and_dividend_is_not_a_split():
 
 
 @pytest.mark.parametrize("blocked", [False, True])
-def test_preopen_publishes_only_ranked_predictions(monkeypatch, tmp_path, blocked):
+def test_preopen_dry_run_preserves_ranked_predictions(monkeypatch, tmp_path, blocked):
     from unittest.mock import MagicMock
     import swing_v3_1_preopen_scoring as preopen
 
@@ -140,15 +140,13 @@ def test_preopen_publishes_only_ranked_predictions(monkeypatch, tmp_path, blocke
     store = MagicMock()
     monkeypatch.setattr(preopen, "GoogleDriveStore", lambda: store)
     monkeypatch.setattr(preopen, "load_outlook_history", lambda *args: pd.DataFrame())
-    status = preopen.run_preopen_scoring(as_of_date=date(2026, 12, 28), output_dir=tmp_path)
+    status = preopen.run_preopen_scoring(as_of_date=date(2026, 12, 28), output_dir=tmp_path, upload=False)
     assert status["selection_version"] == adm.SWING_SELECTION_VERSION
     assert status["outlook_status"] == "UNAVAILABLE"
     assert "exits" not in status
     assert status["top_5_symbols"] == ([] if blocked else ["WEAK", "KEEP", "ENTRY", "TIE"])
-    assert {c.args[0].name for c in store.upload_or_update.call_args_list} == {
-        "LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet", "LIVE_TOP20_SWING_PICKS_LATEST.csv",
-        "LIVE_TOP20_SWING_PICKS_2026-12-24.csv", "LIVE_SWING_V3_1_STATUS.json",
-    }
+    assert not store.upload_or_update.called
+    assert status["publication_status"] == "DRY_RUN"
     picks = pd.read_csv(tmp_path / "LIVE_TOP20_SWING_PICKS_LATEST.csv")
     universe = pd.read_parquet(tmp_path / "LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet")
     assert not {"v4_action", "swing_signal", "inv_vol_weight_pct"}.intersection(picks.columns.union(universe.columns))

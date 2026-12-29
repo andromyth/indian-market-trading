@@ -2122,7 +2122,8 @@ def _cached_swing_v3_1_universe(refresh_rev: int, require_delivery_pct: bool = T
     """Cache portfolio-independent v4 swing rankings and per-symbol predictions."""
     _ = refresh_rev
     from all_nse_delivery_model import predict_swing_v3_universe
-    return predict_swing_v3_universe(top_n=20, require_delivery_pct=require_delivery_pct)
+    return predict_swing_v3_universe(as_of_date=pd.Timestamp.now(tz="Asia/Kolkata").date(),
+                                     top_n=20, require_delivery_pct=True, published_only=True)
 
 
 def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
@@ -2131,12 +2132,7 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
 
     st.markdown("#### Top 20 swing delivery predictions")
     try:
-        require_deliv = st.checkbox(
-            "Require delivery data for the ranking",
-            value=True,
-            key="swing_v3_1_req_deliv",
-        )
-        res = _cached_swing_v3_1_universe(refresh_rev, require_delivery_pct=require_deliv)
+        res = _cached_swing_v3_1_universe(refresh_rev)
     except Exception as exc:
         st.caption(f"v3.1 Swing Ensemble unavailable: {type(exc).__name__}")
         return
@@ -2151,7 +2147,7 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     eligible_n = int(res.get("eligible_count") or 0)
 
     st.caption(
-        f"Data through {session_dt} · {eligible_n:,} eligible stocks · "
+        f"Opening and news checks completed · Decision {res.get('decision_timestamp', '—')} · Data through {session_dt} · {eligible_n:,} eligible stocks · "
         f"{res.get('version', 'v3.1_xgb_gpu')} / {res.get('selection_version', 'v4-predictions-1')} · "
         "v4 rank uses 60% of the five-session score and 40% of the ten-session score."
     )
@@ -2161,8 +2157,8 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     guards = {
         "gap_guard_status": "Gap check",
         "live_gap_pct": number("Gap", format="%+.2f%%"),
-        "live_open_price": number("Live open / indicative / LTP", format="₹%.2f"),
-        "live_price_source": "Price source",
+        "live_open_price": number("Verified session open", format="₹%.2f"),
+        "live_open_provider": "Opening price provider",
         "close": number(f"Prev Close ({session_dt})", format="₹%.2f"),
         "price_band_status": "EOD price bands",
         "news_guard_status": "News check",
