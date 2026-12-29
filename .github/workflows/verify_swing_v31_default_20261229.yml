@@ -1,0 +1,58 @@
+name: Verify production V3.1 V4 swing default (one-off)
+on:
+  push:
+    branches:
+      - ops/verify-swing-v31-default-20261229
+    paths:
+      - .github/workflows/verify_swing_v31_default_20261229.yml
+permissions:
+  contents: read
+concurrency:
+  group: nse-delivery-swing-v3-1-preopen
+  cancel-in-progress: false
+jobs:
+  score:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      INDIAN_MARKET_RESEARCH_ROOT: ${{ github.workspace }}/.market_data
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install existing dependencies
+        run: pip install -r requirements.txt pytest
+      - name: Test production pin and ranking
+        run: PYTHONPATH="$GITHUB_WORKSPACE" pytest -q tests/test_delivery_swing_v3_1_serving.py tests/test_swing_action_selection.py tests/test_swing_absolute_forecast.py
+      - name: Verify saved V3.1 pair and refresh live predictions
+        run: |
+          python -u - <<'PY'
+          import json, tempfile
+          from datetime import datetime
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          import all_nse_delivery_model as adm
+          from swing_v3_1_preopen_scoring import run_preopen_scoring
+          assert adm.SWING_DEFAULT_MODEL_VERSION == "v3.1_xgb_gpu"
+          assert adm.SWING_SELECTION_VERSION == "v4-predictions-2"
+          b5,b10,manifest = adm._load_swing_v3_models()
+          assert manifest["version"] == adm.SWING_DEFAULT_MODEL_VERSION
+          assert len(b5["features"]) == len(b10["features"]) == 64
+          print("VERIFIED production V3.1 5D and 10D bundles")
+          status = run_preopen_scoring(as_of_date=datetime.now(ZoneInfo("Asia/Kolkata")).date(), top_n=20, trade_inr=10000)
+          assert status["version"] == adm.SWING_DEFAULT_MODEL_VERSION
+          assert status["selection_version"] == adm.SWING_SELECTION_VERSION
+          with tempfile.TemporaryDirectory() as td:
+              p=Path(td)/"status.json"
+              adm._drive_download(adm.SWING_V3_1_PRECOMPUTED_STATUS_REMOTE,p)
+              published=json.loads(p.read_text())
+          assert published["version"]==status["version"] and published["selection_version"]==status["selection_version"]
+          assert published["session_date"]==status["session_date"] and published["generated_at_utc"]==status["generated_at_utc"]
+          print("VERIFIED LIVE STATUS",json.dumps(published))
+          PY
