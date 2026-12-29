@@ -2,6 +2,11 @@
 from __future__ import annotations
 
 import py_compile
+import json
+from types import SimpleNamespace
+
+import joblib
+import pytest
 from pathlib import Path
 
 import numpy as np
@@ -61,6 +66,7 @@ def test_v3_1_rank_forecasts_excludes_nan_delivery():
     scored = adm._rank_swing_predictions(raw)
 
     assert dt_str == str(panel["date"].max().date())
+    assert "raw_blend_score" not in raw.columns  # v3.1 retains unsmoothed V4 ranking
     assert len(scored) == 8
     assert pd.isna(scored.loc[scored.symbol == "SYM0", "eligible_rank"].iloc[0])
     assert scored.blend_score.is_monotonic_decreasing
@@ -301,7 +307,7 @@ def test_v5_ranker_cpu_patch_blend_ema_and_breadth_metadata(monkeypatch):
     })
     status_meta = {
         "status": "READY",
-        "version": "v5_xgb_ranker_gpu",
+        "version": "v3.1_xgb_gpu",
         "session_date": "2026-12-24",
         "selection_version": adm.SWING_SELECTION_VERSION,
         "outlook_status": "READY",
@@ -310,7 +316,7 @@ def test_v5_ranker_cpu_patch_blend_ema_and_breadth_metadata(monkeypatch):
     monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (pre_df.copy(), dict(status_meta)))
     res = adm.predict_swing_v3_universe(date(2026, 12, 28), top_n=2)
     assert res["status"] == "READY"
-    assert res["version"] == "v5_xgb_ranker_gpu"
+    assert res["version"] == "v3.1_xgb_gpu"
     assert res["market_breadth_pct"] == 35.0
     assert res["target_exposure_pct"] == 60.0
     assert not {"v4_action", "inv_vol_weight_pct", "swing_signal"}.intersection(res["universe"])
@@ -321,3 +327,72 @@ def test_v5_ranker_cpu_patch_blend_ema_and_breadth_metadata(monkeypatch):
     res_low = adm.predict_swing_v3_universe(date(2026, 12, 28), top_n=2)
     assert res_low["market_breadth_pct"] == 20.0
     assert res_low["target_exposure_pct"] == 30.0
+
+
+def test_production_v31_loader_ignores_v5_files_and_cache(monkeypatch, tmp_path):
+    monkeypatch.setattr(adm, "CACHE_ROOT", tmp_path)
+    monkeypatch.setattr(adm, "_SWING_V3_MODEL_CACHE", {
+        "ready": True, "manifest": {"version": "v5_xgb_ranker_gpu"},
+        "b5": "v5", "b10": "v5",
+    })
+    v5 = tmp_path / "swing_v5_gpu"
+    v5.mkdir()
+    for h in (5, 10):
+        (v5 / f"swing_{h}d_v5_xgb_gpu.joblib").write_bytes(b"candidate-only")
+    production = tmp_path / "swing_v3_1_gpu"
+    production.mkdir()
+    (production / "SWING_V3_1_MANIFEST.json").write_text(
+        json.dumps({"version": "v3.1_xgb_gpu"}))
+    for h in (5, 10):
+        joblib.dump({"model": SimpleNamespace(horizon=h), "features": [f"f{i}" for i in range(64)]},
+                    production / f"swing_{h}d_v3_1_xgb_gpu.joblib")
+
+    def forbidden(*args):
+        pytest.fail("No candidate or fallback download is permitted")
+
+    monkeypatch.setattr(adm, "_drive_download", forbidden)
+    b5, b10, manifest = adm._load_swing_v3_models()
+    assert manifest["version"] == adm.SWING_DEFAULT_MODEL_VERSION
+    assert b5["model"].horizon == 5 and b10["model"].horizon == 10
+    assert adm._load_swing_v3_models()[0] is b5
+
+
+def test_missing_production_bundle_does_not_fall_back_to_v5(monkeypatch, tmp_path):
+    monkeypatch.setattr(adm, "CACHE_ROOT", tmp_path)
+    monkeypatch.setattr(adm, "_SWING_V3_MODEL_CACHE", {})
+    v5 = tmp_path / "swing_v5_gpu"
+    v5.mkdir()
+    (v5 / "swing_5d_v5_xgb_gpu.joblib").write_bytes(b"candidate-only")
+    requests = []
+
+    def missing(remote, path):
+        requests.append(remote)
+        raise FileNotFoundError(remote)
+
+    monkeypatch.setattr(adm, "_drive_download", missing)
+    with pytest.raises(FileNotFoundError):
+        adm._load_swing_v3_models()
+    assert requests == [adm.SWING_V3_1_MANIFEST_REMOTE]
+
+
+@pytest.mark.parametrize("version,selection_version", [
+    ("v5_xgb_ranker_gpu", adm.SWING_SELECTION_VERSION),
+    (None, adm.SWING_SELECTION_VERSION),
+    ("v3.1_xgb_gpu", "v4-predictions-1"),
+])
+def test_reject_candidate_unknown_or_old_precomputed_rankings(monkeypatch, version, selection_version):
+    from datetime import date
+
+    monkeypatch.setattr(adm, "_SWING_V3_UNIVERSE_CACHE", {})
+    frame = pd.DataFrame({"symbol": ["V5"], "blend_score": [1.0],
+                          "is_tradable_swing": [True], "ca_review": [False]})
+    meta = {"status": "READY", "version": version, "session_date": "2026-12-24",
+            "selection_version": selection_version}
+    monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (frame, meta))
+
+    def missing():
+        raise FileNotFoundError("production v3.1 unavailable")
+
+    monkeypatch.setattr(adm, "_load_swing_v3_models", missing)
+    res = adm.predict_swing_v3_universe(date(2026, 12, 28))
+    assert res["status"] == "UNAVAILABLE" and "production v3.1 unavailable" in res["reason"]

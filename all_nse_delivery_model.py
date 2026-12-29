@@ -2014,11 +2014,10 @@ SWING_V3_1_10D_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/swing_10d_v3_1_xgb_gpu.joblib"
 SWING_V3_1_MANIFEST_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/SWING_V3_1_MANIFEST.json"
 SWING_V3_1_PRECOMPUTED_UNIVERSE_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet"
 SWING_V3_1_PRECOMPUTED_STATUS_REMOTE = f"{SWING_V3_1_DRIVE_DIR}/LIVE_SWING_V3_1_STATUS.json"
-SWING_V5_DRIVE_DIR = f"{DRIVE_MODEL_ROOT}/swing_v5_gpu"
-SWING_V5_5D_REMOTE = f"{SWING_V5_DRIVE_DIR}/swing_5d_v5_xgb_gpu.joblib"
-SWING_V5_10D_REMOTE = f"{SWING_V5_DRIVE_DIR}/swing_10d_v5_xgb_gpu.joblib"
-SWING_V5_MANIFEST_REMOTE = f"{SWING_V5_DRIVE_DIR}/SWING_V5_MANIFEST.json"
-SWING_SELECTION_VERSION = "v4-predictions-1"
+SWING_DEFAULT_MODEL_VERSION = "v3.1_xgb_gpu"
+# The V4 prediction policy uses the original, unsmoothed v3.1 60/40 score.
+# A new selection version prevents reuse of rankings made by the v5 patch.
+SWING_SELECTION_VERSION = "v4-predictions-2"
 
 _SWING_V3_MODEL_CACHE: dict[str, Any] = {}
 _SWING_V3_UNIVERSE_CACHE: dict[str, Any] = {}
@@ -2046,63 +2045,38 @@ def _patch_xgb_cpu_inference(obj: Any) -> Any:
 
 
 def _load_swing_v3_models() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Download (once) and load v3.1 5D & 10D swing ensemble bundles from Google Drive."""
-    if _SWING_V3_MODEL_CACHE.get("ready"):
+    """Load only the production v3.1 model pair; v5 remains research-only."""
+    if (_SWING_V3_MODEL_CACHE.get("ready")
+            and _SWING_V3_MODEL_CACHE.get("manifest", {}).get("version") == SWING_DEFAULT_MODEL_VERSION):
         return (
             _SWING_V3_MODEL_CACHE["b5"],
             _SWING_V3_MODEL_CACHE["b10"],
             _SWING_V3_MODEL_CACHE["manifest"],
         )
 
-    # Prefer v5 GPU bundles if uploaded to Drive; fall back cleanly to v3.1 bundles
-    v5_dir = CACHE_ROOT / "swing_v5_gpu"
-    v5_dir.mkdir(parents=True, exist_ok=True)
-    p5_v5 = v5_dir / "swing_5d_v5_xgb_gpu.joblib"
-    p10_v5 = v5_dir / "swing_10d_v5_xgb_gpu.joblib"
-    p_man_v5 = v5_dir / "SWING_V5_MANIFEST.json"
-    loaded_v5 = False
-    try:
-        if not p5_v5.exists() or p5_v5.stat().st_size == 0:
-            _drive_download(SWING_V5_5D_REMOTE, p5_v5)
-        if not p10_v5.exists() or p10_v5.stat().st_size == 0:
-            _drive_download(SWING_V5_10D_REMOTE, p10_v5)
-        if p5_v5.exists() and p5_v5.stat().st_size > 0 and p10_v5.exists() and p10_v5.stat().st_size > 0:
-            p5, p10 = p5_v5, p10_v5
-            loaded_v5 = True
-            try:
-                if not p_man_v5.exists() or p_man_v5.stat().st_size == 0:
-                    _drive_download(SWING_V5_MANIFEST_REMOTE, p_man_v5)
-                manifest = json.loads(p_man_v5.read_text(encoding="utf-8"))
-            except Exception:
-                manifest = {"version": "v5_xgb_ranker_gpu"}
-    except Exception:
-        loaded_v5 = False
-
-    if not loaded_v5:
-        local_dir = CACHE_ROOT / "swing_v3_1_gpu"
-        local_dir.mkdir(parents=True, exist_ok=True)
-        p5 = local_dir / "swing_5d_v3_1_xgb_gpu.joblib"
-        p10 = local_dir / "swing_10d_v3_1_xgb_gpu.joblib"
-        p_man = local_dir / "SWING_V3_1_MANIFEST.json"
-
-        if not p5.exists() or p5.stat().st_size == 0:
-            _drive_download(SWING_V3_1_5D_REMOTE, p5)
-        if not p10.exists() or p10.stat().st_size == 0:
-            _drive_download(SWING_V3_1_10D_REMOTE, p10)
-        manifest = {}
-        try:
-            if not p_man.exists() or p_man.stat().st_size == 0:
-                _drive_download(SWING_V3_1_MANIFEST_REMOTE, p_man)
-            manifest = json.loads(p_man.read_text(encoding="utf-8"))
-        except Exception:
-            manifest = {"version": "v3.1_xgb_gpu"}
+    local_dir = CACHE_ROOT / "swing_v3_1_gpu"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    p5 = local_dir / "swing_5d_v3_1_xgb_gpu.joblib"
+    p10 = local_dir / "swing_10d_v3_1_xgb_gpu.joblib"
+    p_man = local_dir / "SWING_V3_1_MANIFEST.json"
+    for remote, path in ((SWING_V3_1_MANIFEST_REMOTE, p_man),
+                         (SWING_V3_1_5D_REMOTE, p5),
+                         (SWING_V3_1_10D_REMOTE, p10)):
+        if not path.exists() or path.stat().st_size == 0:
+            _drive_download(remote, path)
+    manifest = json.loads(p_man.read_text(encoding="utf-8"))
+    if manifest.get("version") != SWING_DEFAULT_MODEL_VERSION:
+        raise ValueError("Production swing manifest is not v3.1")
 
     b5 = joblib.load(p5)
     b10 = joblib.load(p10)
-    if isinstance(b5, dict) and "model" in b5:
-        _patch_xgb_cpu_inference(b5["model"])
-    if isinstance(b10, dict) and "model" in b10:
-        _patch_xgb_cpu_inference(b10["model"])
+    for bundle, horizon in ((b5, 5), (b10, 10)):
+        if (not isinstance(bundle, dict) or "model" not in bundle
+                or len(bundle.get("features", [])) != 64
+                or getattr(bundle["model"], "horizon", None) != horizon
+                or getattr(bundle["model"], "ranker_", None) is not None):
+            raise ValueError(f"Invalid v3.1 production bundle for {horizon}D")
+        _patch_xgb_cpu_inference(bundle["model"])
 
     _SWING_V3_MODEL_CACHE.update({"ready": True, "b5": b5, "b10": b10, "manifest": manifest})
     return b5, b10, manifest
@@ -2243,7 +2217,7 @@ def _score_swing_v3_frame(
 
     # v5 2-day EMA score smoothing (alpha = 2/3) when a prior session is available
     unique_dts = np.sort(aug["_dt"].dropna().unique())
-    if len(unique_dts) >= 2:
+    if rk5 is not None and rk10 is not None and len(unique_dts) >= 2:
         prev_df = aug[aug["_dt"] == unique_dts[-2]].copy().reset_index(drop=True)
         if not prev_df.empty and "symbol" in prev_df.columns:
             X5_p = prev_df.reindex(columns=b5["features"])
@@ -2378,7 +2352,7 @@ def _load_precomputed_swing_v3_universe() -> tuple[pd.DataFrame, dict[str, Any]]
         _drive_download(SWING_V3_1_PRECOMPUTED_STATUS_REMOTE, status_local)
         status = json.loads(status_local.read_text(encoding="utf-8"))
     except Exception:
-        status = {"version": "v3.1_xgb_gpu"}
+        status = {}
     return pd.read_parquet(univ_local), status
 
 
@@ -2415,6 +2389,7 @@ def predict_swing_v3_universe(
                 pre_df, status_meta = _load_precomputed_swing_v3_universe()
                 if (not pre_df.empty and status_meta.get("status") == "READY"
                         and status_meta.get("session_date") == expected.isoformat()
+                        and status_meta.get("version") == SWING_DEFAULT_MODEL_VERSION
                         and status_meta.get("selection_version") in (SWING_SELECTION_VERSION, "v4-eligible-actions-1")
                         and {"blend_score", "is_tradable_swing", "ca_review"}.issubset(pre_df.columns)):
                     scored = pre_df
