@@ -371,6 +371,41 @@ def _source_chip(label: str, detail: str, ok: bool) -> str:
     )
 
 
+def render_swing_finder(swing_loader: Callable, refresh_revision: int) -> None:
+    """Search the published Swing universe without recomputing ranks after filtering."""
+    search, scope, refresh = st.columns([2, 1, 1], vertical_alignment="bottom")
+    query = normalize_symbol(search.text_input("Find a stock", placeholder="NSE symbol", key="swing_find"))
+    group = scope.selectbox("Show", ["Top 20", "All eligible"])
+    if refresh.button("Refresh rankings", width="stretch"):
+        refresh_revision += 1
+        st.session_state["trading_refresh_revision"] = refresh_revision
+    try:
+        result = swing_loader(refresh_revision)
+    except Exception as exc:
+        st.info(f"Swing rankings unavailable ({type(exc).__name__}).")
+        return
+    data = result.get("top_picks" if group == "Top 20" else "universe")
+    if result.get("status") != "READY" or not isinstance(data, pd.DataFrame) or data.empty:
+        st.info(result.get("reason") or "No eligible swing predictions are available yet.")
+        return
+    st.caption(f"Swing v3.1 · Data through {result['session_date']} · Ranks include eligibility checks.")
+    rows = data.loc[data["eligible_rank"].notna()].sort_values("eligible_rank")
+    if query:
+        rows = rows.loc[rows["symbol"].str.contains(query, regex=False, na=False)]
+    if rows.empty:
+        st.info("No stocks match these filters.")
+        return
+    columns = {"eligible_rank": "Rank", "symbol": "Symbol", "close": "Prev close (₹)",
+               "blend_score": "Score", "prob_up_5d": "5D beat %", "prob_up_10d": "10D beat %",
+               "gap_guard_status": "Gap check", "news_guard_status": "News check"}
+    view = rows.reindex(columns=columns).rename(columns=columns)
+    for col in ("5D beat %", "10D beat %"):
+        view[col] = (view[col] * 100).round(2)
+    st.dataframe(view, width="stretch", hide_index=True)
+    st.caption("Beat % estimates the chance of beating the median stock return. Open a forecast for price estimates.")
+    _finder_actions(view, f"swing_stocks_{result['session_date']}.csv")
+
+
 def render_delivery_finder(get_drive_store: Callable, refresh_revision: int) -> None:
     """Use only the delivery basket for the table, filters and download."""
     search, action, refresh = st.columns([2, 1, 1], vertical_alignment="bottom")
@@ -394,7 +429,10 @@ def render_delivery_finder(get_drive_store: Callable, refresh_revision: int) -> 
                    "Deliv MA10", "60d Ret %", "Delivery Score", "ADV (₹ Cr)", "Circuit Locked"]]
     view = view.rename(columns={"LTP (₹)": "Close (₹)"})
     st.dataframe(view, width="stretch", hide_index=True)
+    _finder_actions(view, "delivery_stocks.csv")
 
+
+def _finder_actions(view: pd.DataFrame, filename: str) -> None:
     def open_forecast():
         st.session_state["trading_selected_root"] = st.session_state["delivery_finder_pick"]
         st.session_state.pop("trading_stock_selector", None)
@@ -404,7 +442,7 @@ def render_delivery_finder(get_drive_store: Callable, refresh_revision: int) -> 
     pick.selectbox("Stock", view["Symbol"].tolist(), key="delivery_finder_pick")
     jump.button("Open forecast", on_click=open_forecast, width="stretch")
     download.download_button("Download CSV", view.to_csv(index=False).encode("utf-8"),
-                             file_name="delivery_stocks.csv", mime="text/csv", width="stretch")
+                             file_name=filename, mime="text/csv", width="stretch")
 
 
 def render_stock_finder(

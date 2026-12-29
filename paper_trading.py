@@ -22,6 +22,7 @@ import pandas as pd
 import streamlit as st
 
 from ui_charts import (
+    SWING_ONLY_UI,
     build_daily_history_chart,
     build_delivery_basket_holdings_chart,
     build_delivery_candlestick_forecast_chart,
@@ -2275,11 +2276,13 @@ def _render_live_market_overview(
     selected_snapshot: dict,
     snapshot_loader,
     revision: int,
+    watch_symbols: list[str] | None = None,
 ) -> None:
     """Show live/last available marks for held shares and a compact NSE watchlist."""
     symbols = list(dict.fromkeys(
         [str(row.get("symbol") or "").upper() for row in fills]
-        + ["RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK", "SBIN", "BHARTIARTL", "ITC", "IDEA"]
+        + (watch_symbols if watch_symbols is not None else
+           ["RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK", "SBIN", "BHARTIARTL", "ITC", "IDEA"])
     ))
     selected_symbol = str((selected_snapshot or {}).get("symbol") or "").upper()
     if selected_symbol:
@@ -2729,7 +2732,7 @@ def _render_github_wipe_workflow_controls(
         disabled=not gh_restart_fresh,
         key=f"{key_prefix}_gh_delivery_cap",
     )
-    gh_reset_basket = st.checkbox(
+    gh_reset_basket = False if SWING_ONLY_UI else st.checkbox(
         "Also reset `blend_ma10_mom60_portfolio_state.json` on Drive",
         value=False,
         key=f"{key_prefix}_gh_reset_basket",
@@ -2867,6 +2870,34 @@ def _render_wipe_memory_controls(account: dict, *, key_prefix: str) -> None:
     )
 
 
+def _swing_paper_forecast(swing: dict, symbol: str, horizon: int, entry_value=None) -> tuple[dict, dict]:
+    """Reuse the dashboard estimates. Paper friction takes a gross return as a fraction."""
+    info = (swing.get("by_symbol") or {}).get(symbol)
+    if (swing.get("status") != "READY" or not info or info.get("eligible_rank") is None
+            or info.get("ca_review")):
+        return {}, {}
+    from swing_v3_1_preopen_scoring import DEFAULT_TRADE_INR, swing_prediction_table
+
+    model = {
+        "signal": f"SWING #{info['eligible_rank']} · {horizon}D",
+        "model_version": swing.get("version") or "v3.1_xgb_gpu",
+        "decision_timestamp": swing.get("decision_timestamp"),
+    }
+    universe = swing.get("universe")
+    if not isinstance(universe, pd.DataFrame) or universe.empty:
+        return {}, model
+    selected = universe.loc[universe["symbol"].eq(symbol)]
+    if selected.empty:
+        return {}, model
+    amount = entry_value or swing.get("dhan_entry_inr") or DEFAULT_TRADE_INR
+    row = swing_prediction_table(selected, swing["session_date"], amount).iloc[0].to_dict()
+    gross = _finite_or_none(row.get(f"gross_return_{horizon}d_pct"))
+    target = _finite_or_none(row.get(f"price_p50_{horizon}d"))
+    if gross is not None and target is not None:
+        model.update(expected_return=gross / 100.0, predicted_price=target)
+    return row, model
+
+
 def render_paper_trading(
     snapshot_loader,
     delivery_prediction_loader=None,
@@ -2875,6 +2906,7 @@ def render_paper_trading(
     daily_history_loader=None,
     intraday_slot_prediction_loader=None,
     delivery_only: bool = False,
+    swing_loader=None,
 ) -> None:
     """Render a broker-style two-column NSE cash-equity paper trading terminal."""
     init_db()
@@ -2883,6 +2915,7 @@ def render_paper_trading(
         # all devices converge on the same account, fills, and daily history.
         hydrate_account_memory(force=_drive_sync_enabled())
         st.session_state["paper_memory_hydrated"] = True
+    swing_mode = delivery_only and swing_loader is not None
     subtitle = ("Delivery portfolio · Simulated fills" if delivery_only
                 else "Real-time fallback quotes · Isolated Intraday &amp; Delivery books")
     st.markdown(
@@ -2942,30 +2975,6 @@ def render_paper_trading(
             )
         return
 
-    roster_list = (
-        sorted({normalize_symbol(s) for s in available_symbols if str(s).strip()})
-        if available_symbols
-        else []
-    )
-    roster_set = set(roster_list)
-
-    pending_prefill = st.session_state.pop("paper_pending_prefill", None)
-    if isinstance(pending_prefill, (tuple, list)) and len(pending_prefill) == 3:
-        _prefill_order_ticket(pending_prefill[0], pending_prefill[1], pending_prefill[2])
-
-    if "paper_symbol_input" not in st.session_state:
-        st.session_state["paper_symbol_input"] = (
-            "SBIN" if (not roster_set or "SBIN" in roster_set) else roster_list[0]
-        )
-    elif roster_set and str(st.session_state["paper_symbol_input"]).strip().upper().replace(".NS", "") not in roster_set:
-        st.session_state["paper_symbol_input"] = "SBIN" if "SBIN" in roster_set else roster_list[0]
-    if "paper_order_side" not in st.session_state or st.session_state["paper_order_side"] not in {"BUY", "SELL"}:
-        st.session_state["paper_order_side"] = "BUY"
-    if "paper_order_qty" not in st.session_state:
-        st.session_state["paper_order_qty"] = 1
-    if "paper_manual_price" not in st.session_state:
-        st.session_state["paper_manual_price"] = 0.0
-
     # Top track switcher + refresh + wipe memory controls
     track_col, refresh_col, wipe_col = st.columns([2.9, 0.95, 0.95])
     with track_col:
@@ -2993,12 +3002,58 @@ def render_paper_trading(
             _render_wipe_memory_controls(account, key_prefix="paper_top_wipe")
     if refresh_pressed:
         st.session_state["paper_refresh_revision"] = int(st.session_state.get("paper_refresh_revision", 0)) + 1
+        if swing_mode:
+            st.session_state["trading_refresh_revision"] = int(st.session_state.get("trading_refresh_revision", 0)) + 1
         hydrated_res = hydrate_account_memory(force=True)
         if hydrated_res.get("hydrated"):
             st.session_state.pop("paper_memory_last_sync_sig", None)
             st.rerun(scope="fragment")
     revision = int(st.session_state.get("paper_refresh_revision", 0))
-    delivery_ctx = _cached_delivery_strategy_context(revision)
+    fills = list_fills()
+    swing = {}
+    swing_by_symbol = {}
+    swing_picks = []
+    if swing_mode:
+        try:
+            swing = swing_loader(int(st.session_state.get("trading_refresh_revision", 0)))
+        except Exception as exc:
+            swing = {"status": "UNAVAILABLE", "reason": type(exc).__name__}
+        if swing.get("status") == "READY":
+            swing_by_symbol = swing.get("by_symbol") or {}
+            picks = swing.get("top_picks")
+            if isinstance(picks, pd.DataFrame) and not picks.empty:
+                swing_picks = picks["symbol"].tolist()
+        else:
+            st.info(f"Swing v3.1 unavailable · {swing.get('reason') or 'Awaiting publication.'}")
+        # Keep existing holdings selectable even when today's rankings omit them.
+        previous = {row["symbol"] for row in fills if row.get("segment") == "DELIVERY"}
+        available_symbols = set(available_symbols or []) | set(swing_by_symbol) | previous
+
+    roster_list = (
+        sorted({normalize_symbol(s) for s in available_symbols if str(s).strip()})
+        if available_symbols
+        else []
+    )
+    if swing_picks:
+        roster_list = list(dict.fromkeys(swing_picks + roster_list))
+    roster_set = set(roster_list)
+
+    pending_prefill = st.session_state.pop("paper_pending_prefill", None)
+    if isinstance(pending_prefill, (tuple, list)) and len(pending_prefill) == 3:
+        _prefill_order_ticket(pending_prefill[0], pending_prefill[1], pending_prefill[2])
+
+    current_symbol = str(st.session_state.get("paper_symbol_input", "")).strip().upper().replace(".NS", "")
+    if not current_symbol or (roster_set and current_symbol not in roster_set):
+        default_symbol = "SBIN" if not roster_set or "SBIN" in roster_set else roster_list[0]
+        st.session_state["paper_symbol_input"] = swing_picks[0] if swing_picks else default_symbol
+    if "paper_order_side" not in st.session_state or st.session_state["paper_order_side"] not in {"BUY", "SELL"}:
+        st.session_state["paper_order_side"] = "BUY"
+    if "paper_order_qty" not in st.session_state:
+        st.session_state["paper_order_qty"] = 1
+    if "paper_manual_price" not in st.session_state:
+        st.session_state["paper_manual_price"] = 0.0
+
+    delivery_ctx = {} if swing_mode else _cached_delivery_strategy_context(revision)
     delivery_targets_df = delivery_ctx.get("targets_df")
     if not isinstance(delivery_targets_df, pd.DataFrame):
         delivery_targets_df = pd.DataFrame()
@@ -3030,6 +3085,8 @@ def render_paper_trading(
 
     if segment == "INTRADAY":
         selected_prediction, prediction_status, prediction_unavailable_reason = _session_close_prediction(snapshot)
+    elif swing_mode:
+        selected_prediction = {}
     else:
         basket_row = None
         if not delivery_targets_df.empty and symbol and "symbol" in delivery_targets_df.columns:
@@ -3068,8 +3125,7 @@ def render_paper_trading(
                 or f"{symbol or 'Symbol'} is not in the current blend_ma10_mom60 Top-50 Delivery basket."
             )
 
-    # Load existing fills & mark-to-market book summary for the Top Margin & P&L Strip
-    fills = list_fills()
+    # Mark the complete account before filtering the visible book.
     seed_basket_marks: dict[str, float] = {}
     if not delivery_targets_df.empty:
         from blend_ma10_mom60_paper_bridge import enrich_delivery_marks_from_targets
@@ -3341,7 +3397,7 @@ def render_paper_trading(
 
     with desk_left:
         # Quick watchlist chips filtered to the 500-stock roster
-        active_chips = [t for t in POPULAR_NSE_CHIPS if (not roster_set or t in roster_set)]
+        active_chips = swing_picks[:5] if swing_mode else [t for t in POPULAR_NSE_CHIPS if (not roster_set or t in roster_set)]
         if active_chips:
             chip_cols = st.columns(len(active_chips))
             for idx, ticker in enumerate(active_chips):
@@ -3361,10 +3417,11 @@ def render_paper_trading(
                 selector_options = [symbol] + roster_list
             symbol_text = str(
                 st.selectbox(
-                    f"Select stock ({len(roster_list)} selected roster)",
+                    "Select stock · Swing Top 20 first" if swing_mode else f"Select stock ({len(roster_list)} selected roster)",
                     options=selector_options,
                     key="paper_symbol_input",
-                    help="Filtered strictly to your selected 500-stock roster.",
+                    help="Includes ranked stocks and previous delivery trades." if swing_mode else
+                         "Filtered strictly to your selected 500-stock roster.",
                 )
             )
         else:
@@ -3399,7 +3456,7 @@ def render_paper_trading(
               <div style="text-align:right;">
                 <div class="terminal-label">Active Strategy Book</div>
                 <div style="font-weight:750;color:#0f172a;">{html.escape(segment)}</div>
-                <div class="terminal-sub">{'5m Session-Close Model' if segment == 'INTRADAY' else 'blend_ma10_mom60 Top-50 Delivery Momentum'}</div>
+                <div class="terminal-sub">{'5m Session-Close Model' if segment == 'INTRADAY' else 'Swing v3.1' if swing_mode else 'blend_ma10_mom60 Top-50 Delivery Momentum'}</div>
               </div>
             </div>
             """,
@@ -3475,6 +3532,33 @@ def render_paper_trading(
                     }
                 if slot_predictions:
                     render_slot_predictions_table(slot_predictions, symbol)
+        elif swing_mode:
+            horizon = st.radio("Forecast sessions", [5, 7, 10], horizontal=True, key="paper_swing_horizon")
+            forecast, selected_prediction = _swing_paper_forecast(
+                swing, symbol, horizon, st.session_state.get("swing_entry_value")
+            )
+            info = swing_by_symbol.get(symbol)
+            if info is None:
+                st.caption(f"No published swing rank for {symbol}.")
+            elif info.get("eligible_rank") is None or info.get("ca_review"):
+                reason = "Corporate action review" if info.get("ca_review") else (
+                    f"Gap {info.get('gap_guard_status')} · News {info.get('news_guard_status')}"
+                )
+                st.warning(f"{symbol} excluded from swing rankings · {reason}")
+            else:
+                st.markdown(f"**Swing #{info['eligible_rank']} · {symbol}** · Data through {swing['session_date']}")
+                if forecast:
+                    st.caption(f"Gap {forecast['gap_guard_status']} · News {forecast['news_guard_status']} · "
+                               f"Price bands {forecast['price_band_status']}")
+                if selected_prediction.get("expected_return") is None:
+                    st.info(f"{horizon}D estimate unavailable. The rank alone does not imply a return.")
+                else:
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric(f"{horizon}D median exit", f"₹{selected_prediction['predicted_price']:,.2f}")
+                    c2.metric("Mean gross", f"{selected_prediction['expected_return']:+.2%}")
+                    c3.metric("Mean net", f"{forecast[f'net_return_{horizon}d_pct']:+.2f}%")
+                    st.caption(f"Dhan estimate on ₹{forecast['dhan_entry_inr']:,.0f} per stock. "
+                               "The simulator applies paper account charges to the gross forecast.")
         else:
             health_status = str(delivery_health.get("status") or "UNKNOWN")
             p_live = (delivery_health.get("performance") or {}).get("since_inception") or {}
@@ -3847,10 +3931,10 @@ def render_paper_trading(
     # Filter the view only after the full account has been valued and synced.
     if delivery_only:
         fills = [row for row in fills if row.get("segment") == "DELIVERY"]
-    tab_positions, tab_delivery, tab_history, tab_ledger, tab_watchlist, tab_settings = st.tabs(
+    tabs = st.tabs(
         [
             f"Positions ({len(selected_book_state['positions'])})",
-            f"Delivery Strategy & Charts ({len(delivery_book_state['positions'])})",
+            *([] if swing_mode else [f"Delivery Strategy & Charts ({len(delivery_book_state['positions'])})"]),
             "Daily history" if delivery_only else f"Daily History ({len(combined_daily_history)}d)",
             f"Order Book / Ledger ({len(fills)})",
             "Live Watchlist",
@@ -3858,12 +3942,20 @@ def render_paper_trading(
         ]
     )
 
+    if swing_mode:
+        tab_positions, tab_history, tab_ledger, tab_watchlist, tab_settings = tabs
+    else:
+        tab_positions, tab_delivery, tab_history, tab_ledger, tab_watchlist, tab_settings = tabs
+
     with tab_positions:
         selected_positions_df, _ = _open_positions_with_marks(
             selected_book_state, snapshot, snapshot_loader, revision, seed_marks=market_prices
         )
         book_fills_only = [row for row in fills if str(row.get("segment") or "LEGACY").upper() == segment]
         if not selected_positions_df.empty:
+            if swing_mode:
+                ranks = {sym: item["eligible_rank"] for sym, item in swing_by_symbol.items()}
+                selected_positions_df.insert(1, "Swing rank", selected_positions_df["Symbol"].map(ranks).astype("Int64"))
             st.markdown(f"**{segment.title()} Open Positions**")
             st.dataframe(
                 selected_positions_df,
@@ -3895,7 +3987,7 @@ def render_paper_trading(
 
         alloc_fig = (
             build_delivery_basket_holdings_chart(selected_positions_df, targets_df=delivery_targets_df, top_n=20)
-            if segment == "DELIVERY"
+            if segment == "DELIVERY" and not swing_mode
             else build_portfolio_allocation_chart(selected_positions_df)
         )
         turn_fig = build_realised_equity_curve_chart(book_fills_only, selected_book_capital)
@@ -3905,7 +3997,7 @@ def render_paper_trading(
                 if alloc_fig is not None:
                     st.markdown(
                         "**Delivery Top-20 Exposure vs Target Weight**"
-                        if segment == "DELIVERY"
+                        if segment == "DELIVERY" and not swing_mode
                         else "**Portfolio Exposure Split**"
                     )
                     st.altair_chart(alloc_fig, width="stretch")
@@ -3955,106 +4047,107 @@ def render_paper_trading(
                     },
                 )
 
-    with tab_delivery:
-        deliv_cap = float(segment_capitals["DELIVERY"])
-        deliv_pnl = _money(float(delivery_book_state["realised_pnl"]) + float(delivery_book_state["unrealised_pnl"]))
-        deliv_ret_pct = (deliv_pnl / deliv_cap * 100.0) if deliv_cap > 0 else 0.0
-        deliv_only_history = get_daily_history(segment="DELIVERY", consolidate=False)
-        deliv_health_status = str(delivery_health.get("status") or "N/A")
+    if not swing_mode:
+        with tab_delivery:
+            deliv_cap = float(segment_capitals["DELIVERY"])
+            deliv_pnl = _money(float(delivery_book_state["realised_pnl"]) + float(delivery_book_state["unrealised_pnl"]))
+            deliv_ret_pct = (deliv_pnl / deliv_cap * 100.0) if deliv_cap > 0 else 0.0
+            deliv_only_history = get_daily_history(segment="DELIVERY", consolidate=False)
+            deliv_health_status = str(delivery_health.get("status") or "N/A")
 
-        d1, d2, d3, d4, d5 = st.columns(5)
-        d1.metric("Delivery Equity", f"₹{float(delivery_book_state['equity']):,.2f}", f"{deliv_ret_pct:+.2f}%")
-        d2.metric("Delivery Free Cash", f"₹{float(delivery_book_state['available_cash']):,.2f}")
-        d3.metric("Long Market Value", f"₹{float(delivery_book_state['long_market_value']):,.2f}")
-        d4.metric("Delivery Total P&L", f"₹{deliv_pnl:+,.2f}", f"Unrealised ₹{float(delivery_book_state['unrealised_pnl']):+,.2f}")
-        d5.metric(
-            "blend_ma10_mom60 Health",
-            deliv_health_status,
-            f"Signal {delivery_signal_date}" if delivery_signal_date else None,
-        )
-
-        # Build Delivery positions marked cleanly against official basket closes when live quotes are absent
-        deliv_rows_ui = []
-        deliv_total_val = max(float(delivery_book_state["long_market_value"]), 1.0)
-        tgt_lookup = (
-            delivery_targets_df.assign(_sym=delivery_targets_df["symbol"].astype(str).str.strip().str.upper())
-            .drop_duplicates("_sym")
-            .set_index("_sym")
-            .to_dict("index")
-            if not delivery_targets_df.empty and "symbol" in delivery_targets_df.columns
-            else {}
-        )
-        for dsym, pos in sorted(delivery_book_state["positions"].items()):
-            sqty = int(pos["quantity"])
-            qty = abs(sqty)
-            avg_c = float(pos["average_cost"])
-            mark_px = float(market_prices.get(dsym) or pos.get("mark_price") or avg_c)
-            mval = qty * mark_px
-            upnl = (mark_px - avg_c) * qty if sqty > 0 else (avg_c - mark_px) * qty
-            uret = (upnl / float(pos["cost_basis"]) * 100.0) if pos.get("cost_basis") else 0.0
-            act_wt = (mval / float(delivery_book_state["equity"]) * 100.0) if float(delivery_book_state["equity"]) > 0 else 0.0
-            tinfo = tgt_lookup.get(dsym.upper(), {})
-            tgt_wt = float(tinfo["target_weight"]) * 100.0 if tinfo.get("target_weight") is not None else 0.0
-            deliv_rows_ui.append(
-                {
-                    "Symbol": dsym,
-                    "Position": "LONG" if sqty > 0 else "SHORT",
-                    "Quantity": qty,
-                    "Average entry": round(avg_c, 2),
-                    "Mark price": round(mark_px, 2),
-                    "Long market value": round(mval, 2) if sqty > 0 else 0.0,
-                    "Short liability": round(mval, 2) if sqty < 0 else 0.0,
-                    "Actual Wt %": round(act_wt, 2),
-                    "Target Wt %": round(tgt_wt, 2),
-                    "Drift %": round(act_wt - tgt_wt, 2),
-                    "Rank": int(tinfo["rank"]) if pd.notna(tinfo.get("rank")) else None,
-                    "Deliv MA10": round(float(tinfo["deliv_ma10"]), 2) if pd.notna(tinfo.get("deliv_ma10")) else None,
-                    "60d Ret %": round(float(tinfo["ret_60"]) * 100.0, 2) if pd.notna(tinfo.get("ret_60")) else None,
-                    "Unrealised P&L": round(upnl, 2),
-                    "Unrealised return %": round(uret, 2),
-                }
+            d1, d2, d3, d4, d5 = st.columns(5)
+            d1.metric("Delivery Equity", f"₹{float(delivery_book_state['equity']):,.2f}", f"{deliv_ret_pct:+.2f}%")
+            d2.metric("Delivery Free Cash", f"₹{float(delivery_book_state['available_cash']):,.2f}")
+            d3.metric("Long Market Value", f"₹{float(delivery_book_state['long_market_value']):,.2f}")
+            d4.metric("Delivery Total P&L", f"₹{deliv_pnl:+,.2f}", f"Unrealised ₹{float(delivery_book_state['unrealised_pnl']):+,.2f}")
+            d5.metric(
+                "blend_ma10_mom60 Health",
+                deliv_health_status,
+                f"Signal {delivery_signal_date}" if delivery_signal_date else None,
             )
-        deliv_positions_df = pd.DataFrame(deliv_rows_ui)
 
-        # Two separate Delivery-specific charts
-        ch_left, ch_right = st.columns(2, gap="large")
-        with ch_left:
-            st.markdown("**Delivery Book Equity & Daily P&L (Isolated)**")
-            deliv_eq_fig = build_daily_history_chart(deliv_only_history)
-            if deliv_eq_fig is not None:
-                st.altair_chart(deliv_eq_fig, width="stretch")
-            else:
-                st.info("No Delivery daily history consolidated yet.")
-        with ch_right:
-            st.markdown("**blend_ma10_mom60 Live Return vs Non-F&O Benchmark**")
-            deliv_bench_fig = build_delivery_vs_universe_chart(delivery_health)
-            if deliv_bench_fig is not None:
-                st.altair_chart(deliv_bench_fig, width="stretch")
-            else:
-                st.info("Strategy benchmark comparison chart awaits `blend_ma10_mom60_health_latest.json`.")
-
-        deliv_bar_fig = build_delivery_basket_holdings_chart(deliv_positions_df, targets_df=delivery_targets_df, top_n=25)
-        if deliv_bar_fig is not None:
-            st.markdown("**Delivery Top-25 Holdings Weight (%) vs Target (Diamond) & Unrealised Return**")
-            st.altair_chart(deliv_bar_fig, width="stretch")
-
-        if not deliv_positions_df.empty:
-            st.markdown("**Delivery Book Holdings vs `blend_ma10_mom60` Target Portfolio**")
-            st.dataframe(
-                deliv_positions_df.sort_values(["Actual Wt %", "Symbol"], ascending=[False, True]),
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "Average entry": st.column_config.NumberColumn(format="₹%.2f"),
-                    "Mark price": st.column_config.NumberColumn(format="₹%.2f"),
-                    "Long market value": st.column_config.NumberColumn(format="₹%.2f"),
-                    "Short liability": st.column_config.NumberColumn(format="₹%.2f"),
-                    "Unrealised P&L": st.column_config.NumberColumn(format="₹%.2f"),
-                    "Unrealised return %": st.column_config.NumberColumn(format="%.2f%%"),
-                },
+            # Build Delivery positions marked cleanly against official basket closes when live quotes are absent
+            deliv_rows_ui = []
+            deliv_total_val = max(float(delivery_book_state["long_market_value"]), 1.0)
+            tgt_lookup = (
+                delivery_targets_df.assign(_sym=delivery_targets_df["symbol"].astype(str).str.strip().str.upper())
+                .drop_duplicates("_sym")
+                .set_index("_sym")
+                .to_dict("index")
+                if not delivery_targets_df.empty and "symbol" in delivery_targets_df.columns
+                else {}
             )
-        else:
-            st.info("No open Delivery positions yet. Use the **Delivery Momentum Basket** page to stage/book your Top-50 basket.")
+            for dsym, pos in sorted(delivery_book_state["positions"].items()):
+                sqty = int(pos["quantity"])
+                qty = abs(sqty)
+                avg_c = float(pos["average_cost"])
+                mark_px = float(market_prices.get(dsym) or pos.get("mark_price") or avg_c)
+                mval = qty * mark_px
+                upnl = (mark_px - avg_c) * qty if sqty > 0 else (avg_c - mark_px) * qty
+                uret = (upnl / float(pos["cost_basis"]) * 100.0) if pos.get("cost_basis") else 0.0
+                act_wt = (mval / float(delivery_book_state["equity"]) * 100.0) if float(delivery_book_state["equity"]) > 0 else 0.0
+                tinfo = tgt_lookup.get(dsym.upper(), {})
+                tgt_wt = float(tinfo["target_weight"]) * 100.0 if tinfo.get("target_weight") is not None else 0.0
+                deliv_rows_ui.append(
+                    {
+                        "Symbol": dsym,
+                        "Position": "LONG" if sqty > 0 else "SHORT",
+                        "Quantity": qty,
+                        "Average entry": round(avg_c, 2),
+                        "Mark price": round(mark_px, 2),
+                        "Long market value": round(mval, 2) if sqty > 0 else 0.0,
+                        "Short liability": round(mval, 2) if sqty < 0 else 0.0,
+                        "Actual Wt %": round(act_wt, 2),
+                        "Target Wt %": round(tgt_wt, 2),
+                        "Drift %": round(act_wt - tgt_wt, 2),
+                        "Rank": int(tinfo["rank"]) if pd.notna(tinfo.get("rank")) else None,
+                        "Deliv MA10": round(float(tinfo["deliv_ma10"]), 2) if pd.notna(tinfo.get("deliv_ma10")) else None,
+                        "60d Ret %": round(float(tinfo["ret_60"]) * 100.0, 2) if pd.notna(tinfo.get("ret_60")) else None,
+                        "Unrealised P&L": round(upnl, 2),
+                        "Unrealised return %": round(uret, 2),
+                    }
+                )
+            deliv_positions_df = pd.DataFrame(deliv_rows_ui)
+
+            # Two separate Delivery-specific charts
+            ch_left, ch_right = st.columns(2, gap="large")
+            with ch_left:
+                st.markdown("**Delivery Book Equity & Daily P&L (Isolated)**")
+                deliv_eq_fig = build_daily_history_chart(deliv_only_history)
+                if deliv_eq_fig is not None:
+                    st.altair_chart(deliv_eq_fig, width="stretch")
+                else:
+                    st.info("No Delivery daily history consolidated yet.")
+            with ch_right:
+                st.markdown("**blend_ma10_mom60 Live Return vs Non-F&O Benchmark**")
+                deliv_bench_fig = build_delivery_vs_universe_chart(delivery_health)
+                if deliv_bench_fig is not None:
+                    st.altair_chart(deliv_bench_fig, width="stretch")
+                else:
+                    st.info("Strategy benchmark comparison chart awaits `blend_ma10_mom60_health_latest.json`.")
+
+            deliv_bar_fig = build_delivery_basket_holdings_chart(deliv_positions_df, targets_df=delivery_targets_df, top_n=25)
+            if deliv_bar_fig is not None:
+                st.markdown("**Delivery Top-25 Holdings Weight (%) vs Target (Diamond) & Unrealised Return**")
+                st.altair_chart(deliv_bar_fig, width="stretch")
+
+            if not deliv_positions_df.empty:
+                st.markdown("**Delivery Book Holdings vs `blend_ma10_mom60` Target Portfolio**")
+                st.dataframe(
+                    deliv_positions_df.sort_values(["Actual Wt %", "Symbol"], ascending=[False, True]),
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Average entry": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Mark price": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Long market value": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Short liability": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Unrealised P&L": st.column_config.NumberColumn(format="₹%.2f"),
+                        "Unrealised return %": st.column_config.NumberColumn(format="%.2f%%"),
+                    },
+                )
+            else:
+                st.info("No open Delivery positions yet. Use the **Delivery Momentum Basket** page to stage/book your Top-50 basket.")
 
     with tab_history:
         mem_col1, mem_col2 = st.columns([3.0, 1.0])
@@ -4219,8 +4312,18 @@ def render_paper_trading(
                 "source": "Price Source",
             }
             ledger_view = ledger[[column for column in visible if column in ledger.columns]].rename(columns=visible)
+            # Keep old fill metadata intact in the CSV and database.
+            ledger_display = ledger_view
+            if swing_mode:
+                ledger_display = ledger_view.copy()
+                legacy = ledger_display["Model Version"].fillna("").str.startswith("blend_ma10_mom60")
+                ledger_display.loc[legacy, ["Model Signal", "Model Version", "P(up)", "Exp Return"]] = None
+                ledger_display["Price Source"] = ledger_display["Price Source"].replace(
+                    "blend_ma10_mom60_basket", "Historical fill"
+                )
+                ledger_display = ledger_display.drop(columns=["P(up)", "Track"])
             st.dataframe(
-                ledger_view,
+                ledger_display,
                 use_container_width=True,
                 hide_index=True,
                 column_config={
@@ -4244,11 +4347,12 @@ def render_paper_trading(
         # This helper keeps its own ``st.rerun()`` (left untouched above line
         # 2375): "Refresh market watch" clears a cached loader shared with the
         # rest of the app, so it intentionally still requests a full refresh.
-        _render_live_market_overview(fills, snapshot, snapshot_loader, revision)
+        _render_live_market_overview(fills, snapshot, snapshot_loader, revision,
+                                     swing_picks[:5] if swing_mode else None)
         candidate_watch = (
             {symbol}
             | {str(row.get("symbol") or "").upper() for row in fills}
-            | set(POPULAR_NSE_CHIPS)
+            | set(swing_picks[:5] if swing_mode else POPULAR_NSE_CHIPS)
             - {""}
         )
         if roster_set:
