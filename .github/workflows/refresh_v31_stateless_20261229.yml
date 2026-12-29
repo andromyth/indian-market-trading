@@ -1,0 +1,56 @@
+name: Refresh NSE Delivery Swing v3.1 Pre-Open Scoring (28 December)
+on:
+  push:
+    branches: [ops/refresh-v31-stateless-20261229]
+    paths: [.github/workflows/refresh_v31_stateless_20261229.yml]
+concurrency:
+  group: nse-delivery-swing-v3-1-preopen
+  cancel-in-progress: false
+jobs:
+  score:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      INDIAN_MARKET_RESEARCH_ROOT: ${{ github.workspace }}/.market_data
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a36181b45f3651de1de250c7991e7d6870c82f69
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Verify production scoring and publish
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from persistent_store import drive_status
+          from all_nse_delivery_model import SWING_SELECTION_VERSION, SWING_DEFAULT_MODEL_VERSION
+          status = drive_status(require_write=True)
+          assert status.get("configured") and status.get("reachable") is not False and status.get("write_ready") is not False, "Drive preflight failed"
+          assert SWING_SELECTION_VERSION == "v4-predictions-1"
+          assert SWING_DEFAULT_MODEL_VERSION == "v3.1_xgb_gpu"
+          PY
+          python -u swing_v3_1_preopen_scoring.py --as-of-date 2026-12-29 --top-n 20 --trade-inr 10000
+      - name: Verify generated status and latest CSV
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          import pandas as pd
+          root = Path("/tmp/swing_v3_1_preopen")
+          s = json.loads((root / "LIVE_SWING_V3_1_STATUS.json").read_text())
+          df = pd.read_csv(root / "LIVE_TOP20_SWING_PICKS_LATEST.csv")
+          assert s["status"] == "READY"
+          assert s["version"] == "v3.1_xgb_gpu" and s["selection_version"] == "v4-predictions-1"
+          assert s["commit"] == "64a4efb" and s["session_date"] == "2026-12-28"
+          assert not {"target_exposure_pct", "market_breadth_pct", "raw_blend_score"}.intersection(s)
+          assert len(df) == 20 and df["session_date"].eq("2026-12-28").all()
+          assert s["universe_count"] >= 2500
+          print(json.dumps(s, indent=2))
+          PY
