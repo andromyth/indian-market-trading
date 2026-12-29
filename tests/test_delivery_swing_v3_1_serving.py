@@ -62,11 +62,16 @@ def test_v3_1_rank_forecasts_excludes_nan_delivery():
     m5.fit(lab5[feats], lab5["target_up_swing_5d"].to_numpy(dtype=int), lab5["target_z_return_swing_5d"].to_numpy(dtype=float), dates=lab5["date"])
 
     b5 = {"model": m5, "features": feats, "horizon": 5}
+    def forbidden_ranker(*args, **kwargs):
+        pytest.fail("Live v3.1 scoring must not call a ranker")
+
+    m5.predict_rank_score = forbidden_ranker
     raw, dt_str = adm._score_swing_v3_frame(panel, b5, b5)
     scored = adm._rank_swing_predictions(raw)
 
     assert dt_str == str(panel["date"].max().date())
-    assert "raw_blend_score" not in raw.columns  # v3.1 retains unsmoothed V4 ranking
+    assert "raw_blend_score" not in raw.columns
+    np.testing.assert_allclose(raw["blend_score"], (0.60 * raw["score_5d"] + 0.40 * raw["score_10d"]).round(4))
     assert len(scored) == 8
     assert pd.isna(scored.loc[scored.symbol == "SYM0", "eligible_rank"].iloc[0])
     assert scored.blend_score.is_monotonic_decreasing
@@ -210,125 +215,6 @@ def test_all_nse_symbols_scored_while_non_tradable_gated_from_top_buy():
     assert pd.isna(out.loc[out["symbol"] == "ILLIQ", "inv_vol_weight_pct"].iloc[0])
 
 
-def test_v5_ranker_cpu_patch_blend_ema_and_breadth_metadata(monkeypatch):
-    from datetime import date
-
-    class _FakeXGBRanker:
-        def __init__(self):
-            self.device = "cuda"
-
-        def set_params(self, **kwargs):
-            if "device" in kwargs:
-                self.device = kwargs["device"]
-
-    _FakeXGBRanker.__name__ = "XGBRanker"
-
-    class _FakeV5Model:
-        def __init__(self, ranker_val: float, p_today: float, p_prev: float):
-            self.ranker_ = _FakeXGBRanker()
-            self.ranker_weight = 0.35
-            self._ranker_val = ranker_val
-            self._p_today = p_today
-            self._p_prev = p_prev
-            self._calls = 0
-
-        def predict_proba(self, X):
-            p = self._p_today if self._calls == 0 else self._p_prev
-            self._calls += 1
-            return np.column_stack([np.full(len(X), 1.0 - p), np.full(len(X), p)])
-
-        def predict_z(self, X):
-            return np.zeros(len(X))
-
-        def predict_return(self, X, sigma_daily=0.02):
-            return np.zeros(len(X))
-
-        def predict_rank_score(self, X):
-            return np.full(len(X), self._ranker_val)
-
-    m5 = _FakeV5Model(ranker_val=2.0, p_today=0.60, p_prev=0.50)
-    adm._patch_xgb_cpu_inference(m5)
-    assert m5.ranker_.device == "cpu"
-
-    # Two sessions to verify 2-day EMA smoothing (2/3 raw + 1/3 prev) and ranker blending
-    dates = pd.bdate_range("2026-10-01", periods=25)
-    rows = []
-    for sym in ("AAA", "BBB"):
-        for dt in dates:
-            rows.append({
-                "symbol": sym,
-                "date": dt,
-                "open": 100.0,
-                "high": 102.0,
-                "low": 98.0,
-                "close": 100.0,
-                "volume": 200_000.0,
-                "delivery_pct": 55.0,
-                "atr14": 2.0,
-                "ret_6": 0.01,
-                "ma20_ratio": 0.01,
-                "ma50_ratio": 0.01,
-            })
-    panel = pd.DataFrame(rows)
-    # _score_swing_v3_frame calls today (b5, b10) then prev (b5, b10)
-    m5_a = _FakeV5Model(ranker_val=2.0, p_today=0.60, p_prev=0.50)
-    m10_a = _FakeV5Model(ranker_val=2.0, p_today=0.60, p_prev=0.50)
-    raw, dt_str = adm._score_swing_v3_frame(
-        panel,
-        {"model": m5_a, "features": ["ret_6"], "horizon": 5},
-        {"model": m10_a, "features": ["ret_6"], "horizon": 10},
-    )
-    assert dt_str == str(dates[-1].date())
-    assert "raw_blend_score" in raw.columns
-    # Today logit(0.60)*0.5 = ~0.2027, blended with 0.35*2.0 = 0.70 -> ~0.8318; prev = 0.70
-    assert raw["raw_blend_score"].iloc[0] > raw["blend_score"].iloc[0]
-    expected_raw = 0.65 * (0.5 * np.log(0.60 / 0.40)) + 0.35 * 2.0
-    expected_prev = 0.65 * 0.0 + 0.35 * 2.0
-    expected_ema = (2.0 / 3.0) * expected_raw + (1.0 / 3.0) * expected_prev
-    assert abs(raw["raw_blend_score"].iloc[0] - expected_raw) < 1e-3
-    assert abs(raw["blend_score"].iloc[0] - expected_ema) < 1e-3
-
-    # Precomputed load exposes breadth & exposure tiers without reintroducing v4_action
-    pre_df = pd.DataFrame({
-        "rank": [1, 2],
-        "symbol": ["S1", "S2"],
-        "close": [100.0, 200.0],
-        "blend_score": [0.40, 0.30],
-        "is_tradable_swing": [True, True],
-        "ca_review": [False, False],
-        "prob_up_5d": [0.56, 0.54],
-        "pred_ret_5d_pct": [1.5, 1.2],
-        "prob_up_10d": [0.55, 0.53],
-        "pred_ret_10d_pct": [2.0, 1.6],
-        "sigma_daily_pct": [2.0, 2.5],
-        "delivery_pct": [60.0, 58.0],
-        "market_breadth_above_ma20": [0.35, 0.35],
-        "market_breadth_above_ma50": [0.35, 0.35],
-    })
-    status_meta = {
-        "status": "READY",
-        "version": "v3.1_xgb_gpu",
-        "session_date": "2026-12-24",
-        "selection_version": adm.SWING_SELECTION_VERSION,
-        "outlook_status": "READY",
-    }
-    monkeypatch.setattr(adm, "_SWING_V3_UNIVERSE_CACHE", {})
-    monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (pre_df.copy(), dict(status_meta)))
-    res = adm.predict_swing_v3_universe(date(2026, 12, 28), top_n=2)
-    assert res["status"] == "READY"
-    assert res["version"] == "v3.1_xgb_gpu"
-    assert res["market_breadth_pct"] == 35.0
-    assert res["target_exposure_pct"] == 60.0
-    assert not {"v4_action", "inv_vol_weight_pct", "swing_signal"}.intersection(res["universe"])
-
-    pre_low = pre_df.assign(market_breadth_above_ma20=0.20, market_breadth_above_ma50=0.20)
-    monkeypatch.setattr(adm, "_SWING_V3_UNIVERSE_CACHE", {})
-    monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (pre_low, dict(status_meta)))
-    res_low = adm.predict_swing_v3_universe(date(2026, 12, 28), top_n=2)
-    assert res_low["market_breadth_pct"] == 20.0
-    assert res_low["target_exposure_pct"] == 30.0
-
-
 def test_production_v31_loader_ignores_v5_files_and_cache(monkeypatch, tmp_path):
     monkeypatch.setattr(adm, "CACHE_ROOT", tmp_path)
     monkeypatch.setattr(adm, "_SWING_V3_MODEL_CACHE", {
@@ -378,7 +264,7 @@ def test_missing_production_bundle_does_not_fall_back_to_v5(monkeypatch, tmp_pat
 @pytest.mark.parametrize("version,selection_version", [
     ("v5_xgb_ranker_gpu", adm.SWING_SELECTION_VERSION),
     (None, adm.SWING_SELECTION_VERSION),
-    ("v3.1_xgb_gpu", "v4-predictions-1"),
+    ("v3.1_xgb_gpu", "v4-predictions-2"),
 ])
 def test_reject_candidate_unknown_or_old_precomputed_rankings(monkeypatch, version, selection_version):
     from datetime import date
