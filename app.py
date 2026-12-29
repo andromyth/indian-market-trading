@@ -1383,10 +1383,10 @@ except Exception:
     _indstocks_latest_quote = _indstocks_test_history = _indstocks_profile = None
 
 st.set_page_config(
-    page_title="NSE · Swing Delivery" if INTRADAY_UI_PAUSED else "NSE Terminal · Live & Paper Trading",
+    page_title="Swing Trading" if INTRADAY_UI_PAUSED else "NSE Terminal · Live & Paper Trading",
     page_icon="📈",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed" if SWING_ONLY_UI else "expanded",
 )
 inject_terminal_theme_css()
 
@@ -3110,7 +3110,7 @@ if interface_mode == "Live Test":
                 <div class="trading-hero">
                   <div>
                     <div class="trading-eyebrow">NSE · Cash equities</div>
-                    <div class="trading-title">Swing delivery</div>
+                    <div class="trading-title">Swing Trading</div>
                   </div>
                   <span class="hero-status-chip"><span class="{live_dot_cls}"></span>
                     {live_label} · {live_now.strftime('%d %b · %H:%M IST')}</span>
@@ -3139,15 +3139,22 @@ if interface_mode == "Live Test":
 
     if INTRADAY_UI_PAUSED:
         # Explicit routes also exclude the auto-discovered Champion page and its URL.
-        home = st.Page(_render_desk_status, title="Swing delivery", default=True)
-        page = st.navigation([
+        home = st.Page(_render_desk_status, title="Swing Trading", default=True)
+        history = st.Page(render_prediction_history, title="Prediction history", url_path="delivery-history")
+        paper = st.Page(st.fragment(_render_paper_desk), title="Paper trading", url_path="delivery-paper")
+        pages = [
             home,
             *([] if SWING_ONLY_UI else [
                 st.Page("pages/2_Delivery_Momentum_Basket.py", title="Momentum basket"),
             ]),
-            st.Page(render_prediction_history, title="Prediction history", url_path="delivery-history"),
-            st.Page(st.fragment(_render_paper_desk), title="Paper trading", url_path="delivery-paper"),
-        ])
+            history,
+            paper,
+        ]
+        # Native top navigation moves into a sidebar on narrow screens.
+        page = st.navigation(pages, position="hidden")
+        with st.container(horizontal=True, gap="small"):
+            for entry in pages:
+                st.page_link(entry, label="History" if entry is history else entry.title)
         page.run()
         if page.url_path != home.url_path:
             st.stop()
