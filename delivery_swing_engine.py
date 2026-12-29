@@ -72,12 +72,20 @@ def apply_liquidity_and_circuit_filter(
     n = len(out)
     if n == 0:
         out["adv20_inr"] = pd.Series(dtype=float)
+        out["ret_1d_pct"] = pd.Series(dtype=float)
+        out["is_lower_circuit"] = pd.Series(dtype=bool)
+        out["is_upper_circuit"] = pd.Series(dtype=bool)
         out["is_circuit_locked"] = pd.Series(dtype=bool)
         out["is_tradable_swing"] = pd.Series(dtype=bool)
         out["swing_filter_reason"] = pd.Series(dtype=object)
         return out
 
-    o = _safe_numeric(out["open"]) if "open" in out.columns else pd.Series(np.nan, index=out.index)
+    # Sort before both rolling ADV and the lag. Restore even duplicate input indices.
+    original_index = out.index
+    out = out.reset_index(drop=True)
+    if "date" in out or "decision_timestamp" in out:
+        out = out.loc[_date_key(out).sort_values(kind="stable").index]
+
     h = _safe_numeric(out["high"]) if "high" in out.columns else pd.Series(np.nan, index=out.index)
     l = _safe_numeric(out["low"]) if "low" in out.columns else pd.Series(np.nan, index=out.index)
     c = _safe_numeric(out["close"]) if "close" in out.columns else pd.Series(np.nan, index=out.index)
@@ -98,19 +106,21 @@ def apply_liquidity_and_circuit_filter(
             adv20 = traded_val.rolling(20, min_periods=5).mean()
     out["adv20_inr"] = adv20
 
-    # Circuit-locked / flat bar: O == H == L == C or H <= L
-    flat_bar = (
-        o.notna() & h.notna() & l.notna() & c.notna()
-        & ((h <= l) | ((o == h) & (h == l) & (l == c)))
-    )
-    if max_zero_range_streak > 1 and "symbol" in out.columns:
-        streak = flat_bar.astype(int).groupby(out["symbol"], sort=False, observed=True).transform(
-            lambda s: s.rolling(max_zero_range_streak, min_periods=1).sum()
-        )
-        circuit_locked = streak >= max_zero_range_streak
-    else:
-        circuit_locked = flat_bar
-    out["is_circuit_locked"] = circuit_locked.fillna(False).astype(bool)
+    # Retain the legacy streak argument for callers. Every flat bar is unsafe.
+    flat_bar = h.le(l).fillna(False)
+    basis = _safe_numeric(out["adj_close"]) if "adj_close" in out else c
+    prev = basis.groupby(out["symbol"], sort=False, observed=True).shift() if "symbol" in out else basis.shift()
+    ret = (basis / prev.where(prev.gt(0)) - 1).round(10)
+    out["ret_1d_pct"] = 100 * ret
+    band = np.logical_or.reduce([(ret.abs() - v).abs().le(.0060000001).fillna(False).to_numpy(bool)
+                                 for v in (.05, .10, .15, .20)])
+    pinned_low = ((c - l) / c.where(c.gt(0))).round(10).between(0, .0025)
+    pinned_high = ((h - c) / c.where(c.gt(0))).round(10).between(0, .0025)
+    lower = (flat_bar & ret.le(-.045)) | (pinned_low & band & ret.lt(0)) | ret.le(-.12)
+    upper = (flat_bar & ret.ge(.045)) | (pinned_high & ((band & ret.gt(0)) | ret.ge(.14))) | ret.ge(.15)
+    out["is_lower_circuit"] = lower.fillna(False).astype(bool)
+    out["is_upper_circuit"] = upper.fillna(False).astype(bool)
+    out["is_circuit_locked"] = flat_bar | out["is_lower_circuit"] | out["is_upper_circuit"]
 
     low_price = c.isna() | (c < float(min_price))
     low_liq = adv20.notna() & (adv20 < float(min_adv20_inr))
@@ -120,8 +130,10 @@ def apply_liquidity_and_circuit_filter(
     out["is_tradable_swing"] = tradable.astype(bool)
 
     reasons: list[str] = []
-    for cl, lp, ll, zv in zip(
+    for cl, down, up, lp, ll, zv in zip(
         out["is_circuit_locked"].to_numpy(),
+        out["is_lower_circuit"].to_numpy(),
+        out["is_upper_circuit"].to_numpy(),
         low_price.to_numpy(),
         low_liq.to_numpy(),
         zero_vol.to_numpy(),
@@ -129,6 +141,10 @@ def apply_liquidity_and_circuit_filter(
         parts = []
         if cl:
             parts.append("CIRCUIT_LOCKED")
+        if down:
+            parts.append("LOWER_CIRCUIT")
+        if up:
+            parts.append("UPPER_CIRCUIT")
         if lp:
             parts.append("BELOW_MIN_PRICE")
         if ll:
@@ -137,7 +153,7 @@ def apply_liquidity_and_circuit_filter(
             parts.append("ZERO_VOLUME")
         reasons.append("PASS" if not parts else "|".join(parts))
     out["swing_filter_reason"] = reasons
-    return out
+    return out.sort_index().set_axis(original_index)
 
 
 SWING_DERIVED_FEATURES: list[str] = [
@@ -249,7 +265,8 @@ def augment_swing_features(
     out = apply_liquidity_and_circuit_filter(out)
     if "ca_review" in out:
         out.loc[out.ca_review, "is_tradable_swing"] = False
-        out.loc[out.ca_review, "swing_filter_reason"] = "CORPORATE_ACTION_REVIEW"
+        reasons = out.loc[out.ca_review, "swing_filter_reason"]
+        out.loc[out.ca_review, "swing_filter_reason"] = (reasons + "|CORPORATE_ACTION_REVIEW").str.removeprefix("PASS|")
     out["log_adv20"] = np.log(out["adv20_inr"].clip(lower=1.0))
 
     # Cross-sectional market breadth (% of universe above 20DMA / 50DMA per date)

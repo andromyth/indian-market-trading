@@ -4,6 +4,8 @@ on:
   schedule:
     # 07:30 IST (02:00 UTC) Mon-Fri: runs after the 06:45 IST PIT snapshot refresh and before 09:15 IST open
     - cron: "0 2 * * 1-5"
+    # Refresh the published list after opening quotes become available (09:20 IST).
+    - cron: "50 3 * * 1-5"
   workflow_dispatch:
     inputs:
       as_of_date:
