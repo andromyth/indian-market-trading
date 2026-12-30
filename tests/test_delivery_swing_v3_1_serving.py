@@ -468,7 +468,7 @@ def test_verified_publication_requires_fresh_news_and_open(monkeypatch, tmp_path
 def test_preliminary_news_requires_morning_window_and_current_coverage(tmp_path):
     import json
     import swing_v3_1_preopen_scoring as preopen
-    now = pd.Timestamp("2026-12-29 08:45", tz="Asia/Kolkata")
+    now = pd.Timestamp("2026-12-29 08:30", tz="Asia/Kolkata")
     pd.DataFrame({"symbol": ["A"], "available_at_utc": [now]}).to_parquet(
         tmp_path / "website_news_pit_2026.parquet")
     path = tmp_path / "website_news_manifest_2026.json"
