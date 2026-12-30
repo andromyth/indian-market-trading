@@ -89,7 +89,7 @@ def test_precomputed_selection_toggle_and_workflow_syntax():
     py_compile.compile(str(root / "swing_v3_1_preopen_scoring.py"), doraise=True)
     wf_text = (root / ".github/workflows/nse_delivery_swing_v3_1_preopen.yml").read_text(encoding="utf-8")
     assert [line.strip() for line in wf_text.splitlines() if line.strip().startswith("- cron:")] == [
-        '- cron: "15 3 * * 1-5"',  # 08:45 IST: news, scoring and publication
+        '- cron: "0 3 * * 1-5"',  # 08:30 IST: news, scoring and publication
         '- cron: "47 3 * * 1-5"',  # 09:17 IST: opening-price verification
     ]
     news_wf = (root / ".github/workflows/market_news_pit_collector.yml").read_text(encoding="utf-8")
