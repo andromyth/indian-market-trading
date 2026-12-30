@@ -166,8 +166,12 @@ from market_session_guard import (
 )
 
 from market_watchlist import (
+    archive_news_articles,
+    build_alias_map,
     build_stock_watchlist,
+    extract_mentions,
     fetch_watchlist_articles,
+    merge_recent_news,
     target_session_date as resolve_watch_target_session,
 )
 
@@ -1529,7 +1533,27 @@ def _pinned_roster_symbols() -> list[str]:
         return []
 
 
-@st.cache_data(ttl=900, show_spinner=False, **_BG_CACHE_KWARGS)
+@st.cache_data(ttl=300, max_entries=8, show_spinner=False)
+def _cached_overview_news_archive(refresh_revision: int = 0) -> list[dict]:
+    """Read existing stored news; no collector/model changes or paid API."""
+    try:
+        folder = _cached_drive_folder_id(("processed", "live_news"))
+        if not folder:
+            return []
+        item = next((f for f in _cached_drive_children(folder, refresh_revision)
+                     if f.get("name") == "website_news_articles_2026.parquet"), None)
+        if not item:
+            return []
+        frame = _cached_drive_parquet_columns(
+            item["id"], item.get("modifiedTime", ""),
+            ("title", "url", "publisher", "source_domain", "summary", "published_at_utc"),
+        )
+        return archive_news_articles(frame)
+    except Exception:
+        return []
+
+
+@st.cache_data(ttl=300, show_spinner=False, **_BG_CACHE_KWARGS)
 def _today_stock_watchlist() -> dict:
     """Cache the internet-sourced, source-attributed daily watchlist for the 500 roster."""
     try:
@@ -1542,7 +1566,14 @@ def _today_stock_watchlist() -> dict:
     except Exception:
         universe = pd.DataFrame()
     sources = fetch_watchlist_articles()
-    return build_stock_watchlist(universe, sources, max_stocks=25)
+    archive = _cached_overview_news_archive()
+    # The UI universe calls the name column "company"; the existing matcher expects
+    # the official NSE header. Preserve company-name matches, not just tickers.
+    universe = universe.rename(columns={"company": "NAME OF COMPANY"})
+    sources["articles"] = merge_recent_news(sources.get("articles", []), archive, max_age_days=4, dedupe_titles=False)
+    result = build_stock_watchlist(universe, sources, max_stocks=500, max_headlines=25)
+    result["archive_count"] = len(archive)
+    return result
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -1552,7 +1583,7 @@ def _cached_symbol_news(symbol: str, company: str, refresh_revision: int = 0) ->
     try:
         from market_watchlist import fetch_symbol_news_articles
 
-        return fetch_symbol_news_articles(symbol, company=company, max_items=8)
+        return fetch_symbol_news_articles(symbol, company=company, max_items=60)
     except Exception:
         return []
 
@@ -3293,6 +3324,9 @@ if interface_mode == "Live Test":
                 _DRIVE_BYTES_CACHE.clear()
             for cache_owner in (
                 _today_stock_watchlist,
+                _cached_overview_news_archive,
+                _cached_symbol_news,
+                _cached_live_announcements,
                 _cached_drive_children,
                 _cached_latest_all_nse_5m_snapshot,
                 _cached_all_nse_session_close_predictions,
@@ -3347,87 +3381,125 @@ if interface_mode == "Live Test":
     elif workspace == "Market overview":
         @st.fragment(run_every=_live_refresh_every(60, poll_active), key="desk_market_overview")
         def _render_market_overview_panel():
-            ov_left, ov_right = st.columns([1.25, 1.0], gap="large")
+            from market_news_pit_collector import classify_financial_news
+
+            # Fragment refreshes must read the current cached data instead of
+            # capturing the old startup list until a full rerun.
+            overview = _today_stock_watchlist()
+            radar = [item for item in overview.get("stocks", [])
+                     if not roster_set or item.get("symbol") in roster_set]
+            ov_left, ov_right = st.columns([1.0, 1.6], gap="medium")
             with ov_left:
-                st.markdown("#### Today's Active Radar")
-                if stocks:
-                    buzz_chart = build_watchlist_buzz_chart(stocks)
+                st.markdown("#### Active stock radar")
+                st.caption(f'{len(radar)} stocks with recent media coverage · Last 4 days')
+                if radar:
+                    buzz_chart = build_watchlist_buzz_chart(radar)
                     if buzz_chart is not None:
                         st.altair_chart(buzz_chart, width="stretch")
                     watch_rows = [
-                        {
-                            "Stock": str(item.get("symbol") or "").strip().upper(),
-                            "Company": company_by_symbol.get(str(item.get("symbol") or "").strip().upper(), "—"),
-                            "Publishers": int(item.get("source_count", 0)),
-                            "Mentions": int(item.get("mention_count", 0)),
-                        }
-                        for item in stocks
-                        if str(item.get("symbol") or "").strip()
+                        {"Stock": item["symbol"], "Company": company_by_symbol.get(item["symbol"], "—"),
+                         "Publishers": int(item.get("source_count", 0)),
+                         "Mentions": int(item.get("mention_count", 0))}
+                        for item in radar
                     ]
-                    st.dataframe(
-                        pd.DataFrame(watch_rows),
-                        width="stretch",
-                        hide_index=True,
-                        height=min(360, 44 + 34 * max(1, len(watch_rows))),
-                    )
+                    st.dataframe(pd.DataFrame(watch_rows), width="stretch", hide_index=True,
+                                 height=min(420, 44 + 34 * len(watch_rows)))
                 else:
-                    st.info(watch_data.get("message") or "No broad radar matches yet.")
+                    st.info(overview.get("message") or "No broad radar matches yet.")
             with ov_right:
-                st.markdown(f"#### {selected_root or 'Selected Stock'} News & Exchange Filings")
-                selected_watch = next(
-                    (item for item in stocks if str(item.get("symbol") or "").strip().upper() == selected_root),
-                    None,
-                )
-                headlines = list((selected_watch or {}).get("headlines", []) or [])
-                seen_urls = {str(h.get("url") or "") for h in headlines if h.get("url")}
-                if selected_root:
-                    direct_news = _cached_symbol_news(
-                        selected_root,
-                        company_by_symbol.get(selected_root, ""),
-                        refresh_revision,
-                    )
-                    for item in direct_news:
-                        u = str(item.get("url") or "")
-                        if u and u not in seen_urls:
-                            headlines.append(item)
-                            seen_urls.add(u)
-                if headlines:
-                    for article in headlines[:8]:
-                        title = html.escape(str(article.get("title", "Market article")))
-                        url = str(article.get("url", ""))
-                        publisher = html.escape(str(article.get("publisher", article.get("domain", "News"))))
-                        published = html.escape(str(article.get("published_utc", ""))[:16].replace("T", " "))
-                        link_html = (
-                            f'<a href="{html.escape(url)}" target="_blank" style="color:#0f172a;text-decoration:none;font-weight:700;">{title}</a>'
-                            if url.startswith(("https://", "http://"))
-                            else f'<strong>{title}</strong>'
-                        )
-                        st.markdown(
-                            f'<div class="terminal-card" style="padding:.7rem .9rem;margin-bottom:.5rem;">'
-                            f'{link_html}<div class="terminal-sub">{publisher} · {published} UTC</div></div>',
-                            unsafe_allow_html=True,
-                        )
+                st.markdown("#### Stock news & updates")
+                news_scope = st.radio("News scope", ["Selected stock", "All monitored stocks"],
+                                      horizontal=True, key="overview_news_scope", label_visibility="collapsed")
+                period, category, limit_col = st.columns([1, 1.5, 1])
+                all_roster = news_scope == "All monitored stocks"
+                days = period.selectbox("Period", [1, 3, 4] if all_roster else [1, 3, 7, 14],
+                                        index=2, format_func=lambda n: f"{n} day(s)",
+                                        key="overview_news_days_all" if all_roster else "overview_news_days_stock")
+                categories = {
+                    "All": None, "Results": "EARNINGS_RESULTS", "Orders & contracts": "ORDER_CONTRACT",
+                    "Brokerage": "RATING_BROKERAGE", "Corporate actions": "CORPORATE_ACTION",
+                    "Regulatory & risk": "FRAUD_REGULATORY", "Financing": "FINANCING_CREDIT",
+                    "Operations": "OPERATIONS_MANAGEMENT", "Other / market": "OTHER",
+                }
+                chosen_category = category.selectbox("Topic", list(categories), key="overview_news_topic")
+                limit = limit_col.selectbox("Show", [20, 40, 60, 100], index=1, key="overview_news_limit")
+                now = pd.Timestamp.now(tz="UTC")
+                if news_scope == "Selected stock":
+                    st.caption(f"{selected_root or 'No stock selected'} · {company_by_symbol.get(selected_root, '')}")
+                    selected_watch = next((item for item in radar if item["symbol"] == selected_root), {})
+                    aliases = build_alias_map(pd.DataFrame({
+                        "SYMBOL": [selected_root], "NAME OF COMPANY": [company_by_symbol.get(selected_root, "")],
+                    })) if selected_root else {}
+                    archive = [
+                        item for item in _cached_overview_news_archive(refresh_revision)
+                        if selected_root and selected_root in extract_mentions(item.get("text", ""), aliases)
+                    ]
+                    direct = _cached_symbol_news(selected_root, company_by_symbol.get(selected_root, ""),
+                                                 refresh_revision) if selected_root else []
+                    headlines = merge_recent_news(selected_watch.get("headlines", []), direct, archive,
+                                                  now=now.to_pydatetime(), max_age_days=days)
                 else:
-                    st.info("No recent local or portal news found for the selected ticker.")
+                    # Keep the same feed, but group matching stock symbols on each article.
+                    watch_articles = {}
+                    for item in radar:
+                        for article in item.get("headlines", []):
+                            url = article.get("url")
+                            if not url:
+                                continue
+                            row = watch_articles.setdefault(url, {**article, "symbols": []})
+                            if item["symbol"] not in row["symbols"]:
+                                row["symbols"].append(item["symbol"])
+                    headlines = merge_recent_news(list(watch_articles.values()),
+                                                  now=now.to_pydatetime(), max_age_days=min(days, 4))
+                    st.caption("Latest 4-day stock radar coverage across the monitored NSE roster.")
+                labeled = []
+                for article in headlines:
+                    result = classify_financial_news(article.get("text") or article["title"])
+                    topic = result.get("news_event_category", "GENERAL_MARKET")
+                    label = next((name for name, code in categories.items() if code == topic), "Other / market")
+                    if chosen_category == "All" or chosen_category == label:
+                        labeled.append((article, label, result))
+                st.caption(f"{len(labeled)} matching headlines · newest first · headline-derived topics, not trading signals")
+                for article, label, result in labeled[:limit]:
+                    title = html.escape(article["title"])
+                    url = html.escape(article["url"], quote=True)
+                    publisher = html.escape(str(article.get("publisher") or "News"))
+                    stamp = pd.Timestamp(article["published_utc"]).tz_convert("Asia/Kolkata")
+                    published = stamp.strftime("%d %b · %I:%M %p IST")
+                    symbols = html.escape(", ".join(article.get("symbols", [])))
+                    house = str(result.get("brokerage_house") or "")
+                    action = str(result.get("brokerage_action") or "")
+                    brokerage = f" · {html.escape(house)} · {html.escape(action.replace('_', ' '))}" if house else ""
+                    stock_line = f" · {symbols}" if symbols else ""
+                    st.markdown(
+                        f'<div class="terminal-card" style="padding:.65rem .8rem;margin-bottom:.45rem;">'
+                        f'<a href="{url}" target="_blank" rel="noopener noreferrer" style="color:inherit;font-weight:650;">{title}</a>'
+                        f'<div class="terminal-sub">{publisher} · {published} · {html.escape(label)}{stock_line}{brokerage}</div></div>',
+                        unsafe_allow_html=True,
+                    )
+                if not labeled:
+                    st.info("No verified recent matching headlines for this selection. Try a longer period or all topics.")
 
-                if selected_root:
-                    try:
-                        filings = _cached_live_announcements(selected_root)[:4]
-                    except Exception:
-                        filings = []
-                    if filings:
-                        st.markdown("**Official NSE Announcements**")
-                        for filing in filings:
-                            subj = html.escape(str(filing.get("desc") or filing.get("attchmntText") or "Corporate filing")[:180])
+                if selected_root and news_scope == "Selected stock":
+                    filings = _cached_live_announcements(selected_root)
+                    with st.expander(f"Official NSE announcements ({len(filings)})", expanded=bool(filings)):
+                        for filing in filings[:20]:
+                            subj = html.escape(str(filing.get("desc") or filing.get("attchmntText") or "Corporate filing")[:240])
                             dt_str = html.escape(str(filing.get("an_dt") or filing.get("exchdisstime") or ""))
+                            attachment = str(filing.get("attchmntFile") or "")
+                            link = (f'<a href="{html.escape(attachment, quote=True)}" target="_blank" rel="noopener noreferrer">Open filing</a>'
+                                    if attachment.startswith(("https://", "http://")) else "")
                             st.markdown(
                                 f'<div class="terminal-card" style="padding:.55rem .85rem;margin-bottom:.4rem;border-left:3px solid #0f766e;">'
                                 f'<div style="font-weight:650;font-size:.88rem;">{subj}</div>'
-                                f'<div class="terminal-sub">NSE Filing · {dt_str}</div></div>',
+                                f'<div class="terminal-sub">NSE Filing · {dt_str} {link}</div></div>',
                                 unsafe_allow_html=True,
                             )
+                        if not filings:
+                            st.info("No current NSE announcements returned.")
             with st.expander("Publisher feed health", expanded=False):
-                st.dataframe(pd.DataFrame(sources), width="stretch", hide_index=True)
+                st.caption(f'{overview.get("archive_count", 0)} recent archived articles available; feed status below.')
+                st.dataframe(pd.DataFrame(overview.get("sources", [])), width="stretch", hide_index=True)
 
         _render_market_overview_panel()
 
