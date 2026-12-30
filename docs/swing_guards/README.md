@@ -44,4 +44,8 @@ python swing_guard_ablation.py "$RESEARCH_DIR"
 python swing_guard_ablation.py "$RESEARCH_DIR" --reuse-scores --publication-sample docs/swing_guards/publication_sample.csv
 ```
 
-For serving, the 07:30 IST run publishes the EOD reference. A 09:20 IST run requests same-day quotes and republishes the list. Streamlit refreshes guard inputs on rerender after a 60-second cache interval. A missing quote remains explicitly unchecked. A gap of at least 2% in magnitude marks the original Dhan scenario prices stale across all horizons. The guarded CSV contains eligible replacements. The full parquet retains the excluded rows for the warning table.
+## Production rebuild and serving
+
+- The existing 21:45, 01:45 and 06:45 IST production cycle checkpoints fetch and verify NSE EOD/delivery data, rebuild the shared 59-base-feature PIT snapshots, and repair missing recent PIT sessions. They now score the locked V3.1 5D and 10D models (64 inputs per model) using the same corporate-action-adjusted history and feature augmentation as morning serving.
+- Dated model inputs and scores are saved under the Drive V3.1 model directory in `rebuilds/SWING_V3_1_REBUILD_<reference-session>.parquet` with a matching JSON manifest. They are explicitly not published rankings; no live file is overwritten. Historical 59-feature ledger maintenance remains available, but no new legacy forecast batch is generated.
+- The 08:30 IST workflow collects fresh news, scores V3.1 again from current PIT snapshots, and publishes the news-cleared preliminary Top 20 before 09:15. The 09:17 IST run verifies actual same-day opens (polling until enough are available) and replaces the preliminary list with a verified batch. A missing quote remains explicitly unchecked; it cannot enter the open-verified Top 20. The full guarded parquet retains the excluded rows.

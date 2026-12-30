@@ -584,3 +584,100 @@ def test_postopen_retry_immediate_ready_and_timeout(monkeypatch):
     assert blocked.eligible_rank.isna().all()
     assert blocked.gap_guard_status.eq("NO_LIVE_QUOTE").all()
     assert sleeps == [45, 25]
+def test_rebuild_scores_v31_features_without_publishing_live(monkeypatch, tmp_path):
+    from datetime import date
+    from unittest.mock import MagicMock
+    import nse_corporate_actions_layer as ca
+    import swing_v3_1_preopen_scoring as preopen
+
+    # Christmas and the weekend are skipped for the next trading session.
+    target = date(2026, 12, 24)
+    features = list(FEATURES_SWING_EXTENDED)
+    assert len(features) == 64
+    dates = pd.bdate_range(end=target, periods=55)
+    panel = pd.DataFrame({"date": dates, "symbol": "A"})
+    actions = pd.DataFrame({"symbol": ["A"]})
+    b5, b10 = ({"features": features, "horizon": h} for h in (5, 10))
+    manifest = {"version": adm.SWING_DEFAULT_MODEL_VERSION, "commit": "64a4efb"}
+    monkeypatch.setattr(adm, "_load_swing_v3_models", lambda: (b5, b10, manifest))
+    monkeypatch.setattr(adm, "_recent_drive_pit_snapshots",
+                        lambda expected, n_days: (panel, target.isoformat()))
+    monkeypatch.setattr(ca, "fetch_all_nse_corporate_actions", lambda **kw: actions)
+    raw = pd.DataFrame({f: [0.1] for f in features}).assign(
+        symbol="A", close=100., prob_up_5d=.55, pred_ret_5d_pct=1., score_5d=.2,
+        prob_up_10d=.6, pred_ret_10d_pct=2., score_10d=.3, blend_score=.24)
+
+    def score(pit, first, second, *, corporate_actions):
+        assert pit is panel and first is b5 and second is b10
+        assert corporate_actions is actions
+        return raw, target.isoformat()
+
+    monkeypatch.setattr(adm, "_score_swing_v3_frame", score)
+    store = MagicMock()
+    store.upload_or_update.side_effect = lambda path, remote, **kw: {
+        "status": "OK", "size": str(path.stat().st_size)}
+    monkeypatch.setattr(preopen, "GoogleDriveStore", lambda: store)
+    result = preopen.run_rebuild_scoring(target, output_dir=tmp_path)
+    assert result["feature_count"] == 64 and result["version"] == adm.SWING_DEFAULT_MODEL_VERSION
+    assert result["status"] == "REBUILT" and result["publication_status"] == "NOT_PUBLISHED"
+    assert result["entry_session_date"] == "2026-12-28"
+    files = sorted(p.name for p in tmp_path.iterdir())
+    assert files == ["SWING_V3_1_REBUILD_2026-12-24.json", "SWING_V3_1_REBUILD_2026-12-24.parquet"]
+    output = pd.read_parquet(tmp_path / files[1])
+    assert set(features) <= set(output) and output.feature_count.tolist() == [64]
+    assert output.publication_status.tolist() == ["NOT_PUBLISHED"]
+    assert len(store.upload_or_update.call_args_list) == 2
+    assert all("/rebuilds/" in call.args[1] for call in store.upload_or_update.call_args_list)
+    assert not any("LIVE_" in call.args[1] for call in store.upload_or_update.call_args_list)
+
+
+@pytest.mark.parametrize("case", ["stale", "short", "wrong_version", "wrong_count", "empty", "missing_feature", "upload_failed", "duplicate", "nonfinite"])
+def test_rebuild_rejects_invalid_input_or_failed_persistence(monkeypatch, tmp_path, case):
+    from datetime import date
+    from unittest.mock import MagicMock
+    import nse_corporate_actions_layer as ca
+    import swing_v3_1_preopen_scoring as preopen
+
+    target = date(2026, 12, 24)
+    features = list(FEATURES_SWING_EXTENDED)
+    panel = pd.DataFrame({"date": pd.bdate_range(end=target, periods=49 if case == "short" else 55)})
+    raw = pd.DataFrame({f: [0.1] for f in features}).assign(
+        symbol="A", close=100., prob_up_5d=.55, pred_ret_5d_pct=1., score_5d=.2,
+        prob_up_10d=.6, pred_ret_10d_pct=2., score_10d=.3, blend_score=.24)
+    if case == "empty":
+        raw = raw.iloc[:0]
+    elif case == "missing_feature":
+        raw = raw.drop(columns=[features[0]])
+    elif case == "duplicate":
+        raw = pd.concat([raw, raw], ignore_index=True)
+    elif case == "nonfinite":
+        raw = raw.assign(blend_score=float("inf"))
+    bundle = {"features": features[:-1] if case == "wrong_count" else features}
+    monkeypatch.setattr(adm, "_load_swing_v3_models", lambda: (bundle, bundle, {
+        "version": "legacy" if case == "wrong_version" else adm.SWING_DEFAULT_MODEL_VERSION}))
+    monkeypatch.setattr(adm, "_recent_drive_pit_snapshots", lambda *a, **kw: (
+        panel, "2026-12-23" if case == "stale" else target.isoformat()))
+    monkeypatch.setattr(ca, "fetch_all_nse_corporate_actions", lambda **kw: pd.DataFrame({"symbol": ["A"]}))
+    monkeypatch.setattr(adm, "_score_swing_v3_frame", lambda *a, **kw: (raw, target.isoformat()))
+    store = MagicMock()
+    store.upload_or_update.return_value = {"status": "ERROR"}
+    monkeypatch.setattr(preopen, "GoogleDriveStore", lambda: store)
+    with pytest.raises(RuntimeError):
+        preopen.run_rebuild_scoring(target, output_dir=tmp_path)
+    assert store.upload_or_update.call_count == (1 if case == "upload_failed" else 0)
+
+
+def test_production_rebuild_targets_v31_and_preserves_morning_publication():
+    root = Path(__file__).resolve().parent.parent
+    wf = (root / ".github/workflows/nse_delivery_production_cycle.yml").read_text()
+    assert 'python -u delivery_all_nse_prediction_cycle.py' not in wf
+    assert 'python -u swing_v3_1_preopen_scoring.py --rebuild-snapshot-date "$TARGET_DATE"' in wf
+    assert wf.index("Build current-day PIT snapshot") < wf.index("Require recent NSE EOD")
+    assert wf.index("Require recent NSE EOD") < wf.index("Rebuild and persist V3.1 Swing scores")
+    assert "LIVE_TOP20_SWING_PICKS_LATEST.csv" not in wf
+    assert "64 features per 5D and 10D model" in wf
+    manual = (root / ".github/workflows/nse_delivery_morning_prediction.yml").read_text()
+    assert "delivery_all_nse_prediction_cycle.py" not in manual
+    assert 'swing_v3_1_preopen_scoring.py --rebuild-snapshot-date "$TARGET_DATE"' in manual
+    assert "group: nse-delivery-production-cycle" in manual
+

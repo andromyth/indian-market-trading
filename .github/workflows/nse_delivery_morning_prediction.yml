@@ -1,4 +1,4 @@
-name: NSE Delivery pre-open prediction
+name: NSE Delivery pre-open prediction (manual V3.1 rebuild)
 
 on:
   workflow_dispatch:
@@ -7,11 +7,10 @@ on:
         description: "Optional NSE prediction session date YYYY-MM-DD"
         required: false
         default: ""
-  # Manual recovery/backfill only. The scheduled Delivery production cycle is
-  # authoritative and generates/verifies the next-session batch at 06:45 IST.
-  # Avoid a second full PIT rebuild/prediction job that can be queued until after open.
+  # Manual recovery/backfill only. The scheduled production cycle rebuilds
+  # V3.1 inputs and scores; the news-gated 08:30/09:17 workflow publishes live picks.
 concurrency:
-  group: nse-delivery-morning-prediction
+  group: nse-delivery-production-cycle
   cancel-in-progress: false
 
 jobs:
@@ -92,15 +91,15 @@ jobs:
             --source-wait-minutes 0 \
             --expected-date "${{ steps.target.outputs.reference_date }}"
 
-      - name: Generate pre-open Delivery predictions
+      - name: Rebuild and persist V3.1 Swing scores (64 features per 5D and 10D model)
         if: steps.target.outputs.prediction_date != ''
+        env:
+          TARGET_DATE: ${{ steps.target.outputs.reference_date }}
         run: |
           set -euo pipefail
-          python -u delivery_all_nse_prediction_cycle.py \
-            --snapshot-date "${{ steps.target.outputs.reference_date }}" \
-            --prediction-date "${{ steps.target.outputs.prediction_date }}"
+          python -u swing_v3_1_preopen_scoring.py --rebuild-snapshot-date "$TARGET_DATE"
 
-      - name: Publish prediction CSV ledger
+      - name: Synchronize historical legacy prediction CSV ledger
         if: steps.target.outputs.prediction_date != ''
         run: |
           set -euo pipefail
@@ -112,7 +111,7 @@ jobs:
           python -m py_compile \
             production_data_freshness_gate.py \
             delivery_production_refresh.py \
-            delivery_all_nse_prediction_cycle.py \
+            swing_v3_1_preopen_scoring.py \
             delivery_prediction_csv_ledger.py \
             prediction_ledger.py \
             prediction_validation.py \

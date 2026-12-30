@@ -8,6 +8,7 @@ import pytest
 import all_nse_delivery_model as adm
 import nse_corporate_actions_layer as ca
 from delivery_swing_engine import augment_swing_features, build_swing_targets
+from multifactor_data_layer_v2 import FEATURES_SWING_EXTENDED
 
 
 def _quotes():
@@ -132,7 +133,8 @@ def test_preopen_dry_run_preserves_ranked_predictions(monkeypatch, tmp_path, blo
 
     raw = _quotes().assign(ca_review=blocked, prob_up_10d=0.57, pred_ret_5d_pct=1.25,
                            pred_ret_10d_pct=2.0, close=120.0)
-    monkeypatch.setattr(adm, "_load_swing_v3_models", lambda: ({}, {}, {}))
+    monkeypatch.setattr(adm, "_load_swing_v3_models", lambda: (
+        {"features": FEATURES_SWING_EXTENDED}, {"features": FEATURES_SWING_EXTENDED}, {}))
     monkeypatch.setattr(adm, "_recent_drive_pit_snapshots", lambda *a, **k: (_bars(), "2026-12-24"))
     monkeypatch.setattr(ca, "fetch_all_nse_corporate_actions", lambda **kw: _actions(("2026-12-24", "Bonus 1:1")))
     monkeypatch.setattr(adm, "_score_swing_v3_frame", lambda *a, **k: (raw.iloc[::-1], "2026-12-24"))
@@ -162,7 +164,8 @@ def test_legacy_cache_and_missing_action_feed_cannot_publish_rankings(monkeypatc
     adm._SWING_V3_UNIVERSE_CACHE.clear()
     monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (
         _quotes(), {"status": "READY", "session_date": "2026-12-24", "top_n": 20}))
-    monkeypatch.setattr(adm, "_load_swing_v3_models", lambda: ({}, {}, {}))
+    monkeypatch.setattr(adm, "_load_swing_v3_models", lambda: (
+        {"features": FEATURES_SWING_EXTENDED}, {"features": FEATURES_SWING_EXTENDED}, {}))
     monkeypatch.setattr(adm, "_recent_drive_pit_snapshots", lambda *a, **k: (_bars(), "2026-12-24"))
     monkeypatch.setattr(ca, "fetch_all_nse_corporate_actions", lambda **kw: pd.DataFrame())
     res = adm.predict_swing_v3_universe(as_of_date=date(2026, 12, 28))

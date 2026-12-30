@@ -23,7 +23,9 @@ import pandas as pd
 
 from all_nse_delivery_model import (
     SWING_V3_1_DRIVE_DIR,
+    SWING_DEFAULT_MODEL_VERSION,
     predict_swing_v3_universe,
+    score_swing_v3_snapshot,
 )
 from persistent_store import GoogleDriveStore
 from swing_absolute_forecast import (
@@ -229,9 +231,89 @@ def run_preopen_scoring(
     return status
 
 
+def run_rebuild_scoring(
+    snapshot_date: date,
+    *,
+    output_dir: Path = Path("/tmp/swing_v3_1_rebuild"),
+    upload: bool = True,
+) -> dict:
+    """Persist dated V3.1 model inputs and scores, not an official Top 20.
+
+    Rebuilds use the completed NSE session. Only the morning workflow can
+    publish the live universe/Top 20 after fresh news and then actual opens.
+    """
+    from nse_trading_calendar import is_nse_trading_day, next_trading_day
+
+    if not is_nse_trading_day(snapshot_date):
+        raise ValueError(f"Invalid NSE rebuild session: {snapshot_date}")
+    scored, session_date, manifest, features = score_swing_v3_snapshot(snapshot_date)
+    if (session_date != snapshot_date.isoformat() or scored.empty
+            or manifest.get("version") != SWING_DEFAULT_MODEL_VERSION
+            or set(features) != {5, 10}
+            or any(len(cols) != 64 or len(set(cols)) != 64 for cols in features.values())):
+        raise RuntimeError("Invalid V3.1 rebuild: wrong date, model or 64-feature contract")
+
+    score_cols = ["prob_up_5d", "pred_ret_5d_pct", "score_5d",
+                  "prob_up_10d", "pred_ret_10d_pct", "score_10d", "blend_score"]
+    input_cols = list(dict.fromkeys(features[5] + features[10]))
+    cols = list(dict.fromkeys(["symbol", "close", *input_cols, *score_cols]))
+    missing = set(cols) - set(scored)
+    if missing:
+        raise RuntimeError(f"V3.1 rebuild missing input/score columns: {sorted(missing)}")
+    symbols = scored["symbol"].fillna("").astype(str).str.strip().str.upper()
+    if symbols.eq("").any() or symbols.duplicated().any():
+        raise RuntimeError("V3.1 rebuild contains empty or duplicate symbols")
+    scores = scored[score_cols].apply(pd.to_numeric, errors="coerce").replace(
+        [float("inf"), -float("inf")], float("nan"))
+    if scores.isna().any().any():
+        raise RuntimeError("V3.1 rebuild contains missing or non-finite scores")
+
+    entry = next_trading_day(snapshot_date).isoformat()
+    frame = scored[cols].copy()
+    frame["symbol"] = symbols
+    frame["session_date"] = session_date
+    frame["entry_session_date"] = entry
+    frame["model_version"] = SWING_DEFAULT_MODEL_VERSION
+    frame["feature_count"] = 64
+    frame["publication_status"] = "NOT_PUBLISHED"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    data_path = output_dir / f"SWING_V3_1_REBUILD_{session_date}.parquet"
+    status_path = output_dir / f"SWING_V3_1_REBUILD_{session_date}.json"
+    frame.to_parquet(data_path, index=False)
+    status = {
+        "status": "REBUILT",
+        "publication_status": "NOT_PUBLISHED",
+        "session_date": session_date,
+        "entry_session_date": entry,
+        "version": SWING_DEFAULT_MODEL_VERSION,
+        "commit": manifest.get("commit", "64a4efb"),
+        "feature_count": 64,
+        "features_5d": features[5],
+        "features_10d": features[10],
+        "universe_count": len(frame),
+        "universe_sha256": hashlib.sha256(data_path.read_bytes()).hexdigest(),
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    status_path.write_text(json.dumps(status, indent=2), encoding="utf-8")
+    if upload:
+        store = GoogleDriveStore()
+        for path, mime in ((data_path, "application/octet-stream"), (status_path, "application/json")):
+            remote = f"{SWING_V3_1_DRIVE_DIR}/rebuilds/{path.name}"
+            result = store.upload_or_update(path, remote, mime_type=mime)
+            if str(result.get("status", "")).upper() != "OK":
+                raise RuntimeError(f"V3.1 rebuild upload not confirmed: {remote}")
+            if result.get("size") is not None and int(result["size"]) != path.stat().st_size:
+                raise RuntimeError(f"V3.1 rebuild upload size mismatch: {remote}")
+    print(f"V3.1 rebuild {session_date}: {len(frame):,} symbols, 64 features per horizon (5D/10D). "
+          f"Next session {entry}; awaiting morning news and open verification.", flush=True)
+    return status
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Daily pre-open v3.1 Swing Ensemble scoring & Drive upload")
-    parser.add_argument("--as-of-date", default="", help="Optional YYYY-MM-DD override")
+    dates = parser.add_mutually_exclusive_group()
+    dates.add_argument("--as-of-date", default="", help="Optional YYYY-MM-DD override")
+    dates.add_argument("--rebuild-snapshot-date", default="", help="Score a completed PIT session without live publication")
     parser.add_argument("--top-n", type=int, default=20, help="Maximum number of eligible swing predictions")
     parser.add_argument("--trade-inr", type=float, default=DEFAULT_TRADE_INR, help="Illustrative Dhan entry turnover per stock in INR")
     parser.add_argument("--max-gap-down-pct", type=float, default=-4.)
@@ -242,6 +324,9 @@ def main() -> int:
                         help="Maximum same-run retry wait for actual opening prices")
     parser.add_argument("--no-upload", action="store_true", help="Skip Google Drive upload (dry run)")
     args = parser.parse_args()
+    if args.rebuild_snapshot_date:
+        run_rebuild_scoring(date.fromisoformat(args.rebuild_snapshot_date), upload=not args.no_upload)
+        return 0
     ref = date.fromisoformat(args.as_of_date.strip()) if args.as_of_date.strip() else None
     run_preopen_scoring(as_of_date=ref, top_n=args.top_n, upload=not args.no_upload, trade_inr=args.trade_inr,
                         max_gap_down_pct=args.max_gap_down_pct, max_gap_up_pct=args.max_gap_up_pct, news_dir=args.news_dir,

@@ -2200,6 +2200,32 @@ def _score_swing_v3_frame(
     return today, str(latest_dt.date())
 
 
+def score_swing_v3_snapshot(
+    expected: date,
+) -> tuple[pd.DataFrame, str, dict[str, Any], dict[int, list[str]]]:
+    """Rebuild and score the exact EOD session using the locked production pair.
+
+    News and opening-price guards are intentionally applied by the separate
+    morning publisher, never by this shared EOD scoring stage.
+    """
+    from nse_corporate_actions_layer import fetch_all_nse_corporate_actions
+
+    b5, b10, manifest = _load_swing_v3_models()
+    recent_pit, latest_iso = _recent_drive_pit_snapshots(expected, n_days=60)
+    if recent_pit.empty or latest_iso != expected.isoformat():
+        raise RuntimeError(f"Missing swing snapshot for {expected}")
+    dates = pd.to_datetime(recent_pit["date"]).dt.normalize()
+    if dates.max().date() != expected or dates.nunique() < 50:
+        raise RuntimeError("Incomplete swing history")
+    actions = fetch_all_nse_corporate_actions(start=dates.min().date(), end=expected)
+    if actions.empty:
+        raise RuntimeError("Empty NSE corporate actions response")
+    scored, scored_date = _score_swing_v3_frame(recent_pit, b5, b10, corporate_actions=actions)
+    if scored.empty or scored_date != expected.isoformat():
+        raise RuntimeError(f"No scored swing rows for target session {expected}")
+    return scored, scored_date, manifest, {5: list(b5["features"]), 10: list(b10["features"])}
+
+
 # Research may exercise the candidate independently. Production requires reviewed
 # 150-session PIT evidence for both return and IC before this gate can be opened.
 GIANT_HOUSE_BOOST_VALIDATED = False
@@ -2590,7 +2616,6 @@ def predict_swing_v3_universe(
     """Return all swing forecasts and the highest-ranked eligible predictions."""
     from market_session_guard import latest_completed_nse_session
     from nse_trading_calendar import previous_trading_day, next_trading_day
-    from nse_corporate_actions_layer import fetch_all_nse_corporate_actions
 
     expected = (
         previous_trading_day(as_of_date) if as_of_date is not None
@@ -2610,7 +2635,6 @@ def predict_swing_v3_universe(
     try:
         scored = pd.DataFrame()
         scored_date = None
-        latest_iso = None
         manifest: dict[str, Any] = {}
 
         if prefer_precomputed:
@@ -2641,17 +2665,7 @@ def predict_swing_v3_universe(
                                or entry != now.date()):
             return {"status": "UNAVAILABLE", "reason": "Awaiting today’s news-cleared preliminary predictions"}
         if scored.empty:
-            b5, b10, manifest = _load_swing_v3_models()
-            recent_pit, latest_iso = _recent_drive_pit_snapshots(expected, n_days=60)
-            if recent_pit.empty or latest_iso != expected.isoformat():
-                return {"status": "UNAVAILABLE", "reason": f"Missing swing snapshot for {expected}"}
-            dates = pd.to_datetime(recent_pit["date"]).dt.normalize()
-            if dates.max().date() != expected or dates.nunique() < 50:
-                return {"status": "UNAVAILABLE", "reason": "Incomplete swing history"}
-            actions = fetch_all_nse_corporate_actions(start=dates.min().date(), end=expected)
-            if actions.empty:
-                return {"status": "UNAVAILABLE", "reason": "Empty NSE corporate actions response"}
-            scored, scored_date = _score_swing_v3_frame(recent_pit, b5, b10, corporate_actions=actions)
+            scored, scored_date, manifest, _ = score_swing_v3_snapshot(expected)
         if scored.empty:
             return {"status": "UNAVAILABLE", "reason": "no_tradable_pit_rows"}
 
@@ -2706,7 +2720,7 @@ def predict_swing_v3_universe(
             "status": "READY",
             "version": manifest.get("version", "v3.1_xgb_gpu"),
             "commit": manifest.get("commit", "64a4efb"),
-            "session_date": scored_date or latest_iso,
+            "session_date": scored_date,
             "tradable_count": tradable_count,
             "universe_count": len(scored),
             "eligible_count": eligible_count,
@@ -2721,7 +2735,7 @@ def predict_swing_v3_universe(
             "by_symbol": {
                 row["symbol"]: {
                     "version": manifest.get("version", "v3.1_xgb_gpu"),
-                    "session_date": scored_date or latest_iso,
+                    "session_date": scored_date,
                     "rank": int(row["rank"]),
                     "eligible_count": eligible_count,
                     "news_guard_status": row["news_guard_status"],

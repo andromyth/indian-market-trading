@@ -61,6 +61,7 @@ jobs:
           validate_multifactor_candidate.py
           final_algorithm_data_readiness_v2.py
           all_nse_delivery_model.py
+          swing_v3_1_preopen_scoring.py
           all_nse_intraday_model.py
           colab_build_all_nse_intraday_multifactor.py
           rebuild_all_nse_intraday_5m_model_from_drive.py
