@@ -2491,6 +2491,34 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
             st.warning("Excluded pending review of an unresolved corporate action.")
         elif sym_pred.get("ca_last_ex_date"):
             st.caption(f"Price and volume history adjusted for share changes through {sym_pred['ca_last_ex_date']}.")
+        st.markdown(f"##### {sym_key} · Daily EOD & 20-day support ({session_dt})")
+        e1, e2, e3, e4, e5 = st.columns(5)
+
+        def _valid_metric(val: Any) -> float | None:
+            if val is None or pd.isna(val):
+                return None
+            num = float(val)
+            return num if np.isfinite(num) else None
+
+        eod_open = _valid_metric(sym_pred.get("open"))
+        eod_low = _valid_metric(sym_pred.get("low"))
+        eod_close = _valid_metric(sym_pred.get("close"))
+        eod_vol = _valid_metric(sym_pred.get("volume"))
+        support_20d = None if sym_pred.get("ca_review") else _valid_metric(sym_pred.get("support_price_20d"))
+        e1.metric("Open", f"₹{eod_open:,.2f}" if eod_open is not None else "—")
+        e2.metric("Low", f"₹{eod_low:,.2f}" if eod_low is not None else "—")
+        e3.metric("Close", f"₹{eod_close:,.2f}" if eod_close is not None else "—")
+        e4.metric("Volume", f"{eod_vol:,.0f}" if eod_vol is not None else "—")
+        support_delta = (
+            f"{((support_20d / eod_close) - 1.0) * 100.0:+.2f}% vs close"
+            if support_20d is not None and eod_close is not None and eod_close > 0
+            else None
+        )
+        e5.metric("20D support", f"₹{support_20d:,.2f}" if support_20d is not None else "—", support_delta)
+        st.caption(
+            f"Completed NSE session ({session_dt}) daily open, low, close, volume. "
+            "20D support is the rolling 20-session low (corporate-action adjusted when available)."
+        )
         st.markdown(f"#### {sym_key} · 7-session price estimate")
         universe = res.get("universe")
         selected = (universe.loc[universe["symbol"].eq(sym_key)]

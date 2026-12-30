@@ -48,7 +48,11 @@ UNIVERSE_COLUMNS = [
     "ca_last_ex_date",
     "rank_pct",
     "symbol",
+    "open",
+    "low",
     "close",
+    "volume",
+    "support_price_20d",
     "blend_score",
     "prob_up_5d",
     "pred_ret_5d_pct",
@@ -73,7 +77,7 @@ def swing_prediction_table(top_picks: pd.DataFrame, session_date: str,
                            trade_inr: float = DEFAULT_TRADE_INR) -> pd.DataFrame:
     """Use the same rank and units in Streamlit and the published CSV."""
     table = top_picks.reindex(columns=[
-        "eligible_rank", "symbol", "blend_score", "close", *GUARD_COLUMNS,
+        "eligible_rank", "symbol", "blend_score", "open", "low", "close", "volume", "support_price_20d", *GUARD_COLUMNS,
         "prob_up_5d", "pred_ret_5d_pct", "prob_up_10d", "pred_ret_10d_pct",
         "sigma_daily_pct", "delivery_pct", "ca_last_ex_date", "fno_available",
     ]).copy()
