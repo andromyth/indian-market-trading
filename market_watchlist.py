@@ -296,67 +296,126 @@ def fetch_watchlist_articles(
     }
 
 
+def merge_recent_news(*groups: list[dict], now: datetime | None = None,
+                      max_age_days: int = 14, max_items: int | None = None,
+                      dedupe_titles: bool = True) -> list[dict]:
+    """Display-only recent feed: valid links/times, newest first and duplicate headlines removed."""
+    current = pd.to_datetime(now or datetime.now(timezone.utc), utc=True)
+    cutoff = current - pd.Timedelta(days=max_age_days)
+    candidates = []
+    for group in groups:
+        for item in group:
+            title = str(item.get("title") or "").strip()
+            url = str(item.get("url") or "").strip()
+            stamp = pd.to_datetime(item.get("published_utc") or item.get("published_at"),
+                                   utc=True, errors="coerce")
+            if not title or not url.startswith(("https://", "http://")) or pd.isna(stamp):
+                continue
+            if not cutoff <= stamp <= current:
+                continue
+            candidates.append({**item, "title": title, "url": url,
+                               "published_utc": stamp.isoformat(), "published_at": stamp.to_pydatetime()})
+    candidates.sort(key=lambda item: item["published_at"], reverse=True)
+    seen_urls, seen_titles, results = set(), set(), []
+    for item in candidates:
+        title = item["title"]
+        publisher = str(item.get("publisher") or "")
+        core, sep, suffix = title.rpartition(" - ")
+        if sep and normalize_text(suffix) == normalize_text(publisher):
+            title = core
+        key = normalize_text(title)
+        if item["url"] in seen_urls or (dedupe_titles and key in seen_titles):
+            continue
+        seen_urls.add(item["url"])
+        seen_titles.add(key)
+        results.append(item)
+    return results if max_items is None else results[:max(0, int(max_items))]
+
+
+def archive_news_articles(frame: pd.DataFrame, now: datetime | None = None,
+                          max_age_days: int = 14) -> list[dict]:
+    """Convert the existing raw Drive article archive into dashboard news rows."""
+    if frame.empty or not {"title", "url", "published_at_utc"}.issubset(frame.columns):
+        return []
+    current = pd.to_datetime(now or datetime.now(timezone.utc), utc=True)
+    stamps = pd.to_datetime(frame["published_at_utc"], utc=True, errors="coerce")
+    recent = frame.loc[stamps.between(current - pd.Timedelta(days=max_age_days), current)].copy()
+    recent["published_utc"] = stamps.loc[recent.index].map(lambda stamp: stamp.isoformat())
+    rows = []
+    for item in recent.to_dict("records"):
+        def clean(key):
+            value = item.get(key)
+            return "" if pd.isna(value) else str(value)
+        rows.append({"title": clean("title"), "url": clean("url"),
+                     "publisher": clean("publisher") or "Archived source",
+                     "domain": clean("source_domain"),
+                     "text": f'{clean("title")} {clean("summary")}',
+                     "published_utc": item["published_utc"]})
+    return merge_recent_news(rows, now=current.to_pydatetime(), max_age_days=max_age_days, dedupe_titles=False)
+
+
 def fetch_symbol_news_articles(
     symbol: str,
     company: str = "",
     now: datetime | None = None,
     max_items: int = 10,
 ) -> list[dict]:
-    """Query broad India + local portal news for one specific NSE stock (unrestricted domains)."""
+    """Search several focused, unrestricted-domain queries for one NSE stock."""
     root = str(symbol or "").strip().upper().replace(".NS", "").replace(".BO", "")
-    if not root:
+    if not root or max_items <= 0:
         return []
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    clean_company = " ".join(
-        tok
-        for tok in normalize_text(company).split()
-        if tok not in LEGAL_SUFFIXES
-    ).strip()
-    terms = (
-        f'("{clean_company}" OR "NSE:{root}" OR "{root} share" OR "{root} stock")'
-        if clean_company and len(clean_company) >= 5
-        else f'("NSE:{root}" OR "{root} share" OR "{root} stock")'
-    )
-    url = GOOGLE_NEWS_RSS + "?" + urlencode({
-        "q": f"{terms} India when:14d",
-        "hl": "en-IN",
-        "gl": "IN",
-        "ceid": "IN:en",
-    })
-    results: list[dict] = []
-    try:
-        response = requests.get(
-            url,
-            headers={"User-Agent": "IndianMarketTradingDashboard/1.0 (symbol news lookup)"},
-            timeout=(3, 7),
-        )
-        response.raise_for_status()
-        feed = feedparser.parse(response.content)
-        for entry in getattr(feed, "entries", [])[: max(1, int(max_items))]:
-            title = unescape(str(entry.get("title", "")).strip())
-            link = str(entry.get("link", "")).strip()
-            published = _published_utc(entry)
-            if not title or not link:
-                continue
-            source_obj = entry.get("source") or {}
-            publisher = str(source_obj.get("title") or "").strip() or "Web / Regional Portal"
-            domain = str(source_obj.get("href") or "").strip() or "news.google.com"
-            results.append({
-                "title": title,
-                "url": link,
-                "publisher": publisher,
-                "domain": domain,
-                "published_utc": published.isoformat() if published else "",
-            })
-    except Exception:
-        return []
-    return results
+    clean_company = " ".join(tok for tok in normalize_text(company).split()
+                             if tok not in LEGAL_SUFFIXES).strip()
+    phrases = [f"NSE:{root}", f"{root} share", f"{root} shares", f"{root} stock"]
+    if clean_company and len(clean_company) >= 5:
+        phrases.insert(0, clean_company)
+    phrases.extend(COMMON_ALIASES.get(root, ()))
+    terms = "(" + " OR ".join(f'"{phrase}"' for phrase in dict.fromkeys(phrases)) + ")"
+    queries = [
+        terms,
+        terms + ' ("results" OR "dividend" OR "order" OR "contract" OR "acquisition" OR "block deal" OR "management")',
+        terms + ' ("brokerage" OR "target price" OR "upgrade" OR "downgrade" OR "rating" OR "regulatory" OR "fund raising")',
+    ]
+    aliases = build_alias_map(pd.DataFrame({"SYMBOL": [root], "NAME OF COMPANY": [company]}))
+
+    def fetch(query: str) -> list[dict]:
+        url = GOOGLE_NEWS_RSS + "?" + urlencode({
+            "q": f"{query} India when:14d", "hl": "en-IN", "gl": "IN", "ceid": "IN:en",
+        })
+        results = []
+        try:
+            response = requests.get(url, headers={"User-Agent": "IndianMarketTradingDashboard/1.0 (symbol news lookup)"},
+                                    timeout=(3, 7))
+            response.raise_for_status()
+            feed = feedparser.parse(response.content)
+            for entry in getattr(feed, "entries", [])[:100]:
+                title = unescape(str(entry.get("title", "")).strip())
+                link = str(entry.get("link", "")).strip()
+                published = _published_utc(entry)
+                summary = unescape(re.sub(r"<[^>]+>", " ", str(entry.get("summary", ""))))
+                text = f"{title} {summary}"
+                if not title or not link or published is None or root not in extract_mentions(text, aliases):
+                    continue
+                source_obj = entry.get("source") or {}
+                results.append({"title": title, "url": link, "text": text,
+                                "publisher": str(source_obj.get("title") or "").strip() or "Web / Regional Portal",
+                                "domain": str(source_obj.get("href") or "").strip() or "news.google.com",
+                                "published_utc": published.isoformat()})
+        except Exception:
+            pass
+        return results
+
+    with ThreadPoolExecutor(max_workers=len(queries)) as pool:
+        groups = list(pool.map(fetch, queries))
+    return merge_recent_news(*groups, now=now_utc, max_items=max_items)
 
 
 def build_stock_watchlist(
     universe: pd.DataFrame,
     source_result: dict,
     max_stocks: int = DEFAULT_MAX_STOCKS,
+    max_headlines: int = 3,
 ) -> dict:
     """Rank source-mentioned stocks by independent publisher support and recency."""
     aliases = build_alias_map(universe)
@@ -428,7 +487,7 @@ def build_stock_watchlist(
                 item["headlines"],
                 key=lambda article: article["published_utc"],
                 reverse=True,
-            )[:3],
+            )[:max(1, int(max_headlines))],
         })
 
     return {
