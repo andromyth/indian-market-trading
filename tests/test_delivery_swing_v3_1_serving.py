@@ -815,3 +815,80 @@ def test_streamlit_selected_stock_shows_daily_olcv_and_20d_support(monkeypatch, 
         assert metrics["20D support"][0] == "—"
     else:
         assert metrics["20D support"] == ("₹1,197.00", "-5.00% vs close")
+
+from swing_ui import (swing_model_label, swing_decision_label, swing_publication_label,
+                      swing_allocation_label, swing_stock_allocation)
+from swing_v3_1_i import VERSION
+
+
+@pytest.mark.parametrize("component,breadth", [("G", 39.9), ("H", 40.0)])
+def test_frozen_selection_labels(component, breadth):
+    result = dict(status="READY", selection_version=VERSION,
+                  adaptive_decision=dict(component=component, breadth_pct=breadth),
+                  publication_status="PRELIMINARY", decision_timestamp="2026-12-31T03:05:00Z")
+    assert swing_model_label(result) == "V3.1-I Guard"
+    assert swing_decision_label(result).startswith(component)
+    assert f"{breadth:.1f}%" in swing_decision_label(result)
+    label = swing_publication_label(result)
+    assert "31 Dec 2026" in label and "08:35 IST" in label and "open pending" in label
+    result.update(publication_status="OPEN_VERIFIED")
+    assert "verified" in swing_publication_label(result)
+    result.update(selection_version="v4-predictions-1")
+    assert "Legacy" in swing_model_label(result)
+    assert not swing_decision_label(result)
+    assert "Awaiting publication" in swing_model_label({"status": "UNAVAILABLE"})
+
+
+def test_no_invented_weights_or_cash():
+    assert swing_allocation_label(pd.DataFrame()) == ""
+    assert "unavailable" in swing_allocation_label(pd.DataFrame({"i_weight_pct": [None]}))
+    assert "unavailable" in swing_allocation_label(pd.DataFrame({"i_weight_pct": [101]}))
+    assert swing_allocation_label(pd.DataFrame({"i_weight_pct": [5.] * 20})).endswith("Cash 0.0%")
+    assert swing_allocation_label(pd.DataFrame({"i_weight_pct": [5.] * 17})).endswith("Cash 15.0%")
+    assert "Not in model basket" in swing_stock_allocation({"i_sector": "IT", "i_weight_pct": np.nan})
+    assert "5.00%" in swing_stock_allocation({"i_sector": "IT", "i_weight_pct": 5.})
+
+
+def test_swing_trade_screen_uses_guard_and_single_table(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    import all_nse_delivery_model as adm
+
+    day = "2026-12-30"
+    row = dict(symbol="RELIANCE", eligible_rank=1, rank=1, open=1245.5, low=1230., close=1260.,
+               volume=1234567., support_price_20d=1197., blend_score=.42,
+               prob_up_5d=.58, pred_ret_5d_pct=1.4, prob_up_10d=.56, pred_ret_10d_pct=2.1,
+               sigma_daily_pct=1.8, delivery_pct=62.5, ca_review=False, ca_last_ex_date=None,
+               gap_guard_status="PASS", news_guard_status="PASS", price_band_status="EOD",
+               live_open_price=1262., live_gap_pct=.16, live_open_provider="NSE",
+               i_rank=1, i_sector="Energy", i_weight_pct=5., outlook_date=day)
+    for n in (5, 7, 10):
+        row.update({f"returns_{n}d": np.linspace(-2, 5, 1000),
+                    f"price_p10_{n}d": 1220., f"price_p50_{n}d": 1290.,
+                    f"price_p90_{n}d": 1350., f"dates_{n}d": 150})
+    df = pd.DataFrame([row])
+    result = dict(status="READY", version="v3.1_xgb_gpu", selection_version=VERSION,
+                  session_date=day, eligible_count=1, publication_status="OPEN_VERIFIED",
+                  outlook_status="READY", universe=df, top_picks=df, suppressed=df.iloc[:0],
+                  decision_timestamp="2026-12-31T03:47:00Z",
+                  adaptive_decision=dict(component="G", breadth_pct=39.9, completed=100),
+                  by_symbol={"RELIANCE": row})
+    monkeypatch.setattr(adm, "predict_swing_v3_universe", lambda *a, **kw: result)
+    at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=45)
+    at.session_state["trading_workspace"] = "Delivery · 7 sessions"
+    at.session_state["trading_selected_root"] = "RELIANCE"
+    at.session_state["trading_refresh_revision"] = 1002
+    # A previously selected technical mode must not reopen it.
+    at.session_state["swing_outlook_view"] = "Relative ranking"
+    at.run()
+    assert not at.exception
+    assert any("V3.1-I Guard" in x.value for x in at.markdown)
+    assert any("G · Defensive" in x.value and "Cash 95.0%" in x.value for x in at.caption)
+    assert any("31 Dec 2026" in x.value and "09:17 IST" in x.value for x in at.caption)
+    assert at.radio(key="swing_outlook_view").options == ["5 sessions", "7 sessions", "10 sessions"]
+    assert not any("research" in x.label.lower() or "retraining" in x.label.lower() for x in at.expander)
+    assert "Blend score" not in [m.label for m in at.metric]
+    assert "20D support" in [m.label for m in at.metric]
+    html = "".join(x.proto.body for x in at.get("html"))
+    assert html.count('aria-label="Swing delivery predictions"') == 1
+    assert "Model weight" in html and "Rank change" in html and "#1 RELIANCE" in html
+    assert "Sample dates" not in html

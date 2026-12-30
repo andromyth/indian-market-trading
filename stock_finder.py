@@ -388,7 +388,10 @@ def render_swing_finder(swing_loader: Callable, refresh_revision: int) -> None:
     if result.get("status") != "READY" or not isinstance(data, pd.DataFrame) or data.empty:
         st.info(result.get("reason") or "No eligible swing predictions are available yet.")
         return
-    st.caption(f"Swing v3.1 · Data through {result['session_date']} · Ranks include eligibility checks.")
+    from swing_ui import swing_model_label, swing_decision_label, swing_publication_label
+    st.caption(f"{swing_model_label(result)} · Data through {result['session_date']} · {swing_publication_label(result)}")
+    if decision := swing_decision_label(result):
+        st.caption(decision)
     rows = data.loc[data["eligible_rank"].notna()].sort_values("eligible_rank")
     if query:
         rows = rows.loc[rows["symbol"].str.contains(query, regex=False, na=False)]
@@ -396,13 +399,17 @@ def render_swing_finder(swing_loader: Callable, refresh_revision: int) -> None:
         st.info("No stocks match these filters.")
         return
     columns = {"eligible_rank": "Rank", "symbol": "Symbol", "close": "Prev close (₹)",
-               "blend_score": "Score", "prob_up_5d": "5D beat %", "prob_up_10d": "10D beat %",
+               "live_open_price": "Open (₹)", "live_gap_pct": "Gap %",
                "gap_guard_status": "Gap check", "news_guard_status": "News check"}
+    from swing_v3_1_i import VERSION
+    if result.get("selection_version") == VERSION:
+        columns.update({"i_sector": "Sector", "i_weight_pct": "Model weight %"})
     view = rows.reindex(columns=columns).rename(columns=columns)
-    for col in ("5D beat %", "10D beat %"):
-        view[col] = (view[col] * 100).round(2)
+    if "Model weight %" in view:
+        view["Model weight %"] = view["Model weight %"].round(2)
+    for col in ("Prev close (₹)", "Open (₹)", "Gap %"):
+        view[col] = pd.to_numeric(view[col], errors="coerce").round(2)
     st.dataframe(view, width="stretch", hide_index=True)
-    st.caption("Beat % estimates the chance of beating the median stock return. Open a forecast for price estimates.")
     _finder_actions(view, f"swing_stocks_{result['session_date']}.csv")
 
 

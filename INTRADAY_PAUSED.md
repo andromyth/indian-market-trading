@@ -71,6 +71,12 @@ Both pages are excluded from navigation and stop on standalone launch. The displ
 
 To bring back just the basket page and its Stock Finder and Paper Trading views, keep `INTRADAY_UI_PAUSED = True`, set `SWING_ONLY_UI = False` in `ui_charts.py` and restart Streamlit. By default the swing-only setting follows the intraday display pause.
 
+### Trading-only V3.1-I display (31 December 2026)
+
+With `SWING_ONLY_UI` enabled, the dashboard labels the actual frozen publication as V3.1-I Guard (or legacy V3.1), shows the session and preliminary/open-verified state, G/H mode, market breadth and indicative cash allocation. One Top 20 table retains rank arrows, 5/7/10-session forecasts, cost-adjusted estimates, stock-level checks and CSV export. Stock Finder shows prices, opening/news checks and basket weights. Paper Trading uses the same publication.
+
+The old 59-feature historical reconstruction page (History), rolling-origin research audit, relative-score view and training/research diagnostics are hidden in swing-only mode; their model and replay implementations are retained. Disabling `SWING_ONLY_UI` restores these legacy UI entry points. Neither the selected stock list nor any scoring, publication, retraining or scheduled workflow is changed by the display update.
+
 ## How to resume intraday later
 1. **Recreate Artifact Registry** (automatically created by `gcloud run deploy --source`, or explicitly):
    ```bash

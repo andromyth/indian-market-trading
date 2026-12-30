@@ -2880,7 +2880,7 @@ def _swing_paper_forecast(swing: dict, symbol: str, horizon: int, entry_value=No
 
     model = {
         "signal": f"SWING #{info['eligible_rank']} · {horizon}D",
-        "model_version": swing.get("version") or "v3.1_xgb_gpu",
+        "model_version": swing.get("selection_version") or swing.get("version") or "v3.1_xgb_gpu",
         "decision_timestamp": swing.get("decision_timestamp"),
     }
     universe = swing.get("universe")
@@ -3010,6 +3010,7 @@ def render_paper_trading(
             st.rerun(scope="fragment")
     revision = int(st.session_state.get("paper_refresh_revision", 0))
     fills = list_fills()
+    from swing_ui import swing_model_label, swing_decision_label, swing_publication_label, swing_stock_allocation
     swing = {}
     swing_by_symbol = {}
     swing_picks = []
@@ -3024,7 +3025,7 @@ def render_paper_trading(
             if isinstance(picks, pd.DataFrame) and not picks.empty:
                 swing_picks = picks["symbol"].tolist()
         else:
-            st.info(f"Swing v3.1 unavailable · {swing.get('reason') or 'Awaiting publication.'}")
+            st.info(f"V3.1-I Guard · {swing.get('reason') or 'Awaiting publication.'}")
         # Keep existing holdings selectable even when today's rankings omit them.
         previous = {row["symbol"] for row in fills if row.get("segment") == "DELIVERY"}
         available_symbols = set(available_symbols or []) | set(swing_by_symbol) | previous
@@ -3456,7 +3457,7 @@ def render_paper_trading(
               <div style="text-align:right;">
                 <div class="terminal-label">Active Strategy Book</div>
                 <div style="font-weight:750;color:#0f172a;">{html.escape(segment)}</div>
-                <div class="terminal-sub">{'5m Session-Close Model' if segment == 'INTRADAY' else 'Swing v3.1' if swing_mode else 'blend_ma10_mom60 Top-50 Delivery Momentum'}</div>
+                <div class="terminal-sub">{'5m Session-Close Model' if segment == 'INTRADAY' else html.escape(swing_model_label(swing)) if swing_mode else 'blend_ma10_mom60 Top-50 Delivery Momentum'}</div>
               </div>
             </div>
             """,
@@ -3547,6 +3548,11 @@ def render_paper_trading(
                 st.warning(f"{symbol} excluded from swing rankings · {reason}")
             else:
                 st.markdown(f"**Swing #{info['eligible_rank']} · {symbol}** · Data through {swing['session_date']}")
+                st.caption(swing_publication_label(swing))
+                if decision := swing_decision_label(swing):
+                    st.caption(decision)
+                    if allocation := swing_stock_allocation(forecast):
+                        st.caption(allocation)
                 if forecast:
                     st.caption(f"Gap {forecast['gap_guard_status']} · News {forecast['news_guard_status']} · "
                                f"Price bands {forecast['price_band_status']}")

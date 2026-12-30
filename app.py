@@ -2304,16 +2304,19 @@ def _swing_table_html(table: pd.DataFrame, pairs: list, details: list) -> str:
 def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     """Show the highest-ranked swing forecasts before the selected symbol's outlook."""
     from swing_v3_1_preopen_scoring import DEFAULT_TRADE_INR, swing_prediction_table
+    from swing_v3_1_i import VERSION
+    from swing_ui import (swing_model_label, swing_decision_label, swing_publication_label,
+                          swing_allocation_label, swing_stock_allocation)
 
     st.markdown("#### Top 20 swing delivery predictions")
     try:
         res = _cached_swing_v3_1_universe(refresh_rev)
     except Exception as exc:
-        st.caption(f"v3.1 Swing Ensemble unavailable: {type(exc).__name__}")
+        st.caption(f"V3.1-I Guard unavailable: {type(exc).__name__}")
         return
 
     if res.get("status") != "READY":
-        st.info(f"v3.1 Swing Ensemble unavailable: {res.get('reason', 'awaiting pre-open scoring run')}")
+        st.info(f"V3.1-I Guard · {res.get('reason', 'Awaiting today’s publication')}")
         return
 
     sym_key = str(selected_root).strip().upper().replace(".NS", "")
@@ -2322,16 +2325,15 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     eligible_n = int(res.get("eligible_count") or 0)
 
     preliminary = res.get("publication_status") == "PRELIMINARY"
-    publication_label = "Preliminary · News checked · Opening verification pending" if preliminary else "Opening and news checks completed"
-    st.caption(
-        f"{publication_label} · Decision {res.get('decision_timestamp', '—')} · Data through {session_dt} · {eligible_n:,} eligible stocks · "
-        f"{res.get('version', 'v3.1_xgb_gpu')} / {res.get('selection_version', 'v4-predictions-1')}"
-    )
-    decision = res.get("adaptive_decision")
-    if decision:
-        component = "G · Defensive" if decision["component"] == "G" else "H · Diversified"
-        st.caption(f"{component} · {decision['breadth_pct']:.1f}% above the 20-session average "
-                   f"· {decision['reason']} · {decision['completed']} completed comparisons")
+    adaptive = res.get("selection_version") == VERSION
+    st.markdown(f"**{swing_model_label(res)}**")
+    st.caption(f"{swing_publication_label(res)} · Data through {session_dt}")
+    if adaptive:
+        status = swing_decision_label(res)
+        allocation = swing_allocation_label(res.get("top_picks"))
+        st.caption(" · ".join(filter(None, (status, allocation))))
+    else:
+        st.caption(f"{eligible_n:,} eligible stocks")
     amount = st.session_state.get("swing_entry_value") or res.get("dhan_entry_inr") or DEFAULT_TRADE_INR
     top_df = res.get("top_picks")
     # Each field has a data key, display label and format shared by the row and its details.
@@ -2360,9 +2362,8 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
                 for key, label, fmt in warnings
             ) + "</div>")
     if isinstance(top_df, pd.DataFrame) and not top_df.empty:
-        if top_df.gap_guard_status.eq("NO_LIVE_QUOTE").any():
-            st.warning("Preliminary predictions only — actual opening price and gap checks are pending." if preliminary
-                       else "NO_LIVE_QUOTE means the gap is unchecked. Verify the session open before using these rows.")
+        if not preliminary and top_df.gap_guard_status.eq("NO_LIVE_QUOTE").any():
+            st.warning("Opening prices are missing for some stocks. Verify the session open before using these rows.")
         if top_df.news_guard_status.eq("NO_PIT_NEWS").any():
             st.warning("Point-in-time news unavailable for this window. The brokerage check is incomplete.")
         if top_df.price_band_status.eq("STALE_EOD").any():
@@ -2370,8 +2371,12 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
         mode = "Relative ranking"
         if res.get("outlook_status") in {"READY", "PARTIAL"}:
             view, fees = st.columns([2, 1])
-            mode = view.radio("Forecast", ["5 sessions", "7 sessions", "10 sessions", "Relative ranking"],
-                              horizontal=True, key="swing_outlook_view")
+            forecast_modes = ["5 sessions", "7 sessions", "10 sessions"]
+            if not SWING_ONLY_UI:
+                forecast_modes.append("Relative ranking")
+            if st.session_state.get("swing_outlook_view") not in forecast_modes:
+                st.session_state.pop("swing_outlook_view", None)
+            mode = view.radio("Forecast", forecast_modes, horizontal=True, key="swing_outlook_view")
             amount = fees.number_input(
                 "Dhan · Entry value per stock (₹)", min_value=1.0, value=float(amount),
                 step=500.0, format="%.2f", key="swing_dhan_entry",
@@ -2380,7 +2385,7 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
             st.session_state["swing_entry_value"] = amount
         else:
             st.info("Absolute estimates unavailable. The next successful pre-open history update will refresh them.")
-        if decision:
+        if adaptive:
             checks.extend([("i_sector", "Sector", "{}"), ("i_weight_pct", "Model weight", "{:.2f}%")])
         table = swing_prediction_table(top_df, session_dt, amount)
         for horizon in _SWING_RANK_SESSIONS:
@@ -2389,7 +2394,7 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
             except Exception:
                 # A Drive listing failure must not hide the published picks.
                 movement = {}
-            values = table["symbol"].astype(str).str.upper().map(movement).fillna("—")
+            values = table["symbol"].astype(str).str.upper().map(movement).astype("string").fillna("—")
             table["rank_move_{}d".format(horizon)] = values
             def movement_label(value, period=horizon):
                 if value == "NEW" or value == "—":
@@ -2417,6 +2422,11 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
             ]
             details = [("sigma_daily_pct", "Daily volatility", "{:.2f}%"),
                        ("ca_last_ex_date", "Last adjustment", "{}"), *checks]
+            if SWING_ONLY_UI:
+                pairs = [opening, (("close", "Prev close", "₹{:,.2f}"), ("delivery_pct", "Delivery", "{:.2f}%")),
+                         (("price_p50_7d", "Median price", "₹{:,.2f}"), ("net_return_7d_pct", "Mean net", "{:+.2f}%")),
+                         (("prob_net_profit_7d_pct", "P(profit)", "{:.1f}%"), ("net_p10_7d_pct", "Net P10", "{:+.2f}%"))]
+                details = checks
         else:
             h = int(mode.split()[0])
             pairs = [
@@ -2431,13 +2441,11 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
             details = [(f"price_p10_{h}d", "Price P10", "₹{:,.2f}"),
                        (f"price_p90_{h}d", "Price P90", "₹{:,.2f}"),
                        (f"mean_fees_inr_{h}d", "Mean fees", "₹{:,.2f}"),
-                       (f"dates_{h}d", "Sample dates", "{:.0f}"), *checks]
+                       *checks]
+            if not SWING_ONLY_UI:
+                details.insert(3, (f"dates_{h}d", "Sample dates", "{:.0f}"))
             if h == 10:
-                st.caption(
-                    "10-session caution · Across NSE stocks on 24 dates in 2026, the average profit "
-                    "estimate at ₹10,000 was 45.6%. Only 41.8% finished positive. "
-                    "This check covered the wider market and cannot establish Top 20 accuracy."
-                )
+                st.caption("10-session estimates are less reliable; estimated profit probabilities may be too optimistic.")
 
         with st.popover("Sort & table key"):
             st.markdown("**N** = NSE · **Y** = Yahoo Finance · **—** = unavailable or unidentified. "
@@ -2446,63 +2454,47 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
                      "the rank that many trading sessions ago. "
                      "↑ 3 means up three places, ↓ 3 means down three, → 0 means unchanged. "
                      "NEW means absent from that day's Top 20. A dash means no usable archive.")
-            st.write("The base score uses 60% of the five-session score and 40% of the ten-session score.")
-            if decision:
-                st.write("V3.1-I ranks up to four stocks per sector. G favors lower downside risk. "
-                         "H limits shared downside and caps weights at 8% per stock and 15% per sector. "
-                         "Below 40% market breadth the list uses G. Weights leave any remainder in cash.")
+            if adaptive:
+                st.write("Market breadth: share of screened stocks above their 20-session average. "
+                         "Below 40%, defensive mode G is used. Model weights are indicative, not orders.")
             sort_fields = {"Rank": "eligible_rank", "Symbol": "symbol"}
             sort_fields.update({label: key for pair in pairs for key, label, _ in pair})
             sort_fields.update({label: key for key, label, _ in details})
-            sort_by = st.selectbox("Sort by", list(sort_fields), key=f"swing_sort_{mode}")
+            sort_key = f"swing_sort_{mode}"
+            if st.session_state.get(sort_key) not in sort_fields:
+                st.session_state.pop(sort_key, None)
+            sort_by = st.selectbox("Sort by", list(sort_fields), key=sort_key)
             descending = st.checkbox("Descending", key=f"swing_desc_{mode}")
         ordered = table.sort_values(sort_fields[sort_by], ascending=not descending, kind="stable")
         st.html(_swing_table_html(ordered, pairs, details))
-        if mode == "Relative ranking":
+        if mode != "Relative ranking":
+            st.caption(f"Estimates: next open to the open {h} sessions later, after Dhan fees. "
+                       "P(profit) is historical, not guaranteed; losses can exceed P10. Slippage is excluded.")
+        elif not SWING_ONLY_UI:
             st.caption("Beat is the probability of beating the median stock return. Excess is in "
                        "percentage points (pp). A stock can beat the median and still lose value.")
-        else:
-            with st.expander("How to interpret these estimates"):
-                st.write(
-                    f"Next open to the open {h} sessions later · Dhan delivery on ₹{amount:,.2f} per stock. "
-                    "P(profit) is the share of comparable trades profitable after fees. "
-                    "Prices include the overnight gap from the previous close. P10–P90 spans the middle 80% "
-                    "of historical scenarios. One in ten ended below the P10 net return. "
-                    "Losses during the holding period can be larger."
-                )
-                if h == 7:
-                    st.write("7D uses actual seven-session historical outcomes, without a separate XGBoost model.")
-                st.write(
-                    "Each estimate uses 1,000 completed stock windows from the prior three years, "
-                    "matched on volatility, turnover and recent momentum across NSE equities. "
-                    "Windows overlap. These frequencies can overstate future profit chances, "
-                    "especially over ten sessions. They do not determine the published rank."
-                )
-                st.write(
-                    "[Dhan NSE equity delivery rates](https://dhan.co/pricing/) as of 28 Dec 2026. "
-                    "One purchase and one later sale per stock, zero brokerage, taxes and exchange fees, "
-                    "plus ₹12.50 and GST for one demat debit. Estimates use the entered value without sizing shares. "
-                    "They exclude slippage, dividends and personal income tax. Future splits and bonuses can change price levels."
-                )
         st.download_button(
             "Download all horizons and ranking", table.to_csv(index=False).encode("utf-8"),
-            file_name=f"Swing_predictions_{session_dt}.csv", mime="text/csv",
+            file_name=f"Swing_{'V3.1-I' if adaptive else 'V3.1'}_predictions_{session_dt}.csv", mime="text/csv",
         )
     else:
         st.info("No stocks meet the eligibility filters for this session.")
 
     if sym_pred:
-        s1, s2, s3, s4 = st.columns(4)
         rank = sym_pred.get("eligible_rank")
-        s1.metric(f"{sym_key} · Eligible rank", f"#{rank:,} / {eligible_n:,}" if rank else "Excluded")
-        s2.metric("Blend score", f"{sym_pred['blend_score']:+.4f}")
-        s3.metric("5D P(beat median) / Excess", f"{sym_pred['prob_up_5d']:.2%}", f"{sym_pred['pred_ret_5d_pct']:+.2f} pp")
-        s4.metric("10D P(beat median) / Excess", f"{sym_pred['prob_up_10d']:.2%}", f"{sym_pred['pred_ret_10d_pct']:+.2f} pp")
+        if SWING_ONLY_UI:
+            st.markdown(f"#### {sym_key} · {'Rank #' + str(rank) if rank else 'Excluded'}")
+        else:
+            s1, s2, s3, s4 = st.columns(4)
+            s1.metric(f"{sym_key} · Eligible rank", f"#{rank:,} / {eligible_n:,}" if rank else "Excluded")
+            s2.metric("Blend score", f"{sym_pred['blend_score']:+.4f}")
+            s3.metric("5D P(beat median) / Excess", f"{sym_pred['prob_up_5d']:.2%}", f"{sym_pred['pred_ret_5d_pct']:+.2f} pp")
+            s4.metric("10D P(beat median) / Excess", f"{sym_pred['prob_up_10d']:.2%}", f"{sym_pred['pred_ret_10d_pct']:+.2f} pp")
         if sym_pred.get("ca_review"):
             st.warning("Excluded pending review of an unresolved corporate action.")
         elif sym_pred.get("ca_last_ex_date"):
             st.caption(f"Price and volume history adjusted for share changes through {sym_pred['ca_last_ex_date']}.")
-        st.markdown(f"##### {sym_key} · Daily EOD & 20-day support ({session_dt})")
+        st.caption(f"Previous session · {session_dt}")
         e1, e2, e3, e4, e5 = st.columns(5)
 
         def _valid_metric(val: Any) -> float | None:
@@ -2526,11 +2518,7 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
             else None
         )
         e5.metric("20D support", f"₹{support_20d:,.2f}" if support_20d is not None else "—", support_delta)
-        st.caption(
-            f"Completed NSE session ({session_dt}) daily open, low, close, volume. "
-            "20D support is the rolling 20-session low (corporate-action adjusted when available)."
-        )
-        st.markdown(f"#### {sym_key} · 7-session price estimate")
+        st.markdown("##### 7-session price estimate")
         universe = res.get("universe")
         selected = (universe.loc[universe["symbol"].eq(sym_key)]
                     if isinstance(universe, pd.DataFrame) else pd.DataFrame())
@@ -2538,6 +2526,10 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
             st.info("Seven-session price estimate unavailable for this stock.")
         else:
             row = swing_prediction_table(selected, session_dt, amount).iloc[0]
+            if adaptive:
+                allocation = swing_stock_allocation(row.to_dict())
+                if allocation:
+                    st.caption(allocation)
             if row["price_band_status"] == "STALE_EOD":
                 st.warning(f"Stale EOD bands · {row['live_gap_pct']:+.2f}% gap vs {session_dt} close.")
             target = row["price_p50_7d"]
@@ -2553,13 +2545,10 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
                 c4.metric("P(net profit)", f"{row['prob_net_profit_7d_pct']:.1f}%")
                 st.caption(
                     f"Historical exit price range (P10–P90): ₹{row['price_p10_7d']:,.2f}–₹{row['price_p90_7d']:,.2f} · "
-                    f"Net downside P10: {row['net_p10_7d_pct']:+.2f}% · "
-                    f"{int(row['dates_7d'])} distinct historical dates."
+                    f"Net downside P10: {row['net_p10_7d_pct']:+.2f}%."
                 )
                 st.caption(
-                    "Next session open to the open seven trading sessions later. V3.1 determines relative rank; "
-                    "the price estimate uses actual comparable seven-session outcomes, not a trained 7D XGBoost model. "
-                    f"Dhan fees use ₹{amount:,.2f} per stock; slippage is excluded."
+                    f"Dhan fees included on ₹{amount:,.2f} per stock. Estimated exit after seven sessions; slippage excluded."
                 )
     elif sym_key:
         st.caption(f"No swing prediction for {sym_key} in the {session_dt} snapshot.")
@@ -3168,15 +3157,19 @@ if interface_mode == "Live Test":
     status_label = "NSE LIVE" if market_open else "MARKET CLOSED"
 
     live_polling_paused = bool(st.session_state.get("desk_live_polling_paused", False))
-    header_every = _live_refresh_every(30, market_open and not live_polling_paused)
+    morning_window = (SWING_ONLY_UI and now_ist.weekday() < 5 and now_ist.date() not in known_holidays
+                      and pd.Timestamp("08:00").time() <= now_ist.time() < pd.Timestamp("09:15").time())
+    header_every = _live_refresh_every(30, (market_open or morning_window) and not live_polling_paused)
 
     @st.fragment(run_every=header_every, key="desk_status_header")
     def _render_desk_status():
         # Recompute the clock inside the fragment so a 30-second tick updates
         # only the header, not the sidebar, watchlist, or workspace panels.
         live_now = pd.Timestamp.now(tz="Asia/Kolkata")
-        live_dot_cls = "status-dot-live" if market_open else "status-dot-closed"
-        live_label = "NSE LIVE" if market_open else "MARKET CLOSED"
+        live_market_open = (live_now.weekday() < 5 and live_now.date() not in known_holidays
+                            and pd.Timestamp("09:15").time() <= live_now.time() < pd.Timestamp("15:30").time())
+        live_dot_cls = "status-dot-live" if live_market_open else "status-dot-closed"
+        live_label = "NSE LIVE" if live_market_open else "MARKET CLOSED"
         if INTRADAY_UI_PAUSED:
             st.markdown(
                 f"""
@@ -3220,7 +3213,7 @@ if interface_mode == "Live Test":
             *([] if SWING_ONLY_UI else [
                 st.Page("pages/2_Delivery_Momentum_Basket.py", title="Momentum basket"),
             ]),
-            history,
+            *([] if SWING_ONLY_UI else [history]),
             paper,
         ]
         # Native top navigation moves into a sidebar on narrow screens.
@@ -3261,7 +3254,13 @@ if interface_mode == "Live Test":
     # 5-minute snapshot startup/reruns do zero HTTP watchlist network I/O unless
     # the user opens "Market overview" or no pinned roster is present.
     is_delivery_workspace = active_workspace == "Delivery · 7 sessions"
-    if active_workspace == "Market overview" or not pinned_roster:
+    if SWING_ONLY_UI and is_delivery_workspace:
+        watch_data = {"stocks": [], "sources": []}
+        try:
+            universe = _searchable_nse_universe()
+        except Exception:
+            universe = pd.DataFrame()
+    elif active_workspace == "Market overview" or not pinned_roster:
         watch_data = _today_stock_watchlist()
         try:
             universe = _searchable_nse_universe()
@@ -3303,7 +3302,18 @@ if interface_mode == "Live Test":
         if root and (is_delivery_workspace or not roster_set or root in roster_set) and root not in watch_symbols:
             watch_symbols.append(root)
     if is_delivery_workspace:
-        all_symbols = list(dict.fromkeys(watch_symbols + pinned_roster + list(company_by_symbol))) or watch_symbols
+        ranked_symbols = []
+        if SWING_ONLY_UI:
+            try:
+                published = _cached_swing_v3_1_universe(refresh_revision)
+                if published.get("status") == "READY":
+                    picks = published.get("top_picks")
+                    if isinstance(picks, pd.DataFrame) and "symbol" in picks:
+                        ranked_symbols = picks["symbol"].astype(str).tolist()
+                    ranked_symbols.extend((published.get("by_symbol") or {}).keys())
+            except Exception:
+                pass
+        all_symbols = list(dict.fromkeys(ranked_symbols + watch_symbols + pinned_roster + list(company_by_symbol))) or watch_symbols
     else:
         all_symbols = (
             list(dict.fromkeys(watch_symbols + pinned_roster))
@@ -3392,7 +3402,7 @@ if interface_mode == "Live Test":
             width="stretch",
         ) or "Stock Finder"
 
-    poll_active = bool(market_open and live_polling_on)
+    poll_active = bool((market_open or morning_window) and live_polling_on)
 
     if not INTRADAY_UI_PAUSED and workspace == "Stock Finder":
         from stock_finder import render_stock_finder
@@ -3432,9 +3442,10 @@ if interface_mode == "Live Test":
                 st.markdown("#### Active stock radar")
                 st.caption(f'{len(radar)} stocks with recent media coverage · Last 4 days')
                 if radar:
-                    buzz_chart = build_watchlist_buzz_chart(radar)
-                    if buzz_chart is not None:
-                        st.altair_chart(buzz_chart, width="stretch")
+                    if not SWING_ONLY_UI:
+                        buzz_chart = build_watchlist_buzz_chart(radar)
+                        if buzz_chart is not None:
+                            st.altair_chart(buzz_chart, width="stretch")
                     watch_rows = [
                         {"Stock": item["symbol"], "Company": company_by_symbol.get(item["symbol"], "—"),
                          "Publishers": int(item.get("source_count", 0)),
@@ -3673,11 +3684,11 @@ if interface_mode == "Live Test":
         @st.fragment(run_every=_live_refresh_every(300, poll_active), key="desk_delivery_7day")
         def _render_delivery_7day_panel():
             _render_swing_v3_1_panel(selected_root, refresh_revision)
-            if not selected_symbol:
+            if SWING_ONLY_UI or not selected_symbol:
                 return
 
             with st.expander("Legacy OHLC research audit (not used for live forecasts)", expanded=False):
-                st.caption("Independent rolling-origin research; does not affect the V3.1 rank or seven-session price estimate.")
+                st.caption("Independent rolling-origin research; does not affect the published swing rank or seven-session price estimate.")
                 if st.button("Run rolling-origin OHLC audit", key=f"run_rolling_ohlc_audit::{selected_root}"):
                     with st.spinner(f"Running rolling-origin audit for {selected_root}..."):
                         try:
