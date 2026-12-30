@@ -175,22 +175,58 @@ def parse_mto_bytes(
     return out
 
 
-def fetch_mto_delivery_day(
+def parse_full_bhavcopy_delivery_bytes(
+    payload: bytes,
     trade_date: date | datetime | pd.Timestamp,
     *,
-    session: requests.Session | None = None,
-    retries: int = 3,
-    timeout: int = 30,
-) -> tuple[pd.DataFrame, str, str]:
-    """Fetch one official NSE MTO archive.
+    archive_url: str | None = None,
+) -> pd.DataFrame:
+    """Parse the official NSE full bhavcopy's security delivery fields."""
+    try:
+        raw = pd.read_csv(io.BytesIO(payload), dtype=str, skipinitialspace=True)
+    except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError):
+        return pd.DataFrame()
+    raw.columns = raw.columns.str.strip().str.upper()
+    required = {"SYMBOL", "SERIES", "DATE1", "TTL_TRD_QNTY", "DELIV_QTY", "DELIV_PER"}
+    if not required.issubset(raw.columns) or raw.empty:
+        return pd.DataFrame()
 
-    Returns (frame, status, message). A 404 is reported as MISSING rather than
-    raising, because a canonical trading-date list can contain a date for which
-    NSE did not publish a separate MTO archive.
-    """
-    url = delivery_archive_url(trade_date)
-    s = session or requests.Session()
-    s.headers.update(HEADERS)
+    expected = pd.Timestamp(trade_date).normalize()
+    dates = pd.to_datetime(raw["DATE1"].str.strip(), format="%d-%b-%Y", errors="coerce").dt.normalize()
+    if not dates.eq(expected).all():
+        return pd.DataFrame()
+
+    out = pd.DataFrame({
+        "symbol": raw["SYMBOL"].str.strip().str.upper(),
+        "date": dates,
+        "series": raw["SERIES"].str.strip().str.upper(),
+        "traded_qty": pd.to_numeric(raw["TTL_TRD_QNTY"], errors="coerce"),
+        "delivery_qty": pd.to_numeric(raw["DELIV_QTY"], errors="coerce"),
+        "delivery_pct": pd.to_numeric(raw["DELIV_PER"], errors="coerce"),
+        "source": "NSE_OFFICIAL_FULL_BHAVCOPY_DELIVERY",
+        "archive_url": archive_url or "",
+    })
+    valid = (
+        out["symbol"].fillna("").ne("") & out["series"].fillna("").ne("")
+        & out["traded_qty"].gt(0) & out["delivery_qty"].ge(0)
+        & out["delivery_qty"].le(out["traded_qty"])
+        & out["delivery_pct"].between(0, 100)
+    )
+    return (out.loc[valid]
+            .drop_duplicates(["symbol", "date", "series"], keep="first")
+            .reset_index(drop=True))
+
+
+def _fetch_delivery_archive(
+    trade_date: date | datetime | pd.Timestamp,
+    *,
+    url: str,
+    parser,
+    s: requests.Session,
+    retries: int,
+    timeout: int,
+) -> tuple[pd.DataFrame, str, str]:
+    """Fetch and validate a single official NSE report."""
 
     last_error = ""
 
@@ -202,7 +238,7 @@ def fetch_mto_delivery_day(
             )
 
             if r.status_code == 200:
-                frame = parse_mto_bytes(
+                frame = parser(
                     r.content,
                     trade_date,
                     archive_url=url,
@@ -212,7 +248,7 @@ def fetch_mto_delivery_day(
                     return (
                         frame,
                         "EMPTY",
-                        "HTTP 200 but no record-type-20 delivery rows",
+                        "HTTP 200 but no valid delivery rows",
                     )
 
                 return (
@@ -263,6 +299,43 @@ def fetch_mto_delivery_day(
         "ERROR",
         last_error or "unknown fetch error",
     )
+
+
+
+def fetch_mto_delivery_day(
+    trade_date: date | datetime | pd.Timestamp,
+    *,
+    session: requests.Session | None = None,
+    retries: int = 3,
+    timeout: int = 30,
+) -> tuple[pd.DataFrame, str, str]:
+    """Use NSE MTO first; fall back to the official full security bhavcopy."""
+    s = session or requests.Session()
+    s.headers.update(HEADERS)
+    primary = _fetch_delivery_archive(
+        trade_date, url=delivery_archive_url(trade_date), parser=parse_mto_bytes,
+        s=s, retries=retries, timeout=timeout,
+    )
+    if primary[1] == "OK":
+        return primary
+
+    d = pd.Timestamp(trade_date).date()
+    full_url = (
+        "https://nsearchives.nseindia.com/products/content/"
+        f"sec_bhavdata_full_{d:%d%m%Y}.csv"
+    )
+    fallback = _fetch_delivery_archive(
+        trade_date, url=full_url, parser=parse_full_bhavcopy_delivery_bytes,
+        s=s, retries=retries, timeout=timeout,
+    )
+    if fallback[1] == "OK":
+        return fallback[0], "OK", f"{fallback[2]}; source=official full bhavcopy"
+    message = f"MTO {primary[1]}: {primary[2]}; full bhavcopy {fallback[1]}: {fallback[2]}"
+    if "ERROR" in (primary[1], fallback[1]):
+        return pd.DataFrame(), "ERROR", message
+    if "EMPTY" in (primary[1], fallback[1]):
+        return pd.DataFrame(), "EMPTY", message
+    return pd.DataFrame(), "MISSING", message
 
 
 def _parquet_columns(root: Path) -> set[str]:

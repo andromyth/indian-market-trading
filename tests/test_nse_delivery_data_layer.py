@@ -7,6 +7,7 @@ from nse_delivery_data_layer import (
     fetch_mto_delivery_day,
     load_delivery_history,
     parse_mto_bytes,
+    parse_full_bhavcopy_delivery_bytes,
 )
 
 
@@ -114,8 +115,30 @@ def test_delivery_fetch_exhausted_redirect_retries_and_unrelated_error(monkeypat
     )
     assert out.empty and status == "ERROR"
     assert "decode_content" in message
-    assert session.get.call_count == 2
+    assert session.get.call_count == 4
 
     session.get.side_effect = RuntimeError("unrelated programming error")
     with pytest.raises(RuntimeError, match="unrelated programming error"):
         fetch_mto_delivery_day("2026-12-29", session=session, retries=2)
+
+
+def test_official_full_bhavcopy_fallback_checks_session(monkeypatch):
+    monkeypatch.setattr("nse_delivery_data_layer.time.sleep", lambda _: None)
+    payload = (
+        b"SYMBOL, SERIES, DATE1, TTL_TRD_QNTY, DELIV_QTY, DELIV_PER\n"
+        b"RELIANCE, EQ, 29-Dec-2026, 1000, 600, 60.00\n"
+        b"BAD, EQ, 29-Dec-2026, 1000, 1300, 130.00\n"
+    )
+    session = Mock()
+    session.get.side_effect = [
+        Mock(status_code=404),
+        Mock(status_code=200, content=payload),
+    ]
+    out, status, message = fetch_mto_delivery_day("2026-12-29", session=session, retries=1)
+    assert status == "OK"
+    assert out["symbol"].tolist() == ["RELIANCE"]
+    assert out["delivery_pct"].tolist() == [60.0]
+    assert out["source"].tolist() == ["NSE_OFFICIAL_FULL_BHAVCOPY_DELIVERY"]
+    assert "sec_bhavdata_full_29122026.csv" in session.get.call_args.args[0]
+    assert parse_full_bhavcopy_delivery_bytes(payload, "2026-12-28").empty
+    assert parse_full_bhavcopy_delivery_bytes(b"<html>Access Denied</html>", "2026-12-29").empty
