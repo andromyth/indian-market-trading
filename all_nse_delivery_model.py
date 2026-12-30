@@ -2583,11 +2583,12 @@ def predict_swing_v3_universe(
             except Exception:
                 scored = pd.DataFrame()
 
-        if published_only and (scored.empty or manifest.get("publication_status") != "OPEN_VERIFIED"
+        publication_status = manifest.get("publication_status")
+        if published_only and (scored.empty or publication_status not in {"PRELIMINARY", "OPEN_VERIFIED"}
                                or not manifest.get("news_checked_at_utc") or not manifest.get("universe_sha256")
                                or manifest.get("entry_session_date") != entry.isoformat()
                                or entry != now.date()):
-            return {"status": "UNAVAILABLE", "reason": "Awaiting news collection and verified session opens"}
+            return {"status": "UNAVAILABLE", "reason": "Awaiting today’s news-cleared preliminary predictions"}
         if scored.empty:
             b5, b10, manifest = _load_swing_v3_models()
             recent_pit, latest_iso = _recent_drive_pit_snapshots(expected, n_days=60)
@@ -2604,14 +2605,14 @@ def predict_swing_v3_universe(
             return {"status": "UNAVAILABLE", "reason": "no_tradable_pit_rows"}
 
         if published_only:
-            # A published list is frozen to its verified decision and cannot be
-            # replaced in Streamlit by an unchecked quote or stale news archive.
+            # Keep the published decision frozen, including the pending-open preliminary phase.
             cutoff = pd.Timestamp(manifest["decision_timestamp"])
-            if cutoff > now or cutoff.tz_convert("Asia/Kolkata").date() != entry:
-                return {"status": "UNAVAILABLE", "reason": "Invalid verified decision timestamp"}
+            if (cutoff.tz is None or cutoff > now or cutoff.tz_convert("Asia/Kolkata").date() != entry
+                    or (cutoff.tz_convert("Asia/Kolkata").time() < time(9, 15)) != (publication_status == "PRELIMINARY")):
+                return {"status": "UNAVAILABLE", "reason": "Invalid publication decision timestamp"}
             top_n = min(top_n, int(manifest["top_n"]))
             scored = _rank_swing_predictions(scored, require_delivery_pct=require_delivery_pct,
-                                             require_actual_open=True)
+                                             require_actual_open=publication_status == "OPEN_VERIFIED")
         else:
             if pit_news is None:
                 pit_news = _swing_news()
@@ -2654,7 +2655,7 @@ def predict_swing_v3_universe(
             if require_actual_open:
                 cutoff = pd.Timestamp.now(tz="Asia/Kolkata")
         suppressed = (scored.gap_guard_status.str.startswith("BLOCKED_") | scored.news_guard_status.eq(VETO))
-        if require_actual_open or published_only:
+        if require_actual_open or (published_only and publication_status == "OPEN_VERIFIED"):
             suppressed |= scored.gap_guard_status.eq("NO_LIVE_QUOTE")
         for flag in ("is_lower_circuit", "is_upper_circuit"):
             if flag in scored:
@@ -2671,6 +2672,7 @@ def predict_swing_v3_universe(
             "universe_count": len(scored),
             "eligible_count": eligible_count,
             "selection_version": SWING_SELECTION_VERSION,
+            "publication_status": publication_status,
             "outlook_status": manifest.get("outlook_status", "UNAVAILABLE"),
             "dhan_entry_inr": manifest.get("dhan_entry_inr"),
             "universe": scored,
