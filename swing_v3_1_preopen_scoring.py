@@ -117,6 +117,7 @@ def run_preopen_scoring(
     trade_inr: float = DEFAULT_TRADE_INR,
     news_dir: Path | None = None,
     preliminary: bool = False,
+    open_wait_seconds: int = 0,
 ) -> dict:
     if not math.isfinite(trade_inr) or trade_inr < 1:
         raise ValueError("Trade value must be at least one rupee")
@@ -133,6 +134,7 @@ def run_preopen_scoring(
         max_gap_down_pct=max_gap_down_pct, max_gap_up_pct=max_gap_up_pct,
         require_actual_open=news_dir is not None and not preliminary, pit_news=pit_news,
         live_quotes={} if preliminary else None,
+        open_wait_seconds=open_wait_seconds if not preliminary else 0,
     )
     if res.get("status") != "READY":
         raise RuntimeError(f"v3.1 pre-open scoring failed: {res.get('reason', 'unknown')}")
@@ -236,12 +238,14 @@ def main() -> int:
     parser.add_argument("--max-gap-up-pct", type=float, default=6.)
     parser.add_argument("--news-dir", type=Path, help="Fresh local PIT collector artifact directory (required for upload)")
     parser.add_argument("--phase", choices=("preliminary", "open-verified"), default="open-verified")
+    parser.add_argument("--open-wait-seconds", type=int, default=0,
+                        help="Maximum same-run retry wait for actual opening prices")
     parser.add_argument("--no-upload", action="store_true", help="Skip Google Drive upload (dry run)")
     args = parser.parse_args()
     ref = date.fromisoformat(args.as_of_date.strip()) if args.as_of_date.strip() else None
     run_preopen_scoring(as_of_date=ref, top_n=args.top_n, upload=not args.no_upload, trade_inr=args.trade_inr,
                         max_gap_down_pct=args.max_gap_down_pct, max_gap_up_pct=args.max_gap_up_pct, news_dir=args.news_dir,
-                        preliminary=args.phase == "preliminary")
+                        preliminary=args.phase == "preliminary", open_wait_seconds=args.open_wait_seconds)
     return 0
 
 

@@ -2,11 +2,11 @@ name: NSE Delivery Swing v3.1 Pre-Market and Open-Verified Scoring
 
 on:
   schedule:
-    # 08:45 IST: fresh-news preliminary ranking, targeting publication by 09:00.
+    # 08:45 IST: one run collects fresh news, scores v3.1, and publishes the preliminary Top 20.
+    # Publication follows successful scoring immediately; no separate 09:00 trigger.
     - cron: "15 3 * * 1-5"
-    # 09:20 and 09:35 IST: verify actual opens; second attempt handles delayed quotes.
-    - cron: "50 3 * * 1-5"
-    - cron: "5 4 * * 1-5"
+    # 09:17 IST: verify actual opens, polling within this run until quotes arrive.
+    - cron: "47 3 * * 1-5"
   workflow_dispatch:
     inputs:
       as_of_date:
@@ -29,7 +29,7 @@ concurrency:
 jobs:
   swing-v3-1-preopen:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
     env:
       INDIAN_MARKET_RESEARCH_ROOT: ${{ github.workspace }}/.market_data
       GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
@@ -104,6 +104,7 @@ jobs:
           python -u swing_v3_1_preopen_scoring.py \
             --as-of-date "${{ steps.session.outputs.as_of_date }}" \
             --phase "${{ steps.session.outputs.phase }}" \
+            --open-wait-seconds 1080 \
             --news-dir /tmp/swing_verified_news/processed/live_news \
             --trade-inr "$DHAN_TRADE_INR" \
             --top-n "${{ inputs.top_n || '20' }}"

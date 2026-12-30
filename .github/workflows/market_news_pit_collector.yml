@@ -9,10 +9,10 @@ on:
       - "market_watchlist.py"
       - "delivery_training_universe.py"
   workflow_dispatch:
-  # GitHub cron uses UTC. First overnight-news refresh at 08:30 IST, then hourly from 09:30.
-  # Scheduled runs use the market-window guard; manual dispatch allows catch-up.
+  # Overnight news is collected inside the 08:45 IST swing scoring workflow.
+  # Standalone scheduled news refreshes begin at 09:30 IST (cron uses UTC).
+  # Manual dispatch and source-change pushes still allow catch-up.
   schedule:
-    - cron: "0 3 * * 1-5"
     - cron: "0 4-9 * * 1-5"
     - cron: "0 10 * * 1-5"
 
