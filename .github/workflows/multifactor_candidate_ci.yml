@@ -194,6 +194,7 @@ jobs:
           tests/test_all_universe_minute_audit.py
           tests/test_intraday_bundle_cache.py
           tests/test_nse_eod_archive_presence.py
+          tests/test_nse_delivery_data_layer.py
           tests/test_nse_eod_archive_audit.py
           tests/test_nse_index_daily_snapshot_fallback.py
           tests/test_market_session_guard.py
