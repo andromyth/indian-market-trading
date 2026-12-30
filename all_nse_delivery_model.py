@@ -2142,6 +2142,7 @@ def _score_swing_v3_frame(
     b10: dict[str, Any],
     *,
     corporate_actions: pd.DataFrame | None = None,
+    selection: dict | None = None,
 ) -> tuple[pd.DataFrame, str | None]:
     """Score the latest session in a multi-day PIT frame using v3.1 5D & 10D bundles."""
     from delivery_swing_engine import SIGMA_DAILY_FLOOR, augment_swing_features
@@ -2153,6 +2154,8 @@ def _score_swing_v3_frame(
     if corporate_actions is not None:
         from nse_corporate_actions_layer import adjust_swing_history
         recent_pit = adjust_swing_history(recent_pit, corporate_actions)
+        if selection is not None:
+            selection["panel"] = recent_pit
         # Warm up the 48-day return and 50-day moving average before
         # retaining the deployed model's 30-session EMA window.
         recent_dates = pd.to_datetime(recent_pit["date"]).dt.normalize()
@@ -2225,7 +2228,7 @@ def _score_swing_v3_frame(
 
 
 def score_swing_v3_snapshot(
-    expected: date,
+    expected: date, *, selection: dict | None = None,
 ) -> tuple[pd.DataFrame, str, dict[str, Any], dict[int, list[str]]]:
     """Rebuild and score the exact EOD session using the locked production pair.
 
@@ -2244,7 +2247,8 @@ def score_swing_v3_snapshot(
     actions = fetch_all_nse_corporate_actions(start=dates.min().date(), end=expected)
     if actions.empty:
         raise RuntimeError("Empty NSE corporate actions response")
-    scored, scored_date = _score_swing_v3_frame(recent_pit, b5, b10, corporate_actions=actions)
+    options = {"selection": selection} if selection is not None else {}
+    scored, scored_date = _score_swing_v3_frame(recent_pit, b5, b10, corporate_actions=actions, **options)
     if scored.empty or scored_date != expected.isoformat():
         raise RuntimeError(f"No scored swing rows for target session {expected}")
     return scored, scored_date, manifest, {5: list(b5["features"]), 10: list(b10["features"])}
@@ -2575,10 +2579,11 @@ def _load_precomputed_swing_v3_universe() -> tuple[pd.DataFrame, dict[str, Any]]
 def _verify_swing_session_opens(
     scored: pd.DataFrame, live_quotes: dict | None, now: pd.Timestamp, *,
     top_n: int, require_delivery_pct: bool, max_gap_down_pct: float,
-    max_gap_up_pct: float, open_wait_seconds: int = 0,
+    max_gap_up_pct: float, open_wait_seconds: int = 0, selection: dict | None = None,
 ) -> pd.DataFrame:
     """Poll only missing current-session opens, retaining already verified quotes."""
     import time as clock
+    import swing_v3_1_i as adaptive
 
     quotes = dict(live_quotes or {})
     session = now.date()
@@ -2588,21 +2593,34 @@ def _verify_swing_session_opens(
                                            max_gap_up_pct=max_gap_up_pct, require_actual_open=True)
         candidates = _rank_swing_predictions(guarded, require_delivery_pct=require_delivery_pct)
         candidates = candidates.loc[candidates.eligible_rank.notna() & candidates.news_guard_status.eq("PASS")]
-        pending = []
-        verified = 0
-        for row in candidates.itertuples():
-            if row.gap_guard_status == "PASS":
-                verified += 1
-            elif row.gap_guard_status == "NO_LIVE_QUOTE":
-                pending.append(row.symbol)
-            if verified >= top_n + 10 or len(pending) >= 60:
-                break
+        if selection is not None:
+            pool = adaptive.quote_pool(candidates, selection)
+            missing = set(candidates.loc[candidates.gap_guard_status.eq("NO_LIVE_QUOTE"), "symbol"])
+            pending = [name for name in pool if name in missing]
+            # If the first pool is exhausted, look beyond it for verified replacements.
+            if not pending and missing:
+                known = candidates.loc[candidates.gap_guard_status.eq("PASS")]
+                if len(adaptive.baskets(known, selection)[selection["decision"]["component"]]) < top_n:
+                    pending = candidates.loc[candidates.symbol.isin(missing), "symbol"].head(60).tolist()
+        else:
+            pending = []
+            verified = 0
+            for row in candidates.itertuples():
+                if row.gap_guard_status == "PASS":
+                    verified += 1
+                elif row.gap_guard_status == "NO_LIVE_QUOTE":
+                    pending.append(row.symbol)
+                if verified >= top_n + 10 or len(pending) >= 60:
+                    break
         quotes.update(_yahoo_session_opens(pending, now))
         guarded = apply_morning_gap_guard(scored, quotes, max_gap_down_pct=max_gap_down_pct,
                                            max_gap_up_pct=max_gap_up_pct, require_actual_open=True)
         ranked = _rank_swing_predictions(guarded, require_delivery_pct=require_delivery_pct,
                                          require_actual_open=True)
         ready = int(ranked.eligible_rank.notna().sum())
+        if selection is not None:
+            pair = adaptive.baskets(ranked, selection)
+            ready = len(pair[selection["decision"]["component"]])
         if ready >= top_n:
             return ranked
         remaining = deadline - clock.monotonic()
@@ -2638,6 +2656,7 @@ def predict_swing_v3_universe(
     open_wait_seconds: int = 0,
 ) -> dict[str, Any]:
     """Return all swing forecasts and the highest-ranked eligible predictions."""
+    import swing_v3_1_i as adaptive
     from market_session_guard import latest_completed_nse_session
     from nse_trading_calendar import previous_trading_day, next_trading_day
 
@@ -2647,6 +2666,8 @@ def predict_swing_v3_universe(
     )
     if top_n < 1:
         return {"status": "UNAVAILABLE", "reason": "top_n must be positive"}
+    if expected.isoformat() >= adaptive.FIRST_SIGNAL:
+        top_n = min(top_n, 20)
     now = pd.Timestamp.now(tz="Asia/Kolkata")
     entry = next_trading_day(expected)
     cutoff = min(now, pd.Timestamp.combine(entry, time(9, 15)).tz_localize("Asia/Kolkata"))
@@ -2661,6 +2682,8 @@ def predict_swing_v3_universe(
         scored_date = None
         manifest: dict[str, Any] = {}
 
+        selection = None
+        state = {}
         if prefer_precomputed:
             try:
                 cached = None if published_only else _SWING_V3_UNIVERSE_CACHE.get(cache_key)
@@ -2668,7 +2691,7 @@ def predict_swing_v3_universe(
                 if (not pre_df.empty and status_meta.get("status") == "READY"
                         and status_meta.get("session_date") == expected.isoformat()
                         and status_meta.get("version") == SWING_DEFAULT_MODEL_VERSION
-                        and status_meta.get("selection_version") in (SWING_SELECTION_VERSION, "v4-eligible-actions-1")
+                        and status_meta.get("selection_version") in (SWING_SELECTION_VERSION, adaptive.VERSION, "v4-eligible-actions-1")
                         and not {"raw_blend_score", "target_exposure_pct", "market_breadth_pct"}.intersection(status_meta)
                         and "raw_blend_score" not in pre_df.columns
                         and (entry < now.date() or {"is_lower_circuit", "is_upper_circuit"}.issubset(pre_df))
@@ -2689,7 +2712,21 @@ def predict_swing_v3_universe(
                                or entry != now.date()):
             return {"status": "UNAVAILABLE", "reason": "Awaiting today’s news-cleared preliminary predictions"}
         if scored.empty:
-            scored, scored_date, manifest, _ = score_swing_v3_snapshot(expected)
+            if expected.isoformat() >= adaptive.FIRST_SIGNAL:
+                selection = {}
+                scored, scored_date, manifest, _ = score_swing_v3_snapshot(expected, selection=selection)
+                path = CACHE_ROOT / "swing_v3_1_gpu" / adaptive.STATE
+                path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    _drive_download(f"{SWING_V3_1_DRIVE_DIR}/{adaptive.STATE}", path)
+                    state = json.loads(path.read_text())
+                except FileNotFoundError:
+                    print("Bootstrapping V3.1-I from dated research history")
+                if any(k > scored_date for k in state):
+                    raise ValueError("Refusing to overwrite newer V3.1-I history")
+                selection = adaptive.prepare(selection.pop("panel"), scored, scored_date, state)
+            else:
+                scored, scored_date, manifest, _ = score_swing_v3_snapshot(expected)
         if scored.empty:
             return {"status": "UNAVAILABLE", "reason": "no_tradable_pit_rows"}
 
@@ -2724,20 +2761,37 @@ def predict_swing_v3_universe(
                 scored = _verify_swing_session_opens(
                     scored, live_quotes, now, top_n=top_n, require_delivery_pct=require_delivery_pct,
                     max_gap_down_pct=max_gap_down_pct, max_gap_up_pct=max_gap_up_pct,
-                    open_wait_seconds=open_wait_seconds,
+                    open_wait_seconds=open_wait_seconds, selection=selection,
                 )
                 cutoff = pd.Timestamp.now(tz="Asia/Kolkata")
             else:
                 scored = apply_morning_gap_guard(scored, live_quotes, max_gap_down_pct=max_gap_down_pct,
                                                  max_gap_up_pct=max_gap_up_pct, require_actual_open=False)
                 scored = _rank_swing_predictions(scored, require_delivery_pct=require_delivery_pct)
+        decision = manifest.get("adaptive_decision")
+        version = SWING_SELECTION_VERSION
+        if selection is not None:
+            decision = selection["decision"]
+            version = adaptive.VERSION
+            pair = adaptive.baskets(scored, selection)
+            scored = adaptive.publish_order(scored, selection, pair)
+            if require_actual_open:
+                complete = all(len(v) == 20 for v in pair.values())
+                state[scored_date] = dict(entry=entry.isoformat(), x=selection["x"], choice=decision["choice"],
+                                          baskets=pair if complete else {})
+                decision["both_complete"] = complete
+        elif manifest.get("selection_version") == adaptive.VERSION:
+            if not decision or not set(adaptive.COLUMNS).issubset(scored):
+                raise ValueError("Missing V3.1-I publication fields")
+            version = adaptive.VERSION
+            scored = adaptive.restore_order(scored)
         suppressed = (scored.gap_guard_status.str.startswith("BLOCKED_") | scored.news_guard_status.eq(VETO))
         if require_actual_open or (published_only and publication_status == "OPEN_VERIFIED"):
             suppressed |= scored.gap_guard_status.eq("NO_LIVE_QUOTE")
         for flag in ("is_lower_circuit", "is_upper_circuit"):
             if flag in scored:
                 suppressed |= scored[flag].eq(True)
-        top_df = scored.loc[scored["eligible_rank"].notna()].head(top_n).copy()
+        top_df = scored.loc[scored["eligible_rank"].le(top_n)].copy()
         eligible_count = int(scored["eligible_rank"].notna().sum())
         tradable_count = int(scored["is_tradable_swing"].sum()) if "is_tradable_swing" in scored else eligible_count
         out = {
@@ -2748,7 +2802,9 @@ def predict_swing_v3_universe(
             "tradable_count": tradable_count,
             "universe_count": len(scored),
             "eligible_count": eligible_count,
-            "selection_version": SWING_SELECTION_VERSION,
+            "selection_version": version,
+            "adaptive_decision": decision,
+            "adaptive_state": state if selection is not None and require_actual_open else None,
             "publication_status": publication_status,
             "outlook_status": manifest.get("outlook_status", "UNAVAILABLE"),
             "dhan_entry_inr": manifest.get("dhan_entry_inr"),

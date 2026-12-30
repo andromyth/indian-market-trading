@@ -4,8 +4,9 @@
 Runs before the NSE open for a preliminary list, then after the open for verification:
 1. Loads the saved v3.1 5D & 10D dual-head XGBoost bundles from Google Drive.
 2. Adjusts up to 60 sessions for NSE actions, then scores the latest 30 sessions.
-3. Estimates absolute 5D, 7D and 10D outcomes independently from the cash and corporate action archives.
-4. Publishes LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet, LIVE_TOP20_SWING_PICKS_LATEST.csv,
+3. V3.1-I selects a sector-capped basket from the news- and phase-cleared universe.
+4. Estimates absolute 5D, 7D and 10D outcomes independently from the cash and corporate action archives.
+5. Publishes LIVE_SWING_V3_1_UNIVERSE_LATEST.parquet, LIVE_TOP20_SWING_PICKS_LATEST.csv,
    dated LIVE_TOP20_SWING_PICKS_<session_date>.csv, and LIVE_SWING_V3_1_STATUS.json
    to Google Drive so Streamlit renders the pre-open rankings.
 """
@@ -28,6 +29,7 @@ from all_nse_delivery_model import (
     score_swing_v3_snapshot,
 )
 from persistent_store import GoogleDriveStore
+import swing_v3_1_i as adaptive
 from swing_absolute_forecast import (
     DEFAULT_TRADE_INR, HORIZONS, MODEL_VERSION, attach_outlooks, forecast_columns, load_outlook_history,
 )
@@ -42,7 +44,7 @@ GUARD_COLUMNS = [
 ]
 
 UNIVERSE_COLUMNS = [
-    *GUARD_COLUMNS,
+    *GUARD_COLUMNS, *adaptive.COLUMNS,
     "rank",
     "eligible_rank",
     "ca_last_ex_date",
@@ -77,7 +79,7 @@ def swing_prediction_table(top_picks: pd.DataFrame, session_date: str,
                            trade_inr: float = DEFAULT_TRADE_INR) -> pd.DataFrame:
     """Use the same rank and units in Streamlit and the published CSV."""
     table = top_picks.reindex(columns=[
-        "eligible_rank", "symbol", "blend_score", "open", "low", "close", "volume", "support_price_20d", *GUARD_COLUMNS,
+        "eligible_rank", "symbol", "blend_score", "open", "low", "close", "volume", "support_price_20d", *GUARD_COLUMNS, *adaptive.COLUMNS,
         "prob_up_5d", "pred_ret_5d_pct", "prob_up_10d", "pred_ret_10d_pct",
         "sigma_daily_pct", "delivery_pct", "ca_last_ex_date", "fno_available",
     ]).copy()
@@ -132,6 +134,8 @@ def run_preopen_scoring(
         raise RuntimeError("Official publication requires verified local PIT news")
     pit_news, news_checked = (load_verified_news(news_dir, ref_date, pd.Timestamp.now(tz="Asia/Kolkata"), preliminary=preliminary)
                               if news_dir is not None else (None, None))
+    if not 1 <= top_n <= 20:
+        raise ValueError("V3.1-I supports 1 to 20 published names")
     res = predict_swing_v3_universe(
         as_of_date=ref_date,
         top_n=top_n,
@@ -157,7 +161,7 @@ def run_preopen_scoring(
 
     outlook_status = "UNAVAILABLE"
     if not universe.empty:
-        # A failed history fetch must not suppress the separate v4 ranking.
+        # Absolute price estimates are independent of selection.
         try:
             session = date.fromisoformat(session_date)
             history = load_outlook_history(GoogleDriveStore(), session)
@@ -197,6 +201,7 @@ def run_preopen_scoring(
         "decision_timestamp": res.get("decision_timestamp"),
         "gap_down_pct": max_gap_down_pct, "gap_up_pct": max_gap_up_pct,
         "selection_version": res["selection_version"],
+        "adaptive_decision": res.get("adaptive_decision"),
         "universe_count": len(universe),
         "eligible_count": res["eligible_count"],
         "version": res.get("version", "v3.1_xgb_gpu"),
@@ -225,6 +230,10 @@ def run_preopen_scoring(
             (top_dated_path, f"{SWING_V3_1_DRIVE_DIR}/{top_dated_path.name}", "text/csv"),
             (status_path, f"{SWING_V3_1_DRIVE_DIR}/{status_path.name}", "application/json"),
         ]
+        if publication_status == "OPEN_VERIFIED" and res.get("adaptive_state") is not None:
+            state_path = output_dir / adaptive.STATE
+            state_path.write_text(json.dumps(res["adaptive_state"], allow_nan=False))
+            uploads.insert(-1, (state_path, f"{SWING_V3_1_DRIVE_DIR}/{adaptive.STATE}", "application/json"))
         for local_p, remote_p, mime in uploads:
             result = store.upload_or_update(local_p, remote_p, mime_type=mime)
             if str(result.get("status", "")).upper() != "OK":

@@ -2161,7 +2161,7 @@ def _cached_beta_status() -> dict:
 
 @st.cache_data(ttl=60, show_spinner=False)
 def _cached_swing_v3_1_universe(refresh_rev: int, require_delivery_pct: bool = True) -> dict[str, Any]:
-    """Cache portfolio-independent v4 swing rankings and per-symbol predictions."""
+    """Cache published swing rankings and per-symbol predictions."""
     _ = refresh_rev
     from all_nse_delivery_model import predict_swing_v3_universe
     return predict_swing_v3_universe(as_of_date=pd.Timestamp.now(tz="Asia/Kolkata").date(),
@@ -2327,6 +2327,11 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
         f"{publication_label} · Decision {res.get('decision_timestamp', '—')} · Data through {session_dt} · {eligible_n:,} eligible stocks · "
         f"{res.get('version', 'v3.1_xgb_gpu')} / {res.get('selection_version', 'v4-predictions-1')}"
     )
+    decision = res.get("adaptive_decision")
+    if decision:
+        component = "G · Defensive" if decision["component"] == "G" else "H · Diversified"
+        st.caption(f"{component} · {decision['breadth_pct']:.1f}% above the 20-session average "
+                   f"· {decision['reason']} · {decision['completed']} completed comparisons")
     amount = st.session_state.get("swing_entry_value") or res.get("dhan_entry_inr") or DEFAULT_TRADE_INR
     top_df = res.get("top_picks")
     # Each field has a data key, display label and format shared by the row and its details.
@@ -2375,6 +2380,8 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
             st.session_state["swing_entry_value"] = amount
         else:
             st.info("Absolute estimates unavailable. The next successful pre-open history update will refresh them.")
+        if decision:
+            checks.extend([("i_sector", "Sector", "{}"), ("i_weight_pct", "Model weight", "{:.2f}%")])
         table = swing_prediction_table(top_df, session_dt, amount)
         for horizon in _SWING_RANK_SESSIONS:
             try:
@@ -2439,7 +2446,11 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
                      "the rank that many trading sessions ago. "
                      "↑ 3 means up three places, ↓ 3 means down three, → 0 means unchanged. "
                      "NEW means absent from that day's Top 20. A dash means no usable archive.")
-            st.write("The v4 rank uses 60% of the five-session score and 40% of the ten-session score.")
+            st.write("The base score uses 60% of the five-session score and 40% of the ten-session score.")
+            if decision:
+                st.write("V3.1-I ranks up to four stocks per sector. G favors lower downside risk. "
+                         "H limits shared downside and caps weights at 8% per stock and 15% per sector. "
+                         "Below 40% market breadth the list uses G. Weights leave any remainder in cash.")
             sort_fields = {"Rank": "eligible_rank", "Symbol": "symbol"}
             sort_fields.update({label: key for pair in pairs for key, label, _ in pair})
             sort_fields.update({label: key for key, label, _ in details})
@@ -2465,7 +2476,7 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
                     "Each estimate uses 1,000 completed stock windows from the prior three years, "
                     "matched on volatility, turnover and recent momentum across NSE equities. "
                     "Windows overlap. These frequencies can overstate future profit chances, "
-                    "especially over ten sessions. They do not determine v4 rank."
+                    "especially over ten sessions. They do not determine the published rank."
                 )
                 st.write(
                     "[Dhan NSE equity delivery rates](https://dhan.co/pricing/) as of 28 Dec 2026. "
