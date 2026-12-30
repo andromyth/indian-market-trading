@@ -2164,6 +2164,23 @@ def _score_swing_v3_frame(
     if pd.isna(latest_dt):
         return pd.DataFrame(), None
 
+    # Compute 20-session rolling low support on corporate-action-adjusted lows
+    # when available, keeping the locked 64-feature model inputs unchanged.
+    low_src = pd.to_numeric(aug["low"], errors="coerce") if "low" in aug.columns else pd.Series(np.nan, index=aug.index, dtype=float)
+    if "adj_low" in aug.columns:
+        low_src = pd.to_numeric(aug["adj_low"], errors="coerce").combine_first(low_src)
+    aug["_support_low_src"] = low_src.where(np.isfinite(low_src) & low_src.gt(0))
+    if "symbol" in aug.columns:
+        aug = aug.sort_values(["symbol", "_dt"], kind="stable")
+        support_20d = aug.groupby(aug["symbol"].astype(str).str.strip().str.upper(), sort=False)["_support_low_src"].transform(
+            lambda s: s.rolling(20, min_periods=20).min()
+        )
+    else:
+        aug = aug.sort_values("_dt", kind="stable")
+        support_20d = aug["_support_low_src"].rolling(20, min_periods=20).min()
+    aug["support_price_20d"] = np.round(support_20d, 2)
+    aug = aug.drop(columns=["_support_low_src"])
+
     today = aug[aug["_dt"] == latest_dt].copy().reset_index(drop=True)
     if today.empty:
         return pd.DataFrame(), str(latest_dt.date())
@@ -2189,6 +2206,13 @@ def _score_swing_v3_frame(
     if corporate_actions is not None and "ca_review" not in today:
         # A successful feed with no matching events leaves the input unchanged.
         today["ca_review"] = False
+    if "ca_review" in today:
+        today.loc[today["ca_review"].fillna(False).astype(bool), "support_price_20d"] = np.nan
+    for col in ("open", "low", "close", "volume"):
+        if col in today.columns:
+            vals = pd.to_numeric(today[col], errors="coerce")
+            valid = np.isfinite(vals) & (vals.ge(0) if col == "volume" else vals.gt(0))
+            today[col] = vals.where(valid)
     today["prob_up_5d"] = np.round(p5, 4)
     today["pred_ret_5d_pct"] = np.round(r5 * 100.0, 2)
     today["score_5d"] = 0.5 * logit(p5) + 0.5 * np.clip(z5, -4.0, 4.0)
@@ -2745,6 +2769,15 @@ def predict_swing_v3_universe(
                     "ca_review": bool(row.get("ca_review", False)),
                     "tradable_count": tradable_count,
                     "blend_score": float(row["blend_score"]),
+                    "open": float(row["open"]) if pd.notna(row.get("open")) and np.isfinite(float(row["open"])) else None,
+                    "low": float(row["low"]) if pd.notna(row.get("low")) and np.isfinite(float(row["low"])) else None,
+                    "close": float(row["close"]) if pd.notna(row.get("close")) and np.isfinite(float(row["close"])) else None,
+                    "volume": float(row["volume"]) if pd.notna(row.get("volume")) and np.isfinite(float(row["volume"])) else None,
+                    "support_price_20d": (
+                        float(row["support_price_20d"])
+                        if pd.notna(row.get("support_price_20d")) and np.isfinite(float(row["support_price_20d"]))
+                        else None
+                    ),
                     "prob_up_5d": float(row["prob_up_5d"]),
                     "pred_ret_5d_pct": float(row["pred_ret_5d_pct"]),
                     "prob_up_10d": float(row["prob_up_10d"]),

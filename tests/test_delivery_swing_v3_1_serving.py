@@ -681,3 +681,137 @@ def test_production_rebuild_targets_v31_and_preserves_morning_publication():
     assert 'swing_v3_1_preopen_scoring.py --rebuild-snapshot-date "$TARGET_DATE"' in manual
     assert "group: nse-delivery-production-cycle" in manual
 
+
+def test_score_swing_v3_frame_adds_20d_support_and_daily_olcv(monkeypatch):
+    from datetime import date
+    from swing_v3_1_preopen_scoring import UNIVERSE_COLUMNS, swing_prediction_table
+
+    panel = _synthetic_pit_panel(n_symbols=2, n_days=25, seed=7)
+    # Force an older low outside the 20-day window and a known low inside it.
+    sym0 = panel["symbol"].eq("SYM0")
+    sym0_idx = panel.index[sym0].tolist()
+    panel.loc[sym0_idx[0], "low"] = 10.0
+    panel.loc[sym0_idx[-10], "low"] = 55.25
+    panel.loc[sym0_idx[-1], ["open", "low", "close", "volume"]] = [120.5, 118.25, 121.75, 345678.0]
+    # Use adj_low when available (simulating corporate-action adjusted lows).
+    panel["adj_low"] = panel["low"]
+    panel.loc[sym0_idx[-5], "adj_low"] = 52.10
+    # Give SYM1 fewer than 20 sessions so its 20D support stays NaN.
+    sym1_drop = panel.index[panel["symbol"].eq("SYM1")][:-10]
+    panel = panel.drop(index=sym1_drop).reset_index(drop=True)
+
+    seen_features = []
+
+    class _DummyModel:
+        horizon = 5
+
+        def predict_proba(self, X):
+            seen_features.append(list(X.columns))
+            return np.column_stack([np.full(len(X), 0.4), np.full(len(X), 0.6)])
+
+        def predict_z(self, X):
+            return np.full(len(X), 0.25)
+
+        def predict_return(self, X, sigma_daily=None):
+            return np.full(len(X), 0.01)
+
+    feats = list(FEATURES_SWING_EXTENDED)
+    bundle = {"model": _DummyModel(), "features": feats}
+    scored, dt_str = adm._score_swing_v3_frame(panel, bundle, bundle)
+
+    assert dt_str == str(panel["date"].max().date())
+    assert seen_features == [feats, feats]
+    assert "support_price_20d" not in feats
+
+    r0 = scored.loc[scored["symbol"].eq("SYM0")].iloc[0]
+    assert r0["open"] == 120.5
+    assert r0["low"] == 118.25
+    assert r0["close"] == 121.75
+    assert r0["volume"] == 345678.0
+    assert r0["support_price_20d"] == 52.10
+
+    r1 = scored.loc[scored["symbol"].eq("SYM1")].iloc[0]
+    assert pd.isna(r1["support_price_20d"])
+
+    # ca_review rows must mask multi-day support while keeping raw EOD OLCV.
+    panel_ca = panel.copy()
+    panel_ca["ca_review"] = panel_ca["symbol"].eq("SYM0")
+    scored_ca, _ = adm._score_swing_v3_frame(panel_ca, bundle, bundle)
+    r0_ca = scored_ca.loc[scored_ca["symbol"].eq("SYM0")].iloc[0]
+    assert pd.isna(r0_ca["support_price_20d"])
+    assert r0_ca["open"] == 120.5 and r0_ca["volume"] == 345678.0
+
+    for col in ("open", "low", "close", "volume", "support_price_20d"):
+        assert col in UNIVERSE_COLUMNS
+    table = swing_prediction_table(scored.assign(eligible_rank=[1, 2]), dt_str)
+    for col in ("open", "low", "close", "volume", "support_price_20d"):
+        assert col in table.columns
+    assert table.loc[table["symbol"].eq("SYM0"), "support_price_20d"].iloc[0] == 52.10
+
+    # Verify predict_swing_v3_universe exposes them in by_symbol with NaN -> None.
+    monkeypatch.setattr(adm, "_SWING_V3_UNIVERSE_CACHE", {})
+    pre = scored.assign(
+        is_tradable_swing=True, ca_review=False, delivery_pct=55.0,
+        is_lower_circuit=False, is_upper_circuit=False, returns_7d=None,
+    )
+    meta = {
+        "status": "READY", "version": adm.SWING_DEFAULT_MODEL_VERSION,
+        "session_date": "2026-12-24", "selection_version": adm.SWING_SELECTION_VERSION,
+        "outlook_status": "READY",
+    }
+    monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (pre, meta))
+    res = adm.predict_swing_v3_universe(date(2026, 12, 28), pit_news=pd.DataFrame(), live_quotes={})
+    assert res["by_symbol"]["SYM0"]["open"] == 120.5
+    assert res["by_symbol"]["SYM0"]["low"] == 118.25
+    assert res["by_symbol"]["SYM0"]["close"] == 121.75
+    assert res["by_symbol"]["SYM0"]["volume"] == 345678.0
+    assert res["by_symbol"]["SYM0"]["support_price_20d"] == 52.10
+    assert res["by_symbol"]["SYM1"]["support_price_20d"] is None
+
+
+@pytest.mark.parametrize("ca_review", [False, True])
+def test_streamlit_selected_stock_shows_daily_olcv_and_20d_support(monkeypatch, ca_review):
+    from streamlit.testing.v1 import AppTest
+
+    row = {
+        "eligible_rank": None if ca_review else 1, "rank": 1, "symbol": "RELIANCE",
+        "open": 1245.5, "low": 1230.0, "close": 1260.0, "volume": 1234567.0,
+        "support_price_20d": 1197.0, "blend_score": 0.42,
+        "prob_up_5d": 0.58, "pred_ret_5d_pct": 1.4,
+        "prob_up_10d": 0.56, "pred_ret_10d_pct": 2.1,
+        "sigma_daily_pct": 1.8, "delivery_pct": 62.5,
+        "ca_review": ca_review, "ca_last_ex_date": None,
+        "gap_guard_status": "PASS", "news_guard_status": "PASS",
+        "price_band_status": "EOD", "live_open_price": 1262.0,
+        "live_gap_pct": 0.16, "live_open_provider": "NSE",
+        "price_p50_7d": 1290.0, "price_p10_7d": 1220.0, "price_p90_7d": 1350.0,
+        "net_return_7d_pct": 2.1, "mean_pnl_inr_7d": 210.0,
+        "prob_net_profit_7d_pct": 61.0, "net_p10_7d_pct": -3.2,
+        "dates_7d": 150, "returns_7d": None,
+    }
+    df = pd.DataFrame([row])
+    monkeypatch.setattr(adm, "predict_swing_v3_universe", lambda *a, **kw: {
+        "status": "READY", "version": "v3.1_xgb_gpu",
+        "selection_version": "v4-predictions-1",
+        "session_date": "2026-12-29", "eligible_count": 0 if ca_review else 1,
+        "publication_status": "OPEN_VERIFIED",
+        "outlook_status": "UNAVAILABLE",
+        "universe": df, "top_picks": df.iloc[:0] if ca_review else df, "suppressed": df.iloc[:0],
+        "by_symbol": {"RELIANCE": dict(row)},
+    })
+    root = Path(__file__).resolve().parent.parent
+    at = AppTest.from_file(str(root / "app.py"), default_timeout=30)
+    at.session_state["trading_workspace"] = "Delivery · 7 sessions"
+    at.session_state["trading_selected_root"] = "RELIANCE"
+    at.session_state["trading_refresh_revision"] = 999 if ca_review else 998
+    at.run()
+    assert list(at.exception) == []
+    metrics = {m.label: (m.value, m.delta) for m in at.metric}
+    assert metrics["Open"][0] == "₹1,245.50"
+    assert metrics["Low"][0] == "₹1,230.00"
+    assert metrics["Close"][0] == "₹1,260.00"
+    assert metrics["Volume"][0] == "1,234,567"
+    if ca_review:
+        assert metrics["20D support"][0] == "—"
+    else:
+        assert metrics["20D support"] == ("₹1,197.00", "-5.00% vs close")
