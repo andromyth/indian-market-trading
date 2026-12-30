@@ -2724,7 +2724,13 @@ def predict_swing_v3_universe(
                     print("Bootstrapping V3.1-I from dated research history")
                 if any(k > scored_date for k in state):
                     raise ValueError("Refusing to overwrite newer V3.1-I history")
-                selection = adaptive.prepare(selection.pop("panel"), scored, scored_date, state)
+                def load_registry():
+                    registry = path.with_name(adaptive.G_REGISTRY)
+                    _drive_download(f"{SWING_V3_1_DRIVE_DIR}/{registry.name}", registry)
+                    return json.loads(registry.read_text())
+
+                model = adaptive.serving_g(scored_date, load_registry)
+                selection = adaptive.prepare(selection.pop("panel"), scored, scored_date, state, model)
             else:
                 scored, scored_date, manifest, _ = score_swing_v3_snapshot(expected)
         if scored.empty:

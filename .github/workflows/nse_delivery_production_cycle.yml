@@ -13,6 +13,8 @@ on:
       - "nse_delivery_daily_sync.py"
       - "production_data_freshness_gate.py"
       - "swing_v3_1_preopen_scoring.py"
+      - "swing_v3_1_i.py"
+      - "swing_g_retrain.py"
       - "all_nse_delivery_model.py"
       - "delivery_swing_engine.py"
       # Trigger the same end-to-end check when an ingestion or feature-builder
@@ -36,6 +38,11 @@ on:
 
   workflow_dispatch:
     inputs:
+      rollback_g:
+        description: 'Restore previous G model only and clear pending candidates (main only)'
+        required: false
+        type: boolean
+        default: false
       max_new_fundamental_filings:
         description: 'Maximum XBRL filings to process (250 normally, e.g. 1000 for catch-up)'
         required: false
@@ -61,6 +68,9 @@ concurrency:
 
 jobs:
   production-cycle:
+    if: ${{ !inputs.rollback_g }}
+    outputs:
+      g_session: ${{ steps.rebuild.outputs.g_session }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -220,6 +230,7 @@ jobs:
             --audit-only
 
       - name: Rebuild and persist V3.1 Swing scores (64 features per 5D and 10D model)
+        id: rebuild
         if: steps.target.outputs.target_date != ''
         env:
           TARGET_DATE: ${{ steps.target.outputs.target_date }}
@@ -228,6 +239,7 @@ jobs:
           # Dated model inputs/scores only; the morning workflow owns the live
           # Top 20 after fresh PIT news and actual opening-price verification.
           python -u swing_v3_1_preopen_scoring.py --rebuild-snapshot-date "$TARGET_DATE"
+          echo "g_session=$TARGET_DATE" >> "$GITHUB_OUTPUT"
 
       # Retain historical legacy ledger maintenance, without generating new
       # 59-feature forecasts or applying legacy policy to the V3.1 models.
@@ -253,3 +265,33 @@ jobs:
       - name: Update historical legacy Delivery policy (not used by V3.1)
         if: steps.target.outputs.target_date != ''
         run: python -u delivery_policy_update.py --min-samples 80
+
+  swing-g:
+    needs: production-cycle
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+          (inputs.rollback_g || needs.production-cycle.outputs.g_session != '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      INDIAN_MARKET_RESEARCH_ROOT: ${{ github.workspace }}/.market_data
+      GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Check ten-session G retraining and forward validation
+        if: ${{ !inputs.rollback_g }}
+        env:
+          TARGET_DATE: ${{ needs.production-cycle.outputs.g_session }}
+        run: python -u swing_g_retrain.py --as-of "$TARGET_DATE"
+      - name: Restore previous G release
+        if: inputs.rollback_g
+        run: python -u swing_g_retrain.py --rollback

@@ -10,6 +10,7 @@ DATA = Path(__file__).with_name("swing_i")
 VERSION = "v3.1-I-Guard"
 FIRST_SIGNAL = "2026-12-28"
 STATE = "SWING_V3_1_I_STATE.json"
+G_REGISTRY = "SWING_V3_1_G_REGISTRY.json"
 FEATURES = ["above20", "breadth_change5", "median_return5", "daily_range5", "sharp_falls5"]
 COLUMNS = ["i_rank", "i_sector", "i_weight_pct", "i_component", "i_breadth_pct", "i_reason"]
 
@@ -86,13 +87,44 @@ def _history(state, day, op, low):
     return completed, rows[max(rows)] if rows else {}
 
 
-def _predict_g(features, day):
-    """Frozen histogram trees in plain JSON, including each node's missing-value path."""
-    model = json.loads((DATA / "g_model.json").read_text())
-    if day < model["first_signal"] or day <= model["last_exit"]:
-        raise ValueError("V3.1-I G model unavailable at this signal date")
-    X = np.column_stack([features[k].iloc[-1] for k in model["features"]]).astype("f").astype(float)
+def initial_g():
+    return json.loads((DATA / "g_model.json").read_text())
+
+
+def serving_g(day, download):
+    """Only a validated release may replace the bundled model."""
+    fallback = initial_g()
+    try:
+        registry = download()
+    except FileNotFoundError:
+        return fallback
+    except Exception as exc:
+        print(f"::warning::G registry unavailable ({type(exc).__name__}), using bundled G")
+        return fallback
+    for key in ("active", "previous"):
+        try:
+            release = registry.get(key)
+            if not release or release["effective"] > day:
+                continue
+            model = release["model"]
+            if (model["features"] != fallback["features"] or len(model["trees"]) != 70
+                    or not model["last_exit"] < model["first_signal"] <= day):
+                raise ValueError("G release contract mismatch")
+            return model
+        except (AttributeError, KeyError, TypeError, ValueError):
+            print(f"::warning::Invalid {key} G release, falling back")
+    return fallback
+
+
+def g_matrix(features, columns, rows):
+    X = np.stack([features[k].iloc[rows].to_numpy(dtype="f") for k in columns], axis=-1)
     X[~np.isfinite(X)] = np.nan
+    return X
+
+
+def predict_matrix(model, X):
+    """Use float64 thresholds with float32 inputs, as in the fitted estimator."""
+    X = X.astype(float, copy=False)
     result = np.full(len(X), model["bias"])
 
     def visit(index, rows):
@@ -108,7 +140,17 @@ def _predict_g(features, day):
 
     for tree in model["trees"]:
         visit(0, np.arange(len(X)))
-    return pd.Series(result, index=features["adv"].columns)
+    if not np.isfinite(result).all():
+        raise ValueError("Invalid G scores")
+    return result
+
+
+def _predict_g(features, day, model=None):
+    model = model or initial_g()
+    if day < model["first_signal"] or day <= model["last_exit"]:
+        raise ValueError("V3.1-I G model unavailable at this signal date")
+    X = g_matrix(features, model["features"], -1)
+    return pd.Series(predict_matrix(model, X), index=features["adv"].columns)
 
 
 def _g_features(c, o, high, low, cl, a, dv, turn, r):
@@ -134,8 +176,7 @@ def _g_features(c, o, high, low, cl, a, dv, turn, r):
     return x, mean(tr, 5).iloc[-1]
 
 
-def prepare(panel, scored, day, state):
-    """Compute both components once, before opening prices or any gap exclusions."""
+def _grids(panel):
     panel = panel.copy()
     panel["date"] = pd.to_datetime(panel.date).dt.tz_localize(None).dt.normalize()
     panel["symbol"] = panel.symbol.str.strip().str.upper()
@@ -145,8 +186,6 @@ def prepare(panel, scored, day, state):
         return pd.to_numeric(panel[key], errors="coerce").unstack()
 
     cl = grid("close")
-    if len(cl) < 50 or cl.index[-1].date().isoformat() != day:
-        raise ValueError("V3.1-I needs at least 50 sessions ending at the signal close")
     c, o, low = [grid("adj_"+k if "adj_"+k in panel else k) for k in ("close", "open", "low")]
     high = grid("high") * c / cl
     turn = cl * grid("volume")
@@ -156,6 +195,14 @@ def prepare(panel, scored, day, state):
             a = grid(key)
             break
     r = 100 * (c / c.shift() - 1)
+    return c, o, high, low, cl, a, grid("delivery_pct"), turn, r
+
+
+def prepare(panel, scored, day, state, g_model=None):
+    """Compute both components once, before opening prices or any gap exclusions."""
+    c, o, high, low, cl, a, delivery, turn, r = _grids(panel)
+    if len(cl) < 50 or cl.index[-1].date().isoformat() != day:
+        raise ValueError("V3.1-I needs at least 50 sessions ending at the signal close")
     mask = a.shift().ge(5e6) & cl.shift().ge(20) & c.gt(0) & c.shift().gt(0)
     ma = c.rolling(20).mean()
     above = (c > ma).where(ma.notna())
@@ -179,15 +226,32 @@ def prepare(panel, scored, day, state):
     strength = stats.loc[stats.n >= 10, ["ret", "width"]].rank(pct=True).mean(axis=1)
     bias = sector.map(strength - strength.mean()).fillna(0)
 
-    def pct(v):
-        return v.reindex(df.index).where(valid).rank(pct=True).fillna(.5) - .5
-
-    features, range5 = _g_features(c, o, high, low, cl, a, grid("delivery_pct"), turn, r)
-    g = (.075 * pct(_predict_g(features, day)) - .04 * pct(features["dn20"].iloc[-1])
-         - .025 * pct(range5) + .04 * pct(df.adv20_inr) + .03 * df.index.isin(last.get("G", {})))
+    features, range5 = _g_features(c, o, high, low, cl, a, delivery, turn, r)
+    g_model = g_model or initial_g()
+    try:
+        learned = _predict_g(features, day, g_model)
+    except (KeyError, TypeError, ValueError, IndexError, RecursionError):
+        print("::warning::G inference failed, retrying with bundled model")
+        g_model = initial_g()
+        learned = _predict_g(features, day, g_model)
+    decision["g_training_exit"] = g_model["last_exit"]
+    g = g_adjustment(learned, features["dn20"].iloc[-1], range5, df.adv20_inr, valid, last.get("G", {}))
     h = .025 * df.index.isin(last.get("H", {}))
     return dict(decision=decision, x=x, sector=sector, bias=bias, trail=r.tail(40),
                 g=g, h=pd.Series(h, index=df.index))
+
+
+def g_adjustment(learned, downside, range5, adv, valid, prior):
+    def pct(v):
+        return v.reindex(valid.index).where(valid).rank(pct=True).fillna(.5) - .5
+
+    return (.075 * pct(learned) - .04 * pct(downside) - .025 * pct(range5)
+            + .04 * pct(adv) + .03 * valid.index.isin(prior))
+
+
+def g_top20(score, adjustment, sector):
+    g = (score + adjustment.reindex(score.index)).sort_index().sort_values(ascending=False, kind="stable")
+    return g[g.groupby(sector).cumcount() < 4].index[:20]
 
 
 def _weights(sector, bias):
@@ -210,9 +274,8 @@ def baskets(ranked, ctx):
     """Input has already passed the publisher's eligibility checks in blend order."""
     eligible = ranked.loc[ranked.eligible_rank.notna()].set_index("symbol")
     score = eligible.blend_score
-    g = (score + ctx["g"].reindex(score.index)).sort_index().sort_values(ascending=False, kind="stable")
     sector = ctx["sector"]
-    g = g[g.groupby(sector).cumcount() < 4]
+    g = g_top20(score, ctx["g"], sector)
     names = score.index[:200]
     h = (score.loc[names] + ctx["h"].loc[names]).to_numpy(copy=True)
     trail = ctx["trail"].reindex(columns=names).to_numpy()
@@ -233,7 +296,7 @@ def baskets(ranked, ctx):
         count[groups[j]] += 1
         if count[groups[j]] == 4:
             h[groups == groups[j]] = -np.inf
-    return {"G": dict.fromkeys(g.index[:20], 5.), "H": _weights(sector.loc[picks], ctx["bias"])}
+    return {"G": dict.fromkeys(g, 5.), "H": _weights(sector.loc[picks], ctx["bias"])}
 
 
 def quote_pool(candidates, ctx):
