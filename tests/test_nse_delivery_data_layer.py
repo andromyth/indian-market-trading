@@ -1,7 +1,10 @@
 import pandas as pd
+import pytest
+from unittest.mock import Mock
 
 from nse_delivery_data_layer import (
     RESEARCH_SERIES,
+    fetch_mto_delivery_day,
     load_delivery_history,
     parse_mto_bytes,
 )
@@ -75,3 +78,44 @@ def test_delivery_sync_candidate_dates_respects_end_date_and_session_cutoff(monk
     )
     default_dates = nse_delivery_daily_sync._candidate_dates(5)
     assert max(default_dates) == date(2026, 12, 22)
+
+
+def test_delivery_fetch_retries_truncated_redirect(monkeypatch):
+    monkeypatch.setattr("nse_delivery_data_layer.time.sleep", lambda _: None)
+    error = RuntimeError(
+        "Calling read(decode_content=False) is not supported after "
+        "read(decode_content=True) was called."
+    )
+    session = Mock()
+    session.get.side_effect = [
+        error,
+        Mock(status_code=200, content=b"20,1,RELIANCE,EQ,100,60,60.00\n"),
+    ]
+
+    out, status, message = fetch_mto_delivery_day(
+        "2026-12-29", session=session, retries=3
+    )
+
+    assert status == "OK"
+    assert out["symbol"].tolist() == ["RELIANCE"]
+    assert session.get.call_count == 2
+    session.close.assert_called_once()
+
+
+def test_delivery_fetch_exhausted_redirect_retries_and_unrelated_error(monkeypatch):
+    monkeypatch.setattr("nse_delivery_data_layer.time.sleep", lambda _: None)
+    session = Mock()
+    session.get.side_effect = RuntimeError(
+        "Calling read(decode_content=False) is not supported after "
+        "read(decode_content=True) was called."
+    )
+    out, status, message = fetch_mto_delivery_day(
+        "2026-12-29", session=session, retries=2
+    )
+    assert out.empty and status == "ERROR"
+    assert "decode_content" in message
+    assert session.get.call_count == 2
+
+    session.get.side_effect = RuntimeError("unrelated programming error")
+    with pytest.raises(RuntimeError, match="unrelated programming error"):
+        fetch_mto_delivery_day("2026-12-29", session=session, retries=2)

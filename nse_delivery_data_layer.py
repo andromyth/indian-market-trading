@@ -243,7 +243,14 @@ def fetch_mto_delivery_day(
                 f"HTTP {r.status_code}",
             )
 
-        except requests.RequestException as exc:
+        except (requests.RequestException, RuntimeError) as exc:
+            # urllib3 can raise a plain RuntimeError while requests follows
+            # a redirect whose response body was truncated. Retry only that
+            # known transport failure, not unrelated programming errors.
+            if isinstance(exc, RuntimeError):
+                if "Calling read(decode_content=False) is not supported after read(decode_content=True)" not in str(exc):
+                    raise
+                s.close()
             last_error = (
                 f"{type(exc).__name__}: {exc}"
             )
