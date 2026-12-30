@@ -2290,8 +2290,10 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
     session_dt = res.get("session_date") or "—"
     eligible_n = int(res.get("eligible_count") or 0)
 
+    preliminary = res.get("publication_status") == "PRELIMINARY"
+    publication_label = "Preliminary · News checked · Opening verification pending" if preliminary else "Opening and news checks completed"
     st.caption(
-        f"Opening and news checks completed · Decision {res.get('decision_timestamp', '—')} · Data through {session_dt} · {eligible_n:,} eligible stocks · "
+        f"{publication_label} · Decision {res.get('decision_timestamp', '—')} · Data through {session_dt} · {eligible_n:,} eligible stocks · "
         f"{res.get('version', 'v3.1_xgb_gpu')} / {res.get('selection_version', 'v4-predictions-1')}"
     )
     amount = st.session_state.get("swing_entry_value") or res.get("dhan_entry_inr") or DEFAULT_TRADE_INR
@@ -2323,7 +2325,8 @@ def _render_swing_v3_1_panel(selected_root: str, refresh_rev: int) -> None:
             ) + "</div>")
     if isinstance(top_df, pd.DataFrame) and not top_df.empty:
         if top_df.gap_guard_status.eq("NO_LIVE_QUOTE").any():
-            st.warning("NO_LIVE_QUOTE means the gap is unchecked. Verify the session open before using these rows.")
+            st.warning("Preliminary predictions only — actual opening price and gap checks are pending." if preliminary
+                       else "NO_LIVE_QUOTE means the gap is unchecked. Verify the session open before using these rows.")
         if top_df.news_guard_status.eq("NO_PIT_NEWS").any():
             st.warning("Point-in-time news unavailable for this window. The brokerage check is incomplete.")
         if top_df.price_band_status.eq("STALE_EOD").any():

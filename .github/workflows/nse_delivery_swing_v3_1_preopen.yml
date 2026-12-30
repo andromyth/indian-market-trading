@@ -1,8 +1,11 @@
-name: NSE Delivery Swing v3.1 Open-Verified Scoring
+name: NSE Delivery Swing v3.1 Pre-Market and Open-Verified Scoring
 
 on:
   schedule:
-    # 09:35 IST: allow delayed public opening quotes to arrive before final ranking.
+    # 08:45 IST: fresh-news preliminary ranking, targeting publication by 09:00.
+    - cron: "15 3 * * 1-5"
+    # 09:20 and 09:35 IST: verify actual opens; second attempt handles delayed quotes.
+    - cron: "50 3 * * 1-5"
     - cron: "5 4 * * 1-5"
   workflow_dispatch:
     inputs:
@@ -62,7 +65,8 @@ jobs:
           manual = os.environ.get("MANUAL_DATE", "").strip()
           target = datetime.fromisoformat(manual).date() if manual else datetime.now(IST).date()
 
-          if target != datetime.now(IST).date() or target.weekday() >= 5 or target in HOLIDAYS or datetime.now(IST).strftime("%H:%M") < "09:15":
+          now = datetime.now(IST)
+          if target != now.date() or target.weekday() >= 5 or target in HOLIDAYS or now.strftime("%H:%M") < "08:30":
               print(f"NO_TRADING_SESSION: {target}")
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
                   out.write("run_scoring=false\n")
@@ -71,6 +75,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write("run_scoring=true\n")
               out.write(f"as_of_date={target.isoformat()}\n")
+              out.write(f"phase={'preliminary' if now.strftime('%H:%M') < '09:15' else 'open-verified'}\n")
           print(f"Scoring v3.1 Swing pre-open for session: {target}")
           PY
 
@@ -98,6 +103,7 @@ jobs:
           set -euo pipefail
           python -u swing_v3_1_preopen_scoring.py \
             --as-of-date "${{ steps.session.outputs.as_of_date }}" \
+            --phase "${{ steps.session.outputs.phase }}" \
             --news-dir /tmp/swing_verified_news/processed/live_news \
             --trade-inr "$DHAN_TRADE_INR" \
             --top-n "${{ inputs.top_n || '20' }}"

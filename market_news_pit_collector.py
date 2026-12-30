@@ -1248,15 +1248,15 @@ def _download_remote(store: Any, remote: str, local: Path) -> bool:
 
 
 def _within_collection_window(now_ist: datetime) -> tuple[bool, str]:
-    """Fail closed outside the requested 08:50-15:00 IST NSE trading-day window."""
+    """Fail closed outside the requested 08:30-15:00 IST NSE trading-day window."""
     try:
         from market_session_guard import is_nse_trading_day
         if not is_nse_trading_day(now_ist.date()):
             return False, "WEEKEND_OR_NSE_HOLIDAY"
     except Exception as exc:
         return False, f"NSE_CALENDAR_UNAVAILABLE:{type(exc).__name__}"
-    if now_ist.time() < time(8, 50) or now_ist.time() > time(15, 0):
-        return False, "OUTSIDE_0850_TO_1500_IST_COLLECTION_WINDOW"
+    if now_ist.time() < time(8, 30) or now_ist.time() > time(15, 0):
+        return False, "OUTSIDE_0830_TO_1500_IST_COLLECTION_WINDOW"
     return True, "IN_WINDOW"
 
 
@@ -1264,7 +1264,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--drive-root", default="/tmp/Indian_Market_Research")
     parser.add_argument("--market-window", action="store_true",
-                        help="Skip scheduled runs outside NSE trading days and 08:50-15:00 IST.")
+                        help="Skip scheduled runs outside NSE trading days and 08:30-15:00 IST.")
     parser.add_argument("--max-article-age-hours", type=int, default=MAX_ARTICLE_AGE_HOURS)
     args = parser.parse_args()
     if args.max_article_age_hours < 1:

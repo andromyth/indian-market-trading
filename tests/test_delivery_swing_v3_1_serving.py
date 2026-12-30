@@ -432,7 +432,7 @@ def test_verified_publication_requires_fresh_news_and_open(monkeypatch, tmp_path
     monkeypatch.setattr(preopen, "GoogleDriveStore", lambda: store)
     with pytest.raises(RuntimeError, match="verified local PIT news"):
         preopen.run_preopen_scoring(output_dir=tmp_path)
-    monkeypatch.setattr(preopen, "load_verified_news", lambda *a: (pit, checked))
+    monkeypatch.setattr(preopen, "load_verified_news", lambda *a, **kw: (pit, checked))
     frame = pd.DataFrame({"symbol": ["A"], "gap_guard_status": ["NO_LIVE_QUOTE"],
                           "live_price_source": [""], "news_guard_status": ["PASS"]})
     def predict(**kwargs):
@@ -457,3 +457,65 @@ def test_verified_publication_requires_fresh_news_and_open(monkeypatch, tmp_path
     assert status["publication_status"] == "OPEN_VERIFIED"
     assert len(store.upload_or_update.call_args_list) == 4
     assert pd.read_csv(tmp_path / "LIVE_TOP20_SWING_PICKS_LATEST.csv").iloc[0].live_gap_pct == -1.5
+
+
+def test_preliminary_news_requires_morning_window_and_current_coverage(tmp_path):
+    import json
+    import swing_v3_1_preopen_scoring as preopen
+    now = pd.Timestamp("2026-12-29 08:45", tz="Asia/Kolkata")
+    pd.DataFrame({"symbol": ["A"], "available_at_utc": [now]}).to_parquet(
+        tmp_path / "website_news_pit_2026.parquet")
+    path = tmp_path / "website_news_manifest_2026.json"
+    path.write_text(json.dumps({"collection_status": "PASS", "coverage_complete": True,
+                                "checked_at_utc": now.isoformat()}))
+    assert len(preopen.load_verified_news(tmp_path, now.date(), now, preliminary=True)[0]) == 1
+    for outside in (now.replace(hour=8, minute=29), now.replace(hour=9, minute=15)):
+        with pytest.raises(RuntimeError, match="preliminary window"):
+            preopen.load_verified_news(tmp_path, now.date(), outside, preliminary=True)
+    path.write_text(json.dumps({"collection_status": "FAIL", "coverage_complete": False,
+                                "checked_at_utc": now.isoformat()}))
+    with pytest.raises(RuntimeError, match="fresh successful"):
+        preopen.load_verified_news(tmp_path, now.date(), now, preliminary=True)
+
+
+def test_preliminary_publication_is_replaced_by_open_verified(monkeypatch):
+    """Pending opens never suppress news-cleared preliminary picks; verified opens do."""
+    from datetime import date
+    entry = date(2026, 12, 29)
+    now = pd.Timestamp("2026-12-29 09:40", tz="Asia/Kolkata")
+    prelim = pd.Timestamp("2026-12-29 08:45", tz="Asia/Kolkata")
+    base = pd.DataFrame({"symbol": ["A", "B"], "close": 100., "blend_score": [.5, .4],
+                         "prob_up_5d": .6, "prob_up_10d": .6, "delivery_pct": 51.,
+                         "sigma_daily_pct": 2., "pred_ret_5d_pct": 1., "pred_ret_10d_pct": 2.,
+                         "is_tradable_swing": True, "ca_review": False,
+                         "is_lower_circuit": False, "is_upper_circuit": False,
+                         "news_guard_status": "PASS"})
+    guarded = adm.apply_morning_gap_guard(base, {})
+    manifest = dict(status="READY", version=adm.SWING_DEFAULT_MODEL_VERSION,
+                    session_date="2026-12-28", selection_version=adm.SWING_SELECTION_VERSION,
+                    publication_status="PRELIMINARY", entry_session_date=entry.isoformat(),
+                    universe_sha256="test", news_checked_at_utc=prelim.isoformat(),
+                    decision_timestamp=prelim.isoformat(), top_n=2)
+    monkeypatch.setattr(adm, "_load_precomputed_swing_v3_universe", lambda: (guarded, manifest))
+    # Replace only the serving module's pandas reference; preserve pandas' real Timestamp type.
+    class FixedTimestamp:
+        now = staticmethod(lambda **kwargs: now)
+        def __new__(cls, *a, **kw):
+            return pd.Timestamp(*a, **kw)
+        combine = staticmethod(pd.Timestamp.combine)
+    class PandasProxy:
+        Timestamp = FixedTimestamp
+        def __getattr__(self, name):
+            return getattr(pd, name)
+    monkeypatch.setattr(adm, "pd", PandasProxy())
+    result = adm.predict_swing_v3_universe(as_of_date=entry, published_only=True, top_n=2)
+    assert result["publication_status"] == "PRELIMINARY"
+    assert result["top_picks"].symbol.tolist() == ["A", "B"]
+    assert result["suppressed"].empty
+    guarded = adm.apply_morning_gap_guard(base, {"B": {"open": 100}}, require_actual_open=True)
+    manifest.update(publication_status="OPEN_VERIFIED", decision_timestamp=now.isoformat())
+    result = adm.predict_swing_v3_universe(as_of_date=entry, published_only=True, top_n=2)
+    assert result["publication_status"] == "OPEN_VERIFIED"
+    assert result["top_picks"].symbol.tolist() == ["B"]
+    manifest["entry_session_date"] = "2026-12-28"
+    assert adm.predict_swing_v3_universe(as_of_date=entry, published_only=True)["status"] == "UNAVAILABLE"
