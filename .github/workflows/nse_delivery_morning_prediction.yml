@@ -1,4 +1,4 @@
-name: NSE Delivery pre-open prediction (manual V3.1 rebuild)
+name: NSE Delivery pre-open prediction (manual V3.1-I base rebuild)
 
 on:
   workflow_dispatch:
@@ -91,7 +91,7 @@ jobs:
             --source-wait-minutes 0 \
             --expected-date "${{ steps.target.outputs.reference_date }}"
 
-      - name: Rebuild and persist V3.1 Swing scores (64 features per 5D and 10D model)
+      - name: Rebuild and persist V3.1-I base scores (64 features per 5D and 10D model)
         if: steps.target.outputs.prediction_date != ''
         env:
           TARGET_DATE: ${{ steps.target.outputs.reference_date }}

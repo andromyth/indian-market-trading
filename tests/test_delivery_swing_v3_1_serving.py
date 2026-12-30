@@ -673,7 +673,7 @@ def test_production_rebuild_targets_v31_and_preserves_morning_publication():
     assert 'python -u delivery_all_nse_prediction_cycle.py' not in wf
     assert 'python -u swing_v3_1_preopen_scoring.py --rebuild-snapshot-date "$TARGET_DATE"' in wf
     assert wf.index("Build current-day PIT snapshot") < wf.index("Require recent NSE EOD")
-    assert wf.index("Require recent NSE EOD") < wf.index("Rebuild and persist V3.1 Swing scores")
+    assert wf.index("Require recent NSE EOD") < wf.index("Rebuild and persist V3.1-I base scores")
     assert "LIVE_TOP20_SWING_PICKS_LATEST.csv" not in wf
     assert "64 features per 5D and 10D model" in wf
     manual = (root / ".github/workflows/nse_delivery_morning_prediction.yml").read_text()

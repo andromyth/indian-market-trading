@@ -1,8 +1,8 @@
-name: NSE Delivery Swing v3.1 Pre-Market and Open-Verified Scoring
+name: NSE Delivery Swing V3.1-I Pre-Market and Open-Verified Scoring
 
 on:
   schedule:
-    # 08:30 IST: one run collects fresh news, scores v3.1, and publishes the preliminary Top 20.
+    # 08:30 IST: one run collects fresh news, scores V3.1-I, and publishes the preliminary Top 20.
     # Publication follows successful scoring immediately; no separate 09:00 trigger.
     - cron: "0 3 * * 1-5"
     # 09:17 IST: verify actual opens, polling within this run until quotes arrive.
@@ -76,7 +76,7 @@ jobs:
               out.write("run_scoring=true\n")
               out.write(f"as_of_date={target.isoformat()}\n")
               out.write(f"phase={'preliminary' if now.strftime('%H:%M') < '09:15' else 'open-verified'}\n")
-          print(f"Scoring v3.1 Swing pre-open for session: {target}")
+          print(f"Scoring V3.1-I Swing for session: {target}")
           PY
 
       - name: Verify Google Drive authentication
@@ -95,7 +95,7 @@ jobs:
         if: steps.session.outputs.run_scoring == 'true'
         run: python -u market_news_pit_collector.py --drive-root /tmp/swing_verified_news
 
-      - name: Score v3.1 5D & 10D Swing Ensemble and publish to Drive
+      - name: Score V3.1-I Swing (5D, 7D, 10D) and publish to Drive
         if: steps.session.outputs.run_scoring == 'true'
         env:
           DHAN_TRADE_INR: ${{ inputs.trade_inr || '10000' }}

@@ -229,7 +229,7 @@ jobs:
             --max-backfills-per-run 14 \
             --audit-only
 
-      - name: Rebuild and persist V3.1 Swing scores (64 features per 5D and 10D model)
+      - name: Rebuild and persist V3.1-I base scores (64 features per 5D and 10D model)
         id: rebuild
         if: steps.target.outputs.target_date != ''
         env:
