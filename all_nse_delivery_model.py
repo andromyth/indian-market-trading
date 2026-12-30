@@ -2522,6 +2522,56 @@ def _load_precomputed_swing_v3_universe() -> tuple[pd.DataFrame, dict[str, Any]]
     return pd.read_parquet(univ_local), status
 
 
+def _verify_swing_session_opens(
+    scored: pd.DataFrame, live_quotes: dict | None, now: pd.Timestamp, *,
+    top_n: int, require_delivery_pct: bool, max_gap_down_pct: float,
+    max_gap_up_pct: float, open_wait_seconds: int = 0,
+) -> pd.DataFrame:
+    """Poll only missing current-session opens, retaining already verified quotes."""
+    import time as clock
+
+    quotes = dict(live_quotes or {})
+    session = now.date()
+    deadline = clock.monotonic() + max(0, open_wait_seconds)
+    while True:
+        guarded = apply_morning_gap_guard(scored, quotes, max_gap_down_pct=max_gap_down_pct,
+                                           max_gap_up_pct=max_gap_up_pct, require_actual_open=True)
+        candidates = _rank_swing_predictions(guarded, require_delivery_pct=require_delivery_pct)
+        candidates = candidates.loc[candidates.eligible_rank.notna() & candidates.news_guard_status.eq("PASS")]
+        pending = []
+        verified = 0
+        for row in candidates.itertuples():
+            if row.gap_guard_status == "PASS":
+                verified += 1
+            elif row.gap_guard_status == "NO_LIVE_QUOTE":
+                pending.append(row.symbol)
+            if verified >= top_n + 10 or len(pending) >= 60:
+                break
+        quotes.update(_yahoo_session_opens(pending, now))
+        guarded = apply_morning_gap_guard(scored, quotes, max_gap_down_pct=max_gap_down_pct,
+                                           max_gap_up_pct=max_gap_up_pct, require_actual_open=True)
+        ranked = _rank_swing_predictions(guarded, require_delivery_pct=require_delivery_pct,
+                                         require_actual_open=True)
+        ready = int(ranked.eligible_rank.notna().sum())
+        if ready >= top_n:
+            return ranked
+        remaining = deadline - clock.monotonic()
+        unresolved = (candidates.gap_guard_status.eq("NO_LIVE_QUOTE") &
+                      candidates.symbol.isin(ranked.loc[ranked.gap_guard_status.eq("NO_LIVE_QUOTE"), "symbol"])).any()
+        if remaining <= 0 or not unresolved:
+            return ranked
+        print(f"Waiting for actual session opens: {ready}/{top_n} eligible; retrying in up to 45 seconds", flush=True)
+        clock.sleep(min(45, remaining))
+        now = pd.Timestamp.now(tz="Asia/Kolkata")
+        if now.date() != session:
+            return ranked
+        # Prefer the official NSE open when it arrives, but don't erase a valid
+        # earlier quote with an incomplete/pre-open-only snapshot.
+        for symbol, quote in _morning_quotes(now).items():
+            if _safe_float(quote.get("open")) > 0:
+                quotes[symbol] = quote
+
+
 def predict_swing_v3_universe(
     as_of_date: date | None = None,
     *,
@@ -2535,6 +2585,7 @@ def predict_swing_v3_universe(
     pit_news: pd.DataFrame | None = None,
     require_actual_open: bool = False,
     published_only: bool = False,
+    open_wait_seconds: int = 0,
 ) -> dict[str, Any]:
     """Return all swing forecasts and the highest-ranked eligible predictions."""
     from market_session_guard import latest_completed_nse_session
@@ -2631,29 +2682,17 @@ def predict_swing_v3_universe(
                         source = row.live_price_source.lower()
                         if source in ("open", "pre_open", "ltp"):
                             live_quotes.setdefault(row.symbol, {}).setdefault(source, row.live_open_price)
-            scored = apply_morning_gap_guard(scored, live_quotes, max_gap_down_pct=max_gap_down_pct,
-                                             max_gap_up_pct=max_gap_up_pct, require_actual_open=require_actual_open)
             if require_actual_open:
-                # Only query candidates that can contend for the official list.
-                candidates = _rank_swing_predictions(scored, require_delivery_pct=require_delivery_pct)
-                candidates = candidates.loc[candidates.eligible_rank.notna()]
-                quotes = dict(live_quotes or {})
-                pending = []
-                verified = 0
-                for row in candidates.itertuples():
-                    if row.gap_guard_status == "PASS":
-                        verified += 1
-                    elif row.gap_guard_status == "NO_LIVE_QUOTE":
-                        pending.append(row.symbol)
-                    if verified >= top_n + 10 or len(pending) >= 60:
-                        break
-                quotes.update(_yahoo_session_opens(pending, now))
-                scored = apply_morning_gap_guard(scored, quotes, max_gap_down_pct=max_gap_down_pct,
-                                                 max_gap_up_pct=max_gap_up_pct, require_actual_open=True)
-            scored = _rank_swing_predictions(scored, require_delivery_pct=require_delivery_pct,
-                                             require_actual_open=require_actual_open)
-            if require_actual_open:
+                scored = _verify_swing_session_opens(
+                    scored, live_quotes, now, top_n=top_n, require_delivery_pct=require_delivery_pct,
+                    max_gap_down_pct=max_gap_down_pct, max_gap_up_pct=max_gap_up_pct,
+                    open_wait_seconds=open_wait_seconds,
+                )
                 cutoff = pd.Timestamp.now(tz="Asia/Kolkata")
+            else:
+                scored = apply_morning_gap_guard(scored, live_quotes, max_gap_down_pct=max_gap_down_pct,
+                                                 max_gap_up_pct=max_gap_up_pct, require_actual_open=False)
+                scored = _rank_swing_predictions(scored, require_delivery_pct=require_delivery_pct)
         suppressed = (scored.gap_guard_status.str.startswith("BLOCKED_") | scored.news_guard_status.eq(VETO))
         if require_actual_open or (published_only and publication_status == "OPEN_VERIFIED"):
             suppressed |= scored.gap_guard_status.eq("NO_LIVE_QUOTE")

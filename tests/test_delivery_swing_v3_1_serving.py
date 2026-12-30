@@ -519,3 +519,62 @@ def test_preliminary_publication_is_replaced_by_open_verified(monkeypatch):
     assert result["top_picks"].symbol.tolist() == ["B"]
     manifest["entry_session_date"] = "2026-12-28"
     assert adm.predict_swing_v3_universe(as_of_date=entry, published_only=True)["status"] == "UNAVAILABLE"
+
+
+def test_postopen_retry_publishes_as_soon_as_enough_opens_arrive(monkeypatch):
+    import time
+    now = pd.Timestamp.now(tz="Asia/Kolkata")
+    frame = pd.DataFrame({"symbol": list("ABC"), "close": 100., "blend_score": [3., 2., 1.],
+                          "prob_up_5d": .6, "sigma_daily_pct": 2., "delivery_pct": 50.,
+                          "news_guard_status": "PASS"})
+    clock = [0.]
+    sleeps, yahoo_calls = [], []
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(adm, "_morning_quotes", lambda _: {
+        "A": {"pre_open": 100},  # must not erase the verified earlier actual open
+        "B": {"open": 101, "provider": "NSE"},
+        "C": {"open": 106, "provider": "NSE"},
+    })
+    def yahoo(symbols, _):
+        yahoo_calls.append(symbols)
+        return {}
+    monkeypatch.setattr(adm, "_yahoo_session_opens", yahoo)
+    ranking = adm._verify_swing_session_opens(
+        frame, {"A": {"open": 99, "provider": "YAHOO_FINANCE"}}, now,
+        top_n=2, require_delivery_pct=True, max_gap_down_pct=-4., max_gap_up_pct=6.,
+        open_wait_seconds=1080,
+    )
+    assert sleeps == [45]
+    assert ranking.loc[ranking.eligible_rank.notna(), "symbol"].tolist() == ["A", "B"]
+    assert ranking.loc[ranking.symbol.eq("A"), "live_open_provider"].item() == "YAHOO_FINANCE"
+    assert ranking.loc[ranking.symbol.eq("C"), "gap_guard_status"].item() == "BLOCKED_GAP_UP"
+
+
+def test_postopen_retry_immediate_ready_and_timeout(monkeypatch):
+    import time
+    now = pd.Timestamp.now(tz="Asia/Kolkata")
+    frame = pd.DataFrame({"symbol": ["A"], "close": 100., "blend_score": .5,
+                          "prob_up_5d": .6, "sigma_daily_pct": 2., "delivery_pct": 50.,
+                          "news_guard_status": "PASS"})
+    clock = [0.]
+    sleeps = []
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(adm, "_morning_quotes", lambda _: {})
+    monkeypatch.setattr(adm, "_yahoo_session_opens", lambda symbols, ts: {})
+    kwargs = dict(top_n=1, require_delivery_pct=True, max_gap_down_pct=-4., max_gap_up_pct=6.,
+                  open_wait_seconds=70)
+    ready = adm._verify_swing_session_opens(frame, {"A": {"open": 100}}, now, **kwargs)
+    assert ready.eligible_rank.notna().sum() == 1
+    assert sleeps == []
+    blocked = adm._verify_swing_session_opens(frame, {"A": {"pre_open": 100}}, now, **kwargs)
+    assert blocked.eligible_rank.isna().all()
+    assert blocked.gap_guard_status.eq("NO_LIVE_QUOTE").all()
+    assert sleeps == [45, 25]
