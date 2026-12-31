@@ -1400,6 +1400,8 @@ if INTRADAY_UI_PAUSED:
     _show_research_tools = False
     st.session_state.pop("_pending_nav_target", None)
     _delivery_workspaces = ["Delivery · 7 sessions", "Stock Finder", "Market overview"]
+    if SWING_ONLY_UI:
+        _delivery_workspaces.insert(2, "Open forecast")
     if st.session_state.get("trading_workspace") not in _delivery_workspaces:
         st.session_state.pop("trading_workspace", None)
 else:
@@ -2605,7 +2607,7 @@ def _cached_watch_delivery_prediction(symbol: str, refresh_revision: int) -> dic
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def _cached_daily_ohlc_history(symbol: str, refresh_revision: int = 0) -> pd.DataFrame:
+def _cached_daily_ohlc_history(symbol: str, refresh_revision: int = 0, session_key=None) -> pd.DataFrame:
     """Load daily OHLCV history for one selected stock, never for the whole watchlist."""
     root = str(symbol).replace(".NS", "").replace(".BO", "").strip().upper()
     period = "450d"
@@ -2643,6 +2645,51 @@ def _cached_daily_ohlc_history(symbol: str, refresh_revision: int = 0) -> pd.Dat
     except Exception:
         pass
     return pd.DataFrame()
+
+
+@st.cache_data(ttl=1800, show_spinner="Calculating daily prices…")
+def _cached_open_forecast(symbol: str, refresh_revision: int, as_of) -> dict:
+    history = _cached_daily_ohlc_history(symbol, refresh_revision, session_key=as_of)
+    return forecast_next_sessions(history, n_sessions=11, through_session=as_of)
+
+
+def _render_open_forecast(symbol: str, refresh_revision: int) -> None:
+    if not symbol:
+        return
+    st.markdown(f"#### {symbol} · Next 10 NSE sessions")
+    now = pd.Timestamp.now(tz="Asia/Kolkata")
+    as_of = latest_completed_nse_session(now.to_pydatetime())
+    try:
+        publication = _cached_swing_v3_1_universe(refresh_revision)
+        stock = (publication.get("by_symbol") or {}).get(symbol) or {}
+        if stock.get("ca_review"):
+            st.info("Daily prices withheld pending corporate action review.")
+            return
+        result = _cached_open_forecast(symbol, refresh_revision, as_of)
+    except Exception as exc:
+        st.warning(f"Daily OHLC forecast unavailable ({type(exc).__name__}). Try Refresh.")
+        return
+
+    # Recheck the clock even on cache hits. At 09:15 IST the guard removes
+    # the first horizon and its date together, leaving horizons 2 through 11.
+    guarded = guard_daily_forecast_for_display(
+        result, expected_latest_session=as_of, now_ist=pd.Timestamp.now(tz="Asia/Kolkata"),
+        target_sessions=_next_nse_session_dates(as_of, 11),
+    )
+    rows = guarded.get("forecasts", [])[:10]
+    if guarded.get("status") != "CALCULATED" or len(rows) != 10:
+        st.info(guarded.get("reason") or "Ten daily estimates are unavailable. Try Refresh.")
+        return
+    st.caption(f"Daily OHLC model · Data through {as_of:%d %b %Y} · Independent of V3.1-I rankings")
+    if any(row["validation_status"] == "LOW_VALIDATION_SKILL" for row in rows):
+        st.caption("Some estimates did not beat the historical baseline. Use these prices as estimates only.")
+    prices = pd.DataFrame(rows, columns=["open", "close", "high", "low"])
+    prices.columns = ["Open", "Close", "High", "Low"]
+    formats = {name: st.column_config.NumberColumn(format="₹%.2f") for name in prices}
+    prices.insert(0, "Session", pd.to_datetime(guarded["target_sessions"][:10]).date)
+    st.dataframe(prices, hide_index=True, width="stretch", height=395, column_config={
+        "Session": st.column_config.DateColumn(format="ddd, DD MMM YYYY"), **formats,
+    })
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -3253,7 +3300,7 @@ if interface_mode == "Live Test":
     # Gate heavy RSS news scraping and full NSE CSV loading so Intraday and
     # 5-minute snapshot startup/reruns do zero HTTP watchlist network I/O unless
     # the user opens "Market overview" or no pinned roster is present.
-    is_delivery_workspace = active_workspace == "Delivery · 7 sessions"
+    is_delivery_workspace = active_workspace in {"Delivery · 7 sessions", "Open forecast"}
     if SWING_ONLY_UI and is_delivery_workspace:
         watch_data = {"stocks": [], "sources": []}
         try:
@@ -3382,6 +3429,7 @@ if interface_mode == "Live Test":
                 _cached_watch_delivery_prediction,
                 _cached_swing_v3_1_universe,
                 _cached_daily_ohlc_history,
+                _cached_open_forecast,
                 _cached_7day_ohlc_forecast,
                 _live_5m_price_frame,
                 _cached_live_market_context,
@@ -3679,6 +3727,13 @@ if interface_mode == "Live Test":
 
         _render_5m_summary()
         _render_5m_table()
+
+    elif workspace == "Open forecast":
+        @st.fragment(run_every=_live_refresh_every(300, poll_active), key="desk_daily_ohlc")
+        def _render_daily_panel():
+            _render_open_forecast(selected_root, refresh_revision)
+
+        _render_daily_panel()
 
     elif workspace == "Delivery · 7 sessions":
         @st.fragment(run_every=_live_refresh_every(300, poll_active), key="desk_delivery_7day")

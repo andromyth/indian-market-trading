@@ -410,7 +410,7 @@ def render_swing_finder(swing_loader: Callable, refresh_revision: int) -> None:
     for col in ("Prev close (₹)", "Open (₹)", "Gap %"):
         view[col] = pd.to_numeric(view[col], errors="coerce").round(2)
     st.dataframe(view, width="stretch", hide_index=True)
-    _finder_actions(view, f"swing_stocks_{result['session_date']}.csv")
+    _finder_actions(view, f"swing_stocks_{result['session_date']}.csv", workspace="Open forecast")
 
 
 def render_delivery_finder(get_drive_store: Callable, refresh_revision: int) -> None:
@@ -439,11 +439,11 @@ def render_delivery_finder(get_drive_store: Callable, refresh_revision: int) -> 
     _finder_actions(view, "delivery_stocks.csv")
 
 
-def _finder_actions(view: pd.DataFrame, filename: str) -> None:
+def _finder_actions(view: pd.DataFrame, filename: str, *, workspace: str = "Delivery · 7 sessions") -> None:
     def open_forecast():
         st.session_state["trading_selected_root"] = st.session_state["delivery_finder_pick"]
         st.session_state.pop("trading_stock_selector", None)
-        st.session_state["trading_workspace"] = "Delivery · 7 sessions"
+        st.session_state["trading_workspace"] = workspace
 
     pick, jump, download = st.columns([2, 1, 1], vertical_alignment="bottom")
     pick.selectbox("Stock", view["Symbol"].tolist(), key="delivery_finder_pick")
