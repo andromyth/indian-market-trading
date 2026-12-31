@@ -892,3 +892,46 @@ def test_swing_trade_screen_uses_guard_and_single_table(monkeypatch):
     assert html.count('aria-label="Swing delivery predictions"') == 1
     assert "Model weight" in html and "Rank change" in html and "#1 RELIANCE" in html
     assert "Sample dates" not in html
+
+
+def test_stock_finder_opens_daily_table_for_selected_stock(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    import daily_ohlc_forecast
+    import data_fetcher
+    import market_session_guard
+    from nse_trading_calendar import next_trading_day
+
+    picks = pd.DataFrame({"symbol": ["RELIANCE", "TCS"], "eligible_rank": [1, 2], "close": [1200., 3100.]})
+    snapshot = dict(status="READY", session_date="2026-12-31", top_picks=picks,
+                    by_symbol=picks.set_index("symbol").to_dict("index"))
+    monkeypatch.setattr(adm, "predict_swing_v3_universe", lambda *args, **kw: snapshot)
+    as_of = pd.Timestamp.now(tz="Asia/Kolkata").date()
+    monkeypatch.setattr(market_session_guard, "latest_completed_nse_session", lambda now: as_of)
+    history = pd.DataFrame({"Close": [3100.] * 200})
+    monkeypatch.setattr(data_fetcher, "get_historical", lambda symbol, **kw:
+                        history if symbol == "TCS.NS" else pd.DataFrame())
+
+    def predict(frame, *, n_sessions, through_session):
+        assert through_session == as_of and n_sessions == 11
+        assert frame.equals(history)
+        return dict(status="CALCULATED", as_of_date=as_of, forecasts=[
+            dict(horizon=i, open=3100+i, close=3101+i, high=3102+i, low=3099+i,
+                 validation_status="LOW_VALIDATION_SKILL") for i in range(1, n_sessions + 1)
+        ])
+
+    monkeypatch.setattr(daily_ohlc_forecast, "forecast_next_sessions", predict)
+    at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=45)
+    at.session_state["trading_workspace"] = "Stock Finder"
+    at.session_state["trading_refresh_revision"] = 1003
+    at.run()
+    assert not at.exception
+    at.selectbox(key="delivery_finder_pick").select("TCS")
+    next(b for b in at.button if b.label == "Open forecast").click().run()
+    assert not at.exception
+    assert at.session_state["trading_selected_root"] == "TCS"
+    assert any("Daily OHLC model" in c.value for c in at.caption)
+    table = at.dataframe[0].value
+    assert list(table) == ["Session", "Open", "Close", "High", "Low"]
+    assert table.shape == (10, 5)
+    assert table.iloc[0].tolist() == [next_trading_day(as_of), 3101, 3102, 3103, 3100]
+    assert table.iloc[-1]["Open"] == 3110

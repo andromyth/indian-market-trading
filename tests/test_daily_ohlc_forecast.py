@@ -83,6 +83,32 @@ def test_rejects_too_short_daily_history():
     assert result["forecasts"] == []
 
 
+def test_ten_future_sessions_keep_their_prices_across_the_open():
+    from nse_trading_calendar import next_trading_day
+
+    frame = _synthetic_ohlcv(240)
+    frame.index = pd.bdate_range(end="2027-01-25", periods=len(frame))
+    as_of = frame.index[-2].date()
+    result = forecast_next_sessions(frame, n_sessions=11, through_session=as_of)
+    assert result["as_of_date"] == "2027-01-22"
+    assert result["anchor_close"] == frame["Close"].iloc[-2]
+    assert result["purge_sessions"] == len(result["validation"]) == 11
+    dates = [next_trading_day(as_of)]
+    while len(dates) < 11:
+        dates.append(next_trading_day(dates[-1]))
+
+    for clock, start, first in [("09:14", 1, "2027-01-25"), ("09:15", 2, "2027-01-27")]:
+        guarded = guard_daily_forecast_for_display(
+            result, expected_latest_session=as_of, now_ist=f"2027-01-25 {clock}", target_sessions=dates,
+        )
+        assert guarded["target_sessions"][0] == first
+        rows = guarded["forecasts"][:10]
+        assert [row["horizon"] for row in rows] == list(range(start, start + 10))
+        for row in rows:
+            assert 0 < row["low"] <= min(row["open"], row["close"])
+            assert max(row["open"], row["close"]) <= row["high"]
+
+
 def test_supports_yfinance_multiindex_columns():
     frame = _synthetic_ohlcv()
     frame.columns = pd.MultiIndex.from_tuples(

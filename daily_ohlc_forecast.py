@@ -2,7 +2,7 @@
 
 This is a separate model from the existing Beta V2 directional Delivery model.
 It trains one horizon-conditioned gradient-boosted regressor per OHLC target,
-validates on a chronological holdout with a seven-session purge, and reports
+validates on a chronological holdout with a horizon-length purge, and reports
 skill against a training-median baseline. It never places orders.
 """
 from __future__ import annotations
@@ -266,7 +266,7 @@ def guard_daily_forecast_for_display(
         if current_session_underway:
             # The first direct forecast targets today's session, which is no
             # longer a future target once the cash market has opened. Keep the
-            # remaining trained horizons (+2 through +7), aligned to their
+            # remaining trained horizons, aligned to their
             # original future NSE sessions, instead of discarding all useful
             # future rows or showing today's partial session as an OHLC forecast.
             first_horizon = forecasts[0].get("horizon", 1)
@@ -322,10 +322,15 @@ def guard_daily_forecast_for_display(
 def forecast_next_sessions(
     frame: pd.DataFrame | None,
     n_sessions: int = 7,
+    *,
+    through_session: object | None = None,
 ) -> dict[str, Any]:
     """Return direct OHLC forecasts for the next NSE sessions and holdout skill."""
-    n_sessions = max(1, min(7, int(n_sessions)))
+    # One extra horizon keeps ten future sessions when today's open has passed.
+    n_sessions = max(1, min(11, int(n_sessions)))
     daily = _normalise_daily(frame)
+    if through_session is not None and not daily.empty:
+        daily = daily.loc[:pd.Timestamp(through_session)]
     if len(daily) < 160:
         return {
             "status": "INSUFFICIENT_HISTORY",
