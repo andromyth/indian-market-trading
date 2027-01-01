@@ -2680,8 +2680,7 @@ def _render_open_forecast(symbol: str, refresh_revision: int) -> None:
             st.info("Daily prices withheld pending corporate action review.")
             return
         if stock and stock.get("eligible_rank") is None:
-            st.info("Stock is not currently eligible under the Swing guards.")
-            return
+            st.caption("Not currently trade-eligible or opening quote unverified; these are independent EOD price estimates.")
         result = _cached_open_forecast(symbol, refresh_revision, as_of)
     except Exception as exc:
         st.warning(f"Daily OHLC forecast unavailable ({type(exc).__name__}). Try Refresh.")
