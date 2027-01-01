@@ -1,8 +1,6 @@
-import json
-
 import numpy as np
 import pandas as pd
-import pytest
+import unittest
 
 from daily_ohlc_batch import (
     SHARDS, HORIZONS, _one, read_symbol, shard_symbols, validate_batch,
@@ -10,10 +8,10 @@ from daily_ohlc_batch import (
 from daily_ohlc_forecast import guard_daily_forecast_for_display
 
 
-@pytest.mark.parametrize("n", [1, 7, 8, 1519, 2579, 3001])
-def test_all_eligible_dynamic_shards(n):
-    symbols = [f"NSE{i}" for i in range(n)]
-    assert sorted(x for i in range(SHARDS) for x in shard_symbols(symbols, i)) == sorted(symbols)
+def test_all_eligible_dynamic_shards():
+    for n in [1, 7, 8, 1519, 2579, 3001]:
+        symbols = [f"NSE{i}" for i in range(n)]
+        assert sorted(x for i in range(SHARDS) for x in shard_symbols(symbols, i)) == sorted(symbols)
 
 
 def test_frozen_forecasts_and_stale_history():
@@ -46,7 +44,13 @@ def test_frozen_forecasts_and_stale_history():
         assert guarded["forecasts"][0]["horizon"] == 1 + offset
         assert len(guarded["forecasts"][:7]) == 7
         assert len(guarded["forecasts"][:10]) == 10
-    with pytest.raises(ValueError):
+    with unittest.TestCase().assertRaises(ValueError):
         validate_batch(frame.iloc[:1], ["AAA","BBB","CCC"], session)
-    with pytest.raises(ValueError):
+    with unittest.TestCase().assertRaises(ValueError):
         validate_batch(pd.concat([frame, frame.iloc[:1]]), ["AAA","BBB","CCC"], session)
+
+
+if __name__ == "__main__":
+    test_all_eligible_dynamic_shards()
+    test_frozen_forecasts_and_stale_history()
+    print("Daily OHLC batch tests passed")
