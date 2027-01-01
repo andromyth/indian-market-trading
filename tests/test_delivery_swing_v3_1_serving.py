@@ -897,8 +897,11 @@ def test_swing_trade_screen_uses_guard_and_single_table(monkeypatch):
 def test_stock_finder_opens_daily_table_for_selected_stock(monkeypatch):
     from streamlit.testing.v1 import AppTest
     import daily_ohlc_forecast
+    import daily_ohlc_batch
     import data_fetcher
     import market_session_guard
+    import persistent_store
+    from unittest.mock import MagicMock
     from nse_trading_calendar import next_trading_day
 
     picks = pd.DataFrame({"symbol": ["RELIANCE", "TCS"], "eligible_rank": [1, 2], "close": [1200., 3100.]})
@@ -907,19 +910,43 @@ def test_stock_finder_opens_daily_table_for_selected_stock(monkeypatch):
     monkeypatch.setattr(adm, "predict_swing_v3_universe", lambda *args, **kw: snapshot)
     as_of = pd.Timestamp.now(tz="Asia/Kolkata").date()
     monkeypatch.setattr(market_session_guard, "latest_completed_nse_session", lambda now: as_of)
-    history = pd.DataFrame({"Close": [3100.] * 200})
-    monkeypatch.setattr(data_fetcher, "get_historical", lambda symbol, **kw:
-                        history if symbol == "TCS.NS" else pd.DataFrame())
+    monkeypatch.setattr(data_fetcher, "get_historical", lambda *args, **kw: pd.DataFrame())
 
-    def predict(frame, *, n_sessions, through_session):
-        assert through_session == as_of and n_sessions == 11
-        assert frame.equals(history)
-        return dict(status="CALCULATED", as_of_date=as_of, forecasts=[
-            dict(horizon=i, open=3100+i, close=3101+i, high=3102+i, low=3099+i,
-                 validation_status="LOW_VALIDATION_SKILL") for i in range(1, n_sessions + 1)
+    # Mimic the one dated Parquet result published by the GitHub batch.
+    # Do not bypass the real reader or allow the live UI to fit a model.
+    def result(anchor):
+        return dict(status="CALCULATED", as_of_date=as_of.isoformat(), forecasts=[
+            dict(horizon=i, open=anchor+i, close=anchor+1+i, high=anchor+2+i, low=anchor-1+i,
+                 validation_status="LOW_VALIDATION_SKILL") for i in range(1, 12)
         ])
 
-    monkeypatch.setattr(daily_ohlc_forecast, "forecast_next_sessions", predict)
+    batch = pd.DataFrame([
+        dict(symbol=s, session_date=as_of.isoformat(), schema_version=daily_ohlc_batch.SCHEMA_VERSION,
+             result_json=json.dumps(result(anchor)))
+        for s, anchor in [("RELIANCE", 1200), ("TCS", 3100)]
+    ])
+    store = MagicMock()
+    store.root_id = "test-ohlc-root"
+    folders = {("test-ohlc-root", "predictions"): "test-ohlc-predictions",
+               ("test-ohlc-predictions", "daily_ohlc"): "test-ohlc-folder"}
+    store._find_child.side_effect = lambda parent, name, *a, **kw: (
+        {"id": folders[(parent, name)]} if (parent, name) in folders else None
+    )
+    files = store.service.files.return_value
+    files.list.side_effect = lambda **kw: SimpleNamespace(execute=lambda: {"files": [
+        dict(id="test-ohlc-parquet", name=daily_ohlc_batch.filename(as_of.isoformat()),
+             modifiedTime="test-revision")
+    ] if "'test-ohlc-folder'" in kw.get("q", "") else []})
+    files.get_media.side_effect = lambda **kw: SimpleNamespace(
+        execute=lambda: batch.to_parquet(index=False) if kw["fileId"] == "test-ohlc-parquet" else b""
+    )
+    monkeypatch.setattr(persistent_store, "GoogleDriveStore", lambda: store)
+
+    def forbidden_fit(*args, **kw):
+        pytest.fail("Streamlit must not fit daily OHLC models")
+
+    monkeypatch.setattr(daily_ohlc_forecast, "forecast_next_sessions", forbidden_fit)
+    monkeypatch.setattr(daily_ohlc_batch, "forecast_next_sessions", forbidden_fit)
     at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=45)
     at.session_state["trading_workspace"] = "Stock Finder"
     at.session_state["trading_refresh_revision"] = 1003
@@ -935,3 +962,4 @@ def test_stock_finder_opens_daily_table_for_selected_stock(monkeypatch):
     assert table.shape == (10, 5)
     assert table.iloc[0].tolist() == [next_trading_day(as_of), 3101, 3102, 3103, 3100]
     assert table.iloc[-1]["Open"] == 3110
+    files.get_media.assert_any_call(fileId="test-ohlc-parquet")
