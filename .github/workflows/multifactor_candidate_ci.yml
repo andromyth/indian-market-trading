@@ -93,6 +93,7 @@ jobs:
           validate_identity_preserved_cash_master.py
           deployment_smoke_test.py
           app.py
+          daily_ohlc_batch.py
           market_session_guard.py
           selfdriving/sd_v2_panel.py
           selfdriving/sd_intraday_v2.py
@@ -182,6 +183,7 @@ jobs:
           tests/test_runtime_timeframe_diagnostics.py
           tests/test_return_forecast_head.py
           tests/test_daily_ohlc_forecast.py
+          tests/test_daily_ohlc_batch.py
           tests/test_cross_sectional_daily_ohlc_audit.py
           tests/test_rolling_daily_ohlc_audit.py
           tests/test_autonomous_intraday_worker.py
