@@ -1,0 +1,93 @@
+name: NSE Daily OHLC forecast batch
+
+on:
+  workflow_run:
+    workflows: ["NSE Delivery production cycle"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      session:
+        description: "Completed NSE session YYYY-MM-DD (blank = latest)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nse-daily-ohlc-batch
+  cancel-in-progress: false
+
+env:
+  INDIAN_MARKET_RESEARCH_ROOT: ${{ github.workspace }}/.market_data
+  OMP_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  NUMEXPR_NUM_THREADS: "1"
+  GOOGLE_DRIVE_ROOT_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+  GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_ROOT_ID }}
+  GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+  GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      needed: ${{ steps.prepare.outputs.needed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - id: prepare
+        env:
+          TARGET_SESSION: ${{ inputs.session }}
+        run: |
+          python -u daily_ohlc_batch.py prepare --session "$TARGET_SESSION"
+          if [ -f ohlc_batch/universe.json ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Stage inputs privately on Drive
+        if: steps.prepare.outputs.needed == 'true'
+        run: python -u daily_ohlc_batch.py stage-upload --stage-files universe.json history.parquet
+
+  forecast:
+    needs: prepare
+    if: needs.prepare.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -u daily_ohlc_batch.py stage-download --stage-files universe.json history.parquet
+      - run: python -u daily_ohlc_batch.py shard --shard "${{ matrix.shard }}" --workers 2
+      - run: python -u daily_ohlc_batch.py stage-upload --stage-files "shard-${{ matrix.shard }}.parquet"
+
+  publish:
+    needs: [prepare, forecast]
+    if: needs.prepare.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -u daily_ohlc_batch.py stage-download --stage-files universe.json
+      - run: python -u daily_ohlc_batch.py stage-download --stage-files shard-{0..7}.parquet
+      - run: python -u daily_ohlc_batch.py publish
