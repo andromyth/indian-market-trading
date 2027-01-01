@@ -2647,16 +2647,30 @@ def _cached_daily_ohlc_history(symbol: str, refresh_revision: int = 0, session_k
     return pd.DataFrame()
 
 
-@st.cache_data(ttl=1800, show_spinner="Calculating daily prices…")
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_daily_ohlc_batch(as_of, refresh_revision: int) -> pd.DataFrame:
+    from daily_ohlc_batch import DRIVE_FOLDER, filename
+    folder = _cached_drive_folder_id(tuple(DRIVE_FOLDER.split("/")))
+    if not folder:
+        return pd.DataFrame()
+    match = next((item for item in _cached_drive_children(folder, refresh_revision)
+                  if item["name"] == filename(str(as_of))), None)
+    if not match:
+        return pd.DataFrame()
+    return _cached_drive_parquet_columns(match["id"], match.get("modifiedTime", ""))
+
+
+@st.cache_data(ttl=300, show_spinner=False)
 def _cached_open_forecast(symbol: str, refresh_revision: int, as_of) -> dict:
-    history = _cached_daily_ohlc_history(symbol, refresh_revision, session_key=as_of)
-    return forecast_next_sessions(history, n_sessions=11, through_session=as_of)
+    from daily_ohlc_batch import read_symbol
+    return read_symbol(_cached_daily_ohlc_batch(as_of, refresh_revision), symbol, str(as_of))
 
 
 def _render_open_forecast(symbol: str, refresh_revision: int) -> None:
     if not symbol:
         return
-    st.markdown(f"#### {symbol} · Next 10 NSE sessions")
+    st.markdown(f"#### {symbol} · Daily OHLC outlook")
+    horizon = st.segmented_control("Sessions", [7, 10], default=10, key="open_forecast_horizon", label_visibility="collapsed") or 10
     now = pd.Timestamp.now(tz="Asia/Kolkata")
     as_of = latest_completed_nse_session(now.to_pydatetime())
     try:
@@ -2665,6 +2679,8 @@ def _render_open_forecast(symbol: str, refresh_revision: int) -> None:
         if stock.get("ca_review"):
             st.info("Daily prices withheld pending corporate action review.")
             return
+        if stock and stock.get("eligible_rank") is None:
+            st.caption("Not currently trade-eligible or opening quote unverified; these are independent EOD price estimates.")
         result = _cached_open_forecast(symbol, refresh_revision, as_of)
     except Exception as exc:
         st.warning(f"Daily OHLC forecast unavailable ({type(exc).__name__}). Try Refresh.")
@@ -2676,17 +2692,17 @@ def _render_open_forecast(symbol: str, refresh_revision: int) -> None:
         result, expected_latest_session=as_of, now_ist=pd.Timestamp.now(tz="Asia/Kolkata"),
         target_sessions=_next_nse_session_dates(as_of, 11),
     )
-    rows = guarded.get("forecasts", [])[:10]
-    if guarded.get("status") != "CALCULATED" or len(rows) != 10:
-        st.info(guarded.get("reason") or "Ten daily estimates are unavailable. Try Refresh.")
+    rows = guarded.get("forecasts", [])[:horizon]
+    if guarded.get("status") != "CALCULATED" or len(rows) != horizon:
+        st.info(guarded.get("reason") or "Daily estimates are unavailable. Await the GitHub batch, then Refresh.")
         return
-    st.caption(f"Daily OHLC model · Data through {as_of:%d %b %Y} · Independent of V3.1-I rankings")
+    st.caption(f"Daily OHLC model · Precomputed on GitHub · Data through {as_of:%d %b %Y} · Independent of V3.1-I rankings")
     if any(row["validation_status"] == "LOW_VALIDATION_SKILL" for row in rows):
         st.caption("Some estimates did not beat the historical baseline. Use these prices as estimates only.")
     prices = pd.DataFrame(rows, columns=["open", "close", "high", "low"])
     prices.columns = ["Open", "Close", "High", "Low"]
     formats = {name: st.column_config.NumberColumn(format="₹%.2f") for name in prices}
-    prices.insert(0, "Session", pd.to_datetime(guarded["target_sessions"][:10]).date)
+    prices.insert(0, "Session", pd.to_datetime(guarded["target_sessions"][:horizon]).date)
     st.dataframe(prices, hide_index=True, width="stretch", height=395, column_config={
         "Session": st.column_config.DateColumn(format="ddd, DD MMM YYYY"), **formats,
     })
@@ -3429,6 +3445,7 @@ if interface_mode == "Live Test":
                 _cached_watch_delivery_prediction,
                 _cached_swing_v3_1_universe,
                 _cached_daily_ohlc_history,
+                _cached_daily_ohlc_batch,
                 _cached_open_forecast,
                 _cached_7day_ohlc_forecast,
                 _live_5m_price_frame,
