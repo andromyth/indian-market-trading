@@ -252,6 +252,20 @@ def publish(directory: Path) -> None:
         if result.get("status") != "OK":
             raise RuntimeError(f"Forecast publication not confirmed: {result.get('status')}")
     print(f"Published daily OHLC {session}: {len(symbols)} eligible, statuses {counts}", flush=True)
+    # Retain failed staging for a retry; successful batches no longer need it.
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    if run_id.isdigit():
+        try:
+            parent = store.root_id
+            for part in (DRIVE_FOLDER + "/_staging/" + run_id).split("/"):
+                hit = store._find_child(parent, part, "application/vnd.google-apps.folder")
+                if not hit:
+                    break
+                parent = hit["id"]
+            else:
+                store._get_write_service().files().update(fileId=parent, body={"trashed": True}, supportsAllDrives=True).execute()
+        except Exception as exc:
+            print(f"::warning::Published successfully; staging cleanup failed ({type(exc).__name__})")
 
 
 def stage_files(directory: Path, names: list[str], *, upload: bool) -> None:
